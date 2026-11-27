@@ -9,11 +9,13 @@ use std::{
 
 use dioxus::prelude::*;
 use dioxus_free_icons::{
-    icons::ld_icons::{LdArrowDown, LdArrowUp, LdChevronDown, LdColumns3, LdFilterX},
+    icons::ld_icons::{
+        LdCalendarDays,LdArrowDown, LdArrowUp, LdChevronDown, LdColumns3, LdFilterX},
     Icon,
 };
 
 use crate::{
+    datepicker::{is_date_type, DatePicker},
     app::AppState,
     db::{parse_filter, Column, Filter, FilterOp, QueryOutput, Sort, FILTER_HELP, QUERY_ROW_LIMIT},
     json::{looks_like_json, JsonCell, JsonDoc},
@@ -29,6 +31,8 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
     let state = use_context::<AppState>();
     let mut sort = use_signal(|| None::<Sort>);
     let mut menu = use_signal(|| None::<usize>);
+    // Column whose date picker is open.
+    let mut date_pick = use_signal(|| None::<usize>);
     let hidden = use_signal(HashSet::<String>::new);
     let mut filter_text = use_signal(HashMap::<String, String>::new);
     let applied = use_signal(HashMap::<String, String>::new);
@@ -137,6 +141,7 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
                                         "data-col": "{c.name}",
                                         class: if flashing.as_ref() == Some(&c.name) { "flash" },
                                         class: if menu() == Some(ci) { "menu-open" },
+                                        class: if date_pick() == Some(ci) { "menu-open" },
                                         div {
                                             class: "col-head",
                                             title: "{c.name} · {c.data_type}",
@@ -199,6 +204,32 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
                                                     _ => {}
                                                 }
                                             },
+                                        }
+                                        if is_date_type(&c.data_type) {
+                                            button {
+                                                class: if date_pick() == Some(ci) { "icon-btn date-btn on" } else { "icon-btn date-btn" },
+                                                title: "Pick a day or a range",
+                                                onclick: move |_| date_pick.set(if date_pick() == Some(ci) { None } else { Some(ci) }),
+                                                Icon { icon: LdCalendarDays }
+                                            }
+                                            if date_pick() == Some(ci) {
+                                                DatePicker {
+                                                    value: filter_text.read().get(&c.name).cloned().unwrap_or_default(),
+                                                    on_pick: {
+                                                        let name = c.name.clone();
+                                                        move |v: String| {
+                                                            if v.is_empty() {
+                                                                filter_text.write().remove(&name);
+                                                            } else {
+                                                                filter_text.write().insert(name.clone(), v);
+                                                            }
+                                                            date_pick.set(None);
+                                                            apply();
+                                                        }
+                                                    },
+                                                    on_close: move |_| date_pick.set(None),
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -325,6 +356,17 @@ fn matches(f: &Filter, value: Option<&str>, numeric: bool) -> bool {
         Ge => matches!(ordered(first), Some(Ordering::Greater | Ordering::Equal)),
         Lt => ordered(first) == Some(Ordering::Less),
         Le => matches!(ordered(first), Some(Ordering::Less | Ordering::Equal)),
+        Between => {
+            let (start, end) = (f.values[0].as_str(), f.values.get(1).map_or("", String::as_str));
+            let after_start = start.is_empty() || matches!(ordered(start), Some(Ordering::Greater | Ordering::Equal));
+            // A date end includes the whole day: compare with the day after.
+            let before_end = end.is_empty()
+                || match crate::datepicker::next_day(end).filter(|_| !numeric) {
+                    Some(next) => ordered(&next) == Some(Ordering::Less),
+                    None => matches!(ordered(end), Some(Ordering::Less | Ordering::Equal)),
+                };
+            after_start && before_end
+        }
         IsNull => false,
         NotNull => true,
     }
@@ -385,6 +427,10 @@ mod tests {
         assert!(matches(&f("~100\\%"), Some("100%"), false) && !matches(&f("~100\\%"), Some("1000"), false));
         assert!(matches(&f("NULL"), None, false) && !matches(&f("NULL"), Some(""), false));
         assert!(matches(&f("=a,b"), Some("B"), false));
+        assert!(matches(&f("2025-01-01..2025-01-31"), Some("2025-01-31 23:59:59"), false));
+        assert!(!matches(&f("2025-01-01..2025-01-31"), Some("2025-02-01 00:00:00"), false));
+        assert!(matches(&f("..2025-01-31"), Some("2024-06-01"), false) && !matches(&f("2025-01-01.."), Some("2024-06-01"), false));
+        assert!(matches(&f("2..10"), Some("9"), true) && !matches(&f("2..10"), Some("11"), true));
     }
 
     #[test]

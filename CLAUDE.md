@@ -19,7 +19,7 @@ There is no `web` package; it was removed from the workspace.
 - **`app.rs`** holds the following.
   - `AppState`: all shared state, as `Copy` signals provided via context.
   - `Tab`: if `query` is `Some`, it is a SQL tab; otherwise it is a table tab.
-  - The global shortcuts JS: Ctrl+F and Ctrl+W.
+  - The global shortcuts JS: Ctrl+P (table search), Ctrl+F (active tab's column search), Ctrl+W, Ctrl+S.
   - The connection form.
   - Shared widgets: `Collapse`, `SearchBox` and `Field`.
   - `COLORS`, the label swatches.

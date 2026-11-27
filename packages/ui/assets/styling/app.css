@@ -1300,3 +1300,146 @@ th:hover .col-menu-btn, .col-menu-btn.on { opacity: 1; }
 }
 .log-sql.open { max-height: 40vh; overflow: auto; cursor: text; user-select: text; }
 .log-entry .actions { display: flex; }
+
+/* Table actions: drop / rename / truncate / backup */
+.menu-item.danger, .menu-item.danger svg { color: var(--err); }
+.table-action-modal { width: min(520px, calc(100vw - 32px)); }
+.table-action-modal .field-label code { padding: 0 4px; border-radius: 4px; background: var(--accent-soft); color: var(--peach); }
+.table-action-modal .sql-preview { min-height: 0; flex: none; }
+
+/* Date picker on date / datetime column filters */
+.grid thead th:has(.date-btn) .col-filter { padding-right: 26px; }
+.date-btn { position: absolute; right: 12px; bottom: 6px; width: 22px; height: 22px; }
+.date-btn svg { width: 13px; height: 13px; }
+.date-btn.on { color: var(--accent); }
+.date-pop {
+  position: absolute;
+  z-index: 21;
+  top: calc(100% + 2px);
+  right: 0;
+  width: 264px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  font-weight: 400;
+  outline: none;
+  cursor: default;
+}
+.date-nav { display: flex; align-items: center; justify-content: space-between; }
+.date-month { font-weight: 600; }
+.date-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px 0; }
+.date-dow { text-align: center; font-size: 10.5px; color: var(--faint); padding-bottom: 2px; }
+.date-day {
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  cursor: pointer;
+}
+.date-day:hover { background: rgba(255, 255, 255, 0.07); border-radius: 6px; }
+.date-day.other { color: var(--faint); }
+.date-day.today { box-shadow: inset 0 0 0 1px var(--border-strong); border-radius: 6px; }
+.date-day.in { background: var(--accent-soft); border-radius: 0; }
+.date-day.edge { background: var(--accent); color: var(--on-accent); font-weight: 600; border-radius: 6px; }
+.date-summary { margin: 0; font-size: 11.5px; min-height: 17px; }
+.date-pop .actions { padding-top: 0; }
+.date-pop .segmented .seg { height: 24px; font-size: 12px; }
+
+/* Import wizard */
+.import-modal { width: min(880px, calc(100vw - 32px)); max-height: 86vh; top: 7vh; }
+.import-body { display: flex; flex-direction: column; gap: 10px; min-height: 280px; overflow-y: auto; padding-right: 2px; }
+.stepper { display: flex; gap: 6px; margin: 0 0 4px; padding: 0; list-style: none; }
+.stepper li {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius);
+  background: var(--input);
+  color: var(--faint);
+  font-weight: 500;
+}
+.stepper li.current { background: var(--accent-soft); color: var(--text); }
+.stepper li.done { color: var(--muted); }
+.step-dot {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  font-size: 11px;
+}
+.stepper li.current .step-dot { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.stepper li.done .step-dot { background: var(--plum); border-color: var(--plum); color: var(--text); }
+.step-dot svg { width: 11px; height: 11px; }
+.file-pick {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  background: var(--input);
+}
+.file-name { display: flex; flex-direction: column; min-width: 0; }
+.file-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-name .muted { font-size: 11px; }
+.import-options { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 18px; }
+.import-options .field { min-width: 170px; }
+.import-preview { flex: none; max-height: 230px; border: 1px solid var(--border); border-radius: var(--radius); }
+.mode-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.mode-card {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-rows: auto auto;
+  column-gap: 10px;
+  align-items: center;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--input);
+  text-align: left;
+  cursor: pointer;
+}
+.mode-card svg { grid-row: span 2; width: 20px; height: 20px; color: var(--muted); }
+.mode-card .muted { font-size: 11.5px; }
+.mode-card:hover { border-color: var(--border-strong); }
+.mode-card.on { border-color: var(--accent); background: var(--accent-soft); }
+.mode-card.on svg { color: var(--accent); }
+.map-table { display: flex; flex-direction: column; gap: 4px; }
+.map-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 18px minmax(0, 1fr) 170px; align-items: center; gap: 8px; }
+.map-table.append .map-row { grid-template-columns: minmax(0, 1fr) 18px minmax(0, 1.3fr); }
+.map-head { color: var(--faint); font-size: 11px; font-weight: 500; }
+.map-row.off .map-source { color: var(--faint); text-decoration: line-through; }
+.map-source { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.map-arrow { display: flex; color: var(--faint); }
+.map-arrow svg { width: 14px; height: 14px; }
+.map-row input[type=text], .map-row select { height: 26px; }
+.type-input { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 11.5px; }
+.import-summary { margin: 0; }
+.progress { height: 6px; border-radius: 3px; background: var(--input); overflow: hidden; }
+.progress-bar { height: 100%; background: var(--accent); transition: width 0.2s ease; }
+.blocker { font-size: 11.5px; }
+/* Android: the real file input sits inside the button, hidden */
+.file-input { position: relative; cursor: pointer; }
+.file-input input[type=file] { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+
+/* Table head: icon-only buttons grouped at the right, after the text buttons */
+.head-icons { display: flex; align-items: center; gap: 2px; padding-left: 8px; margin-left: 2px; border-left: 1px solid var(--border); }
+
+/* Rows highlighted with Shift+arrows / Shift+click: an overlay, so edit/new/delete tints still show */
+.grid tbody tr[data-selected] td { background-image: linear-gradient(rgba(109, 89, 122, 0.45), rgba(109, 89, 122, 0.45)); }
+.grid tbody tr[data-selected] td.rownum { color: var(--text); box-shadow: inset 3px 0 0 var(--plum); }
+
+/* Undo / redo of unsaved grid changes */
+.undo-group { display: flex; gap: 1px; }
+.undo-group .icon-btn:disabled { opacity: 0.35; cursor: default; }

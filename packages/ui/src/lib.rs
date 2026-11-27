@@ -2,9 +2,13 @@
 
 mod app;
 mod browser;
+mod dataexport;
+mod datepicker;
 mod db;
 mod export;
 mod hero;
+mod import;
+mod importwizard;
 mod json;
 mod query;
 mod querylog;
@@ -17,5 +21,6 @@ mod ssh;
 mod store;
 mod structure;
 mod table;
+mod tableops;
 pub use app::App;
 pub use hero::Hero;

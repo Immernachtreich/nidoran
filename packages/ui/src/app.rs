@@ -65,6 +65,10 @@ pub(crate) struct AppState {
     pub columns_panel_open: Signal<bool>,
     /// Bumped by Ctrl+S; the active structure tab opens its save preview.
     pub save_request: Signal<u64>,
+    /// Bumped by Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) outside text fields; the active table tab
+    /// undoes or redoes its last unsaved change.
+    pub undo_request: Signal<u64>,
+    pub redo_request: Signal<u64>,
     /// JSON value shown in the modal, if any.
     pub json_modal: Signal<Option<JsonDoc>>,
     /// Tabs with unsaved edits; closing one asks first.
@@ -282,24 +286,43 @@ impl AppState {
 }
 
 /// App-wide shortcuts, listened for on the whole document so they work whatever has focus.
-/// Ctrl/Cmd+F: focus the table search (connection search if no database is picked),
+/// Ctrl/Cmd+F: focus the column search of the active table or query-result tab,
+///   opening its columns panel first if collapsed. (The SQL editor keeps Ctrl+F for find.)
+/// Ctrl/Cmd+P: focus the table search (connection search if no database is picked),
 ///   expanding its pane first if collapsed.
 /// Ctrl/Cmd+W: sent to Rust to close the active tab.
 /// Ctrl/Cmd+S: sent to Rust to save the active structure tab.
 const SHORTCUTS: &str = r#"
 document.addEventListener('keydown', (e) => {
-  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
   const key = e.key.toLowerCase();
+  // Undo/redo of grid changes. In text fields the browser's own text undo applies.
+  if (key === 'z' || key === 'y') {
+    const t = e.target;
+    const typing = t && t.closest && t.closest('input, textarea, select, [contenteditable=""], [contenteditable=true]');
+    if (typing) return;
+    e.preventDefault();
+    dioxus.send(key === 'y' || e.shiftKey ? 'redo' : 'undo');
+    return;
+  }
+  if (e.shiftKey) return;
+  // Let the re-render land before focusing.
+  const focusSearch = (root) => setTimeout(() => {
+    const input = root.querySelector('input[type=search]');
+    if (input) { input.focus(); input.select(); }
+  }, 60);
   if (key === 'f') {
+    e.preventDefault();
+    const panel = document.querySelector('.main .table-view:not([hidden]) .col-panel');
+    if (!panel) return;
+    if (panel.classList.contains('collapsed')) panel.querySelector('.col-rail').click();
+    focusSearch(panel);
+  } else if (key === 'p') {
     e.preventDefault();
     const pane = document.querySelector('.objects-pane') || document.querySelector('.pane');
     if (!pane) return;
     if (pane.classList.contains('collapsed')) pane.querySelector('.pane-head').click();
-    // Let the re-render land before focusing.
-    setTimeout(() => {
-      const input = pane.querySelector('input[type=search]');
-      if (input) { input.focus(); input.select(); }
-    }, 60);
+    focusSearch(pane);
   } else if (key === 'w') {
     e.preventDefault();
     dioxus.send('close-tab');
@@ -344,6 +367,8 @@ pub fn App() -> Element {
             active_tab: Signal::new(None),
             columns_panel_open: Signal::new(true),
             save_request: Signal::new(0),
+            undo_request: Signal::new(0),
+            redo_request: Signal::new(0),
             json_modal: Signal::new(None),
             dirty_tabs: Signal::new(HashSet::new()),
             closing: Signal::new(None),
@@ -358,6 +383,11 @@ pub fn App() -> Element {
         while let Ok(command) = keys.recv::<String>().await {
             if command == "save" {
                 let mut request = state.save_request;
+                *request.write() += 1;
+                continue;
+            }
+            if command == "undo" || command == "redo" {
+                let mut request = if command == "undo" { state.undo_request } else { state.redo_request };
                 *request.write() += 1;
                 continue;
             }

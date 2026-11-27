@@ -3,9 +3,11 @@
 
 use dioxus::prelude::*;
 use dioxus_free_icons::{
-    icons::ld_icons::{LdCircleAlert, LdCircleCheck, LdClipboardCopy, LdDownload, LdTriangleAlert, LdX},
+    icons::ld_icons::{LdCircleAlert, LdCircleCheck, LdClipboardCopy, LdTriangleAlert, LdX},
     Icon,
 };
+#[cfg(feature = "desktop")]
+use dioxus_free_icons::icons::ld_icons::LdDownload;
 
 use crate::{app::AppState, store};
 
@@ -190,9 +192,8 @@ fn SaveFileButton(passwords: bool, history: bool, result: Signal<Option<Result<S
     rsx! {}
 }
 
-/// Today's date (UTC) as YYYY-MM-DD, for the suggested file name.
-#[cfg(feature = "desktop")]
-fn today() -> String {
+/// Today's date (UTC) as YYYY-MM-DD, for suggested file and backup names.
+pub(crate) fn today() -> String {
     let days = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() / 86_400)
@@ -201,8 +202,7 @@ fn today() -> String {
 }
 
 /// Days since 1970-01-01 to YYYY-MM-DD (Howard Hinnant's civil-from-days).
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
-fn date_from_days(days: i64) -> String {
+pub(crate) fn date_from_days(days: i64) -> String {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;

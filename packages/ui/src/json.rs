@@ -82,17 +82,39 @@ fn highlight(json: &str) -> Vec<(&'static str, &str)> {
     out
 }
 
+/// Highlighted pretty JSON as HTML: one string for the webview to parse, instead of a
+/// vdom node per token (tens of thousands for a large value).
+fn highlight_html(json: &str) -> String {
+    let mut out = String::with_capacity(json.len() * 2);
+    for (class, part) in highlight(json) {
+        out.push_str("<span class=\"");
+        out.push_str(class);
+        out.push_str("\">");
+        for c in part.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                c => out.push(c),
+            }
+        }
+        out.push_str("</span>");
+    }
+    out
+}
+
+/// Characters of a JSON value shown in a grid cell; the cell is one ellipsised line anyway.
+const PREVIEW_CHARS: usize = 300;
+
 /// Highlighted JSON, or the raw text with a note when it doesn't parse
 /// (often because the grid cut a long value off).
 #[component]
-pub fn JsonCode(text: String) -> Element {
-    match pretty(&text) {
-        Ok(json) => rsx! {
-            pre { class: "json-code",
-                for (class, part) in highlight(&json) {
-                    span { class, "{part}" }
-                }
-            }
+pub fn JsonCode(text: ReadSignal<String>) -> Element {
+    let html = use_memo(move || pretty(&text.read()).map(|json| highlight_html(&json)));
+    let html = html.read().clone();
+    match html {
+        Ok(html) => rsx! {
+            pre { class: "json-code", dangerous_inner_html: "{html}" }
         },
         Err(e) => rsx! {
             div { class: "alert err json-note",
@@ -113,6 +135,7 @@ pub fn JsonCell(doc: JsonDoc, #[props(default)] class: String, on_edit: Option<E
     let tab_doc = doc.clone();
     // Counts double-clicks, so the click that starts one doesn't also open the modal.
     let mut double = use_signal(|| 0u32);
+    let preview: String = doc.text.chars().take(PREVIEW_CHARS).collect();
 
     rsx! {
         td {
@@ -153,7 +176,7 @@ pub fn JsonCell(doc: JsonDoc, #[props(default)] class: String, on_edit: Option<E
                     edit.call(());
                 }
             },
-            span { class: "json-preview", "{doc.text}" }
+            span { class: "json-preview", "{preview}" }
             button {
                 class: "icon-btn json-open",
                 title: "Open in new tab",
@@ -174,11 +197,14 @@ pub fn JsonModal() -> Element {
     let mut modal = state.json_modal;
     // Some(text) while editing.
     let mut draft = use_signal(|| None::<String>);
+    // Parsed once per value, not on every render (each keystroke while editing re-renders).
+    let formatted = use_memo(move || modal.read().as_ref().map(|d| pretty(&d.text).ok()));
     let Some(doc) = modal() else { return rsx! {} };
-    let copy_text = pretty(&doc.text).unwrap_or_else(|_| doc.text.clone());
-    let tab_doc = doc.clone();
+    let formatted = formatted.read().clone().flatten();
     // Only valid JSON can be edited: an invalid value may have been cut off by the grid.
-    let editable = doc.on_save.is_some() && pretty(&doc.text).is_ok();
+    let editable = doc.on_save.is_some() && formatted.is_some();
+    let copy_text = formatted.unwrap_or_else(|| doc.text.clone());
+    let tab_doc = doc.clone();
     let problem = draft.read().as_ref().and_then(|d| compact(d).err());
     let mut close = move || {
         draft.set(None);
@@ -411,5 +437,6 @@ mod tests {
         );
         // Runs cover the text exactly.
         assert_eq!(highlight(&json).into_iter().map(|(_, t)| t).collect::<String>(), json);
+        assert_eq!(highlight_html(r#"{"a":"<b>&"}"#), r#"<span class="js-punct">{</span><span class="js-key">"a"</span><span class="js-punct">:</span><span class="js-str">"&lt;b&gt;&amp;"</span><span class="js-punct">}</span>"#);
     }
 }

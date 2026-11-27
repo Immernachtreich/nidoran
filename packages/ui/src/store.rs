@@ -163,6 +163,15 @@ impl Data {
         self.pins.contains(pin)
     }
 
+    /// Follow a renamed (`to` = Some) or dropped (`to` = None) table with its pin.
+    pub fn move_pin(&mut self, conn: u64, database: &str, from: &str, to: Option<&str>) {
+        let matches = |p: &Pin| p.conn == conn && p.database == database && p.name == from;
+        match to {
+            Some(to) => self.pins.iter_mut().filter(|p| matches(p)).for_each(|p| p.name = to.into()),
+            None => self.pins.retain(|p| !matches(p)),
+        }
+    }
+
     /// Pin, or unpin if already pinned. New pins go last.
     pub fn toggle_pin(&mut self, pin: Pin) {
         if self.is_pinned(&pin) {
@@ -365,6 +374,7 @@ fn strip_url_password(url: &str) -> String {
 }
 
 /// Write an export, owner-readable only like the config file itself.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub fn export_to(path: &Path, data: &Data) -> Result<(), String> {
     save_to(path, data).map_err(|e| format!("Could not write {}: {e}", path.display()))
 }

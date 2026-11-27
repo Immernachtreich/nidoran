@@ -804,17 +804,8 @@ impl Pool {
                 .bind(&t.name)
                 .fetch_all(p)
                 .await?;
-                let select: Vec<String> = cols
-                    .iter()
-                    .map(|(name, _, base)| {
-                        let col = quote_mysql(name);
-                        if is_binary(base) {
-                            format!("CONCAT('0x', HEX(LEFT({col}, {BINARY_PREVIEW})))")
-                        } else {
-                            format!("LEFT(CAST({col} AS CHAR), {})", cell_limit(base))
-                        }
-                    })
-                    .collect();
+                let select: Vec<String> =
+                    cols.iter().map(|(name, ty, base)| select_expr(Engine::MySql, name, ty, base, false)).collect();
                 let types = cols.iter().map(|(n, t, _)| (n.as_str(), t.as_str())).collect();
                 let (filter_sql, params) = where_clause(Engine::MySql, filters, &types)?;
                 let rows = if select.is_empty() {
@@ -856,10 +847,8 @@ impl Pool {
                 .bind(&relation)
                 .fetch_all(&mut conn)
                 .await?;
-                let select: Vec<String> = cols
-                    .iter()
-                    .map(|(name, ty)| format!("left({}::text, {})", quote_ident(name), cell_limit(ty)))
-                    .collect();
+                let select: Vec<String> =
+                    cols.iter().map(|(name, ty)| select_expr(Engine::Postgres, name, ty, ty, false)).collect();
                 let rows = if select.is_empty() {
                     Vec::new()
                 } else {
@@ -887,18 +876,8 @@ impl Pool {
                         .bind(&t.database)
                         .fetch_all(p)
                         .await?;
-                // SQLite types are per value, so pick hex vs text per value.
-                let select: Vec<String> = cols
-                    .iter()
-                    .map(|(name, ty)| {
-                        let col = quote_ident(name);
-                        let limit = cell_limit(ty);
-                        format!(
-                            "CASE typeof({col}) WHEN 'blob' THEN '0x' || hex(substr({col}, 1, {BINARY_PREVIEW})) \
-                             ELSE substr(CAST({col} AS TEXT), 1, {limit}) END"
-                        )
-                    })
-                    .collect();
+                let select: Vec<String> =
+                    cols.iter().map(|(name, ty)| select_expr(Engine::Sqlite, name, ty, ty, false)).collect();
                 let rows = if select.is_empty() {
                     Vec::new()
                 } else {
@@ -928,6 +907,302 @@ impl Pool {
         let has_more = rows.len() > PAGE_SIZE;
         rows.truncate(PAGE_SIZE);
         Ok(Page { columns, rows, has_more })
+    }
+}
+
+/// How a column is read as text: cut short for the grid, or whole (`full`) for exports.
+/// `base` is MySQL's DATA_TYPE (e.g. `varbinary`); other engines pass the type again.
+fn select_expr(engine: Engine, name: &str, data_type: &str, base: &str, full: bool) -> String {
+    match engine {
+        Engine::MySql => {
+            let col = quote_mysql(name);
+            match (is_binary(base), full) {
+                (true, false) => format!("CONCAT('0x', HEX(LEFT({col}, {BINARY_PREVIEW})))"),
+                (true, true) => format!("CONCAT('0x', HEX({col}))"),
+                (false, false) => format!("LEFT(CAST({col} AS CHAR), {})", cell_limit(base)),
+                (false, true) => format!("CAST({col} AS CHAR)"),
+            }
+        }
+        Engine::Postgres if full => format!("{}::text", quote_ident(name)),
+        Engine::Postgres => format!("left({}::text, {})", quote_ident(name), cell_limit(data_type)),
+        // SQLite types are per value, so pick hex vs text per value.
+        Engine::Sqlite => {
+            let col = quote_ident(name);
+            if full {
+                format!("CASE typeof({col}) WHEN 'blob' THEN '0x' || hex({col}) ELSE CAST({col} AS TEXT) END")
+            } else {
+                format!(
+                    "CASE typeof({col}) WHEN 'blob' THEN '0x' || hex(substr({col}, 1, {BINARY_PREVIEW})) \
+                     ELSE substr(CAST({col} AS TEXT), 1, {}) END",
+                    cell_limit(data_type)
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table export
+// ---------------------------------------------------------------------------
+
+/// Receives an export: the columns once, then every row in order.
+pub trait RowSink {
+    fn columns(&mut self, columns: &[Column]) -> Result<(), String>;
+    fn row(&mut self, values: Vec<Option<String>>) -> Result<(), String>;
+}
+
+impl Pool {
+    /// Stream every row of `t` matching `filters`, in `sort` order, with whole values
+    /// (no grid cut-off). `only` limits and orders the columns written. Returns the row count.
+    pub async fn export_rows(
+        &self,
+        t: &TableRef,
+        filters: &[Filter],
+        sort: Option<&Sort>,
+        only: Option<&[String]>,
+        sink: &mut dyn RowSink,
+    ) -> Result<u64, String> {
+        self.export_inner(t, filters, sort, only, sink).await.map_err(|e| e.to_string())
+    }
+
+    async fn export_inner(
+        &self,
+        t: &TableRef,
+        filters: &[Filter],
+        sort: Option<&Sort>,
+        only: Option<&[String]>,
+        sink: &mut dyn RowSink,
+    ) -> Result<u64, sqlx::Error> {
+        use futures_util::TryStreamExt;
+        use sqlx::Row;
+        let engine = match self {
+            Self::Postgres(_) => Engine::Postgres,
+            Self::MySql(_) => Engine::MySql,
+            Self::Sqlite(_) => Engine::Sqlite,
+        };
+        let quote = if engine == Engine::MySql { quote_mysql } else { quote_ident };
+        let mut pg_conn = None;
+        // (name, type, base type) of every column, as the grid sees them.
+        let all: Vec<(String, String, String)> = match self {
+            Self::MySql(p) => {
+                sqlx::query_as(
+                    "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), CAST(DATA_TYPE AS CHAR) \
+                     FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                     ORDER BY ORDINAL_POSITION",
+                )
+                .bind(&t.database)
+                .bind(&t.name)
+                .fetch_all(p)
+                .await?
+            }
+            Self::Postgres(p) => {
+                let opts = (*p.connect_options()).clone().database(&t.database);
+                let mut conn = PgConnection::connect_with(&opts).await?;
+                let cols: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) \
+                     FROM pg_attribute a WHERE a.attrelid = $1::regclass \
+                     AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+                )
+                .bind(relation(engine, t))
+                .fetch_all(&mut conn)
+                .await?;
+                pg_conn = Some(conn);
+                cols.into_iter().map(|(n, ty)| (n, ty.clone(), ty)).collect()
+            }
+            Self::Sqlite(p) => {
+                let cols: Vec<(String, String)> =
+                    sqlx::query_as("SELECT name, type FROM pragma_table_info(?1, ?2) ORDER BY cid")
+                        .bind(&t.name)
+                        .bind(&t.database)
+                        .fetch_all(p)
+                        .await?;
+                cols.into_iter().map(|(n, ty)| (n, ty.clone(), ty)).collect()
+            }
+        };
+        let chosen: Vec<&(String, String, String)> = match only {
+            Some(names) => names.iter().filter_map(|n| all.iter().find(|c| &c.0 == n)).collect(),
+            None => all.iter().collect(),
+        };
+        let columns: Vec<Column> =
+            chosen.iter().map(|(n, ty, _)| Column { name: n.clone(), data_type: ty.clone() }).collect();
+        sink.columns(&columns).map_err(sqlx::Error::Protocol)?;
+        if chosen.is_empty() {
+            return Ok(0);
+        }
+        let types = all.iter().map(|(n, ty, _)| (n.as_str(), ty.as_str())).collect();
+        let (filter_sql, params) = where_clause(engine, filters, &types)?;
+        let order = match sort {
+            Some(s) => format!(" ORDER BY {} {}", quote(&s.column), if s.descending { "DESC" } else { "ASC" }),
+            None => String::new(),
+        };
+        let select: Vec<String> = chosen.iter().map(|(n, ty, base)| select_expr(engine, n, ty, base, true)).collect();
+        let sql = format!("SELECT {} FROM {}{filter_sql}{order}", select.join(", "), relation(engine, t));
+        let width = chosen.len();
+        let mut count = 0u64;
+        // One query and stream per engine: their types differ.
+        macro_rules! drain {
+            ($executor:expr) => {{
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.clone()));
+                for param in &params {
+                    query = query.bind(param.clone());
+                }
+                let mut stream = query.fetch($executor);
+                while let Some(row) = stream.try_next().await? {
+                    let values = (0..width).map(|i| row.try_get(i)).collect::<Result<Vec<Option<String>>, _>>()?;
+                    sink.row(values).map_err(sqlx::Error::Protocol)?;
+                    count += 1;
+                }
+            }};
+        }
+        match (self, pg_conn.as_mut()) {
+            (Self::Postgres(_), Some(conn)) => drain!(&mut *conn),
+            (Self::MySql(p), _) => drain!(p),
+            (Self::Sqlite(p), _) => drain!(p),
+            _ => {}
+        }
+        if let Some(conn) = pg_conn {
+            let _ = conn.close().await;
+        }
+        Ok(count)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table import
+// ---------------------------------------------------------------------------
+
+/// Bound values per INSERT statement, under every engine's parameter limit.
+const IMPORT_PARAMS: usize = 30_000;
+/// Rows per INSERT at most, so progress updates often enough.
+const IMPORT_BATCH_ROWS: usize = 500;
+
+/// Where imported rows go. `columns` are target names and types, in the order of each
+/// row's values. With `create`, the table is created first with those columns.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ImportPlan {
+    pub table: TableRef,
+    pub columns: Vec<Column>,
+    pub create: bool,
+}
+
+impl ImportPlan {
+    /// `CREATE TABLE` for a new table.
+    pub fn create_sql(&self, engine: Engine) -> String {
+        let quote = if engine == Engine::MySql { quote_mysql } else { quote_ident };
+        let cols: Vec<String> = self.columns.iter().map(|c| format!("  {} {}", quote(&c.name), c.data_type)).collect();
+        format!("CREATE TABLE {} (\n{}\n)", relation(engine, &self.table), cols.join(",\n"))
+    }
+
+    /// `INSERT … VALUES (…), (…)` for `rows` rows, with placeholders.
+    fn insert_sql(&self, engine: Engine, rows: usize) -> String {
+        let quote = if engine == Engine::MySql { quote_mysql } else { quote_ident };
+        let names: Vec<String> = self.columns.iter().map(|c| quote(&c.name)).collect();
+        let mut n = 0;
+        let tuples: Vec<String> = (0..rows)
+            .map(|_| {
+                let values: Vec<String> = self
+                    .columns
+                    .iter()
+                    .map(|c| match engine {
+                        // Postgres won't turn text parameters into e.g. integers by itself.
+                        Engine::Postgres => {
+                            n += 1;
+                            format!("CAST(${n} AS {})", c.data_type)
+                        }
+                        _ => "?".into(),
+                    })
+                    .collect();
+                format!("({})", values.join(", "))
+            })
+            .collect();
+        format!("INSERT INTO {} ({}) VALUES {}", relation(engine, &self.table), names.join(", "), tuples.join(", "))
+    }
+
+    /// What the import runs, for showing first: the CREATE (if any) and one INSERT shape.
+    pub fn preview(&self, engine: Engine, rows: usize) -> String {
+        let quote = if engine == Engine::MySql { quote_mysql } else { quote_ident };
+        let names: Vec<String> = self.columns.iter().map(|c| quote(&c.name)).collect();
+        let mut out = String::new();
+        if self.create {
+            out += &self.create_sql(engine);
+            out += ";\n\n";
+        }
+        out += &format!(
+            "INSERT INTO {} ({})\nVALUES (…);  -- × {rows} row{}, in batches, one transaction",
+            relation(engine, &self.table),
+            names.join(", "),
+            if rows == 1 { "" } else { "s" }
+        );
+        out
+    }
+}
+
+impl Pool {
+    /// Insert `rows` (each matching `plan.columns`) in one transaction, creating the table
+    /// first when asked. `progress` gets the running row count after each batch.
+    pub async fn import_rows(
+        &self,
+        plan: &ImportPlan,
+        rows: &[Vec<Option<String>>],
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, String> {
+        let engine = match self {
+            Self::Postgres(_) => Engine::Postgres,
+            Self::MySql(_) => Engine::MySql,
+            Self::Sqlite(_) => Engine::Sqlite,
+        };
+        let width = plan.columns.len().max(1);
+        let per_batch = (IMPORT_PARAMS / width).clamp(1, IMPORT_BATCH_ROWS);
+        let mut done = 0u64;
+        macro_rules! run_import {
+            ($conn:expr) => {{
+                let mut tx = $conn.begin().await?;
+                // MySQL commits DDL on its own, so its CREATE runs before this transaction.
+                if plan.create && engine != Engine::MySql {
+                    sqlx::query(sqlx::AssertSqlSafe(plan.create_sql(engine))).execute(&mut *tx).await?;
+                }
+                for chunk in rows.chunks(per_batch) {
+                    let mut query = sqlx::query(sqlx::AssertSqlSafe(plan.insert_sql(engine, chunk.len())));
+                    for row in chunk {
+                        for value in row {
+                            query = query.bind(value.clone());
+                        }
+                    }
+                    query.execute(&mut *tx).await?;
+                    done += chunk.len() as u64;
+                    progress(done);
+                }
+                tx.commit().await?;
+                Ok::<_, sqlx::Error>(())
+            }};
+        }
+        let result = match self {
+            Self::Postgres(p) => {
+                let opts = (*p.connect_options()).clone().database(&plan.table.database);
+                match PgConnection::connect_with(&opts).await {
+                    Ok(mut conn) => {
+                        let result = async { run_import!(conn) }.await;
+                        let _ = conn.close().await;
+                        result
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Self::MySql(p) => {
+                if plan.create {
+                    sqlx::query(sqlx::AssertSqlSafe(plan.create_sql(engine))).execute(p).await.map_err(|e| e.to_string())?;
+                }
+                let result = async { run_import!(p) }.await;
+                if result.is_err() && plan.create {
+                    // Don't leave a half-made table behind.
+                    let drop = format!("DROP TABLE {}", relation(engine, &plan.table));
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(drop)).execute(p).await;
+                }
+                result
+            }
+            Self::Sqlite(p) => async { run_import!(p) }.await,
+        };
+        result.map(|()| done).map_err(|e| e.to_string())
     }
 }
 
@@ -1350,7 +1625,7 @@ pub fn save_preview(engine: Engine, table: &TableRef, changes: &RowChanges) -> S
 }
 
 /// `table` as table pages read it.
-fn relation(engine: Engine, t: &TableRef) -> String {
+pub(crate) fn relation(engine: Engine, t: &TableRef) -> String {
     match (engine, &t.schema) {
         (Engine::Postgres, Some(schema)) => format!("{}.{}", quote_ident(schema), quote_ident(&t.name)),
         (Engine::Postgres, None) => quote_ident(&t.name),
@@ -1468,6 +1743,9 @@ pub enum FilterOp {
     IsNull,
     /// `!NULL`
     NotNull,
+    /// `a..b`, `a..` or `..b`: within the bounds, both included. A plain `YYYY-MM-DD`
+    /// end includes that whole day. `values` is `[from, to]`, either possibly empty.
+    Between,
 }
 
 /// One column's filter, parsed from what was typed under its header.
@@ -1488,6 +1766,7 @@ pub const FILTER_HELP: &str = "Press Enter to apply\n\
     =v  !=v  >v  >=v  <v  <=v: compare\n\
     ~pattern  !~pattern: LIKE pattern with % and _\n\
     NULL  !NULL: is / is not null\n\
+    a..b  a..  ..b: between (a date end includes the whole day)\n\
     Commas give several values, e.g. =GET,POST or !=200,204";
 
 /// Parse a filter input. `None` while empty or still incomplete (an operator alone).
@@ -1499,6 +1778,14 @@ pub fn parse_filter(column: &str, input: &str) -> Option<Filter> {
         "NULL" => return Some(Filter { column: column.into(), op: IsNull, values: Vec::new() }),
         "!NULL" | "NOT NULL" => return Some(Filter { column: column.into(), op: NotNull, values: Vec::new() }),
         _ => {}
+    }
+    // A range of numbers or dates; other text with `..` in it is searched for as is.
+    if let Some((from, to)) = s.split_once("..") {
+        let (from, to) = (from.trim(), to.trim());
+        let bound = |v: &str| v.is_empty() || v.starts_with(|c: char| c.is_ascii_digit() || c == '-');
+        if !(from.is_empty() && to.is_empty()) && bound(from) && bound(to) {
+            return Some(Filter { column: column.into(), op: Between, values: vec![from.into(), to.into()] });
+        }
     }
     // Longest prefixes first, so "!=" isn't read as "!" and ">=" as ">".
     const PREFIXES: [(&str, FilterOp); 12] = [
@@ -1555,8 +1842,8 @@ fn where_clause(
             (true, NotContains) => NotEq,
             (_, op) => op,
         };
-        if numeric && matches!(op, Eq | NotEq | Gt | Ge | Lt | Le) {
-            if let Some(bad) = f.values.iter().find(|v| v.parse::<f64>().is_err()) {
+        if numeric && matches!(op, Eq | NotEq | Gt | Ge | Lt | Le | Between) {
+            if let Some(bad) = f.values.iter().find(|v| !(op == Between && v.is_empty()) && v.parse::<f64>().is_err()) {
                 return Err(sqlx::Error::InvalidArgument(format!(
                     "\"{}\" is a numeric column; \"{bad}\" is not a number",
                     f.column
@@ -1624,6 +1911,21 @@ fn where_clause(
                 let value = f.values[0].clone();
                 format!("{col} {op} {}", typed(placeholder(value)))
             }
+            Between => {
+                let mut bounds = Vec::new();
+                if !f.values[0].is_empty() {
+                    bounds.push(format!("{col} >= {}", typed(placeholder(f.values[0].clone()))));
+                }
+                let end = f.values[1].clone();
+                if !end.is_empty() {
+                    // Before the next day, so every time on the last day is included.
+                    bounds.push(match crate::datepicker::next_day(&end).filter(|_| !numeric) {
+                        Some(next) => format!("{col} < {}", typed(placeholder(next))),
+                        None => format!("{col} <= {}", typed(placeholder(end))),
+                    });
+                }
+                bounds.join(" AND ")
+            }
             IsNull => format!("{col} IS NULL"),
             NotNull => format!("{col} IS NOT NULL"),
         };
@@ -1634,7 +1936,7 @@ fn where_clause(
 }
 
 /// Whether a column holds numbers, judged from its declared type.
-fn is_numeric(engine: Engine, data_type: &str) -> bool {
+pub(crate) fn is_numeric(engine: Engine, data_type: &str) -> bool {
     let ty = data_type.to_ascii_lowercase();
     if engine == Engine::Sqlite {
         // SQLite's type affinity rules: any type naming INT, REAL, FLOA, DOUB, NUM or DEC.
@@ -1655,7 +1957,7 @@ fn like_escape(value: &str) -> String {
 }
 
 /// MySQL types whose values are bytes, shown as a hex preview instead of text.
-fn is_binary(data_type: &str) -> bool {
+pub(crate) fn is_binary(data_type: &str) -> bool {
     matches!(
         data_type.to_ascii_lowercase().as_str(),
         "binary" | "varbinary" | "blob" | "tinyblob" | "mediumblob" | "longblob" | "bit" | "geometry"
@@ -1787,6 +2089,25 @@ mod tests {
         assert_eq!(group_digits(1_234_567), "1,234,567");
         assert_eq!(group_digits(999), "999");
         assert_eq!(quote_ident(r#"we"ird"#), r#""we""ird""#);
+    }
+
+    #[test]
+    fn parses_and_builds_ranges() {
+        let f = parse_filter("at", "2025-01-01..2025-01-31").unwrap();
+        assert_eq!((f.op, f.values.clone()), (FilterOp::Between, vec!["2025-01-01".to_string(), "2025-01-31".to_string()]));
+        assert_eq!(parse_filter("at", "..2025-01-31").unwrap().values, ["", "2025-01-31"]);
+        assert_eq!(parse_filter("n", "1..5").unwrap().op, FilterOp::Between);
+        assert_eq!(parse_filter("s", "a..b").unwrap().op, FilterOp::Contains, "text with dots is a search");
+        assert!(parse_filter("s", "..").is_some_and(|f| f.op == FilterOp::Contains));
+
+        let types: HashMap<&str, &str> = [("at", "datetime"), ("n", "int")].into_iter().collect();
+        let (sql, params) = where_clause(Engine::MySql, &[f], &types).unwrap();
+        assert_eq!(sql, " WHERE (`at` >= ? AND `at` < ?)");
+        assert_eq!(params, ["2025-01-01", "2025-02-01"]);
+        let (sql, params) = where_clause(Engine::Postgres, &[parse_filter("n", "1..5").unwrap()], &types).unwrap();
+        assert_eq!(sql, " WHERE (\"n\" >= CAST($1 AS int) AND \"n\" <= CAST($2 AS int))");
+        assert_eq!(params, ["1", "5"]);
+        assert!(where_clause(Engine::MySql, &[parse_filter("n", "1..x5").unwrap_or_else(|| parse_filter("n", "1..9x").unwrap())], &types).is_err());
     }
 
     #[test]
@@ -2168,6 +2489,44 @@ mod tests {
             let out = pool.run("postgres", "select name from users order by id desc limit 2").await.unwrap();
             assert_eq!(out.rows, vec![vec![None], vec![Some("seven".into())]]);
             pool.run("postgres", "delete from users where id > 1000").await.unwrap();
+            // Import: typed columns through casts, into a new table, in one transaction.
+            let imported = TableRef { database: "postgres".into(), schema: Some("public".into()), name: "imported".into(), display: "imported".into() };
+            let plan = ImportPlan {
+                table: imported.clone(),
+                columns: vec![
+                    Column { name: "n".into(), data_type: "bigint".into() },
+                    Column { name: "ok".into(), data_type: "boolean".into() },
+                    Column { name: "doc".into(), data_type: "jsonb".into() },
+                ],
+                create: true,
+            };
+            let rows = vec![vec![Some("1".into()), Some("true".into()), Some("{\"a\":1}".into())], vec![None, Some("false".into()), None]];
+            assert_eq!(pool.import_rows(&plan, &rows, &mut |_| {}).await.unwrap(), 2);
+            let bad = ImportPlan { create: false, ..plan.clone() };
+            assert!(pool.import_rows(&bad, &[vec![Some("x".into()), None, None]], &mut |_| {}).await.is_err());
+            let out = pool.run("postgres", "select count(*), sum(n), bool_or(ok) from imported").await.unwrap();
+            assert_eq!(out.rows[0], [Some("2".into()), Some("1".into()), Some("t".into())]);
+            pool.run("postgres", "drop table imported").await.unwrap();
+            // Export streams every matching row in full.
+            struct Collect(Vec<Column>, Vec<Vec<Option<String>>>);
+            impl RowSink for Collect {
+                fn columns(&mut self, c: &[Column]) -> Result<(), String> {
+                    self.0 = c.to_vec();
+                    Ok(())
+                }
+                fn row(&mut self, v: Vec<Option<String>>) -> Result<(), String> {
+                    self.1.push(v);
+                    Ok(())
+                }
+            }
+            let mut all = Collect(Vec::new(), Vec::new());
+            let n = pool.export_rows(&users_ref, &[], None, None, &mut all).await.unwrap();
+            assert_eq!((n, all.1.len(), all.0.len()), (1000, 1000, 2));
+            let mut some = Collect(Vec::new(), Vec::new());
+            let filters = [parse_filter("id", "<=3").unwrap()];
+            let desc = Sort { column: "id".into(), descending: true };
+            pool.export_rows(&users_ref, &filters, Some(&desc), Some(&["name".into()]), &mut some).await.unwrap();
+            assert_eq!(some.1, vec![vec![Some("u3".into())], vec![Some("u2".into())], vec![Some("u1".into())]]);
             let desc = Sort { column: "id".into(), descending: true };
             let sorted = pool.page(&users.table_ref("postgres"), 0, &[], Some(&desc)).await.unwrap();
             assert_eq!(sorted.rows[0][0].as_deref(), Some("1000"));
@@ -2233,6 +2592,28 @@ mod tests {
             let out = pool.run("shop", "select name from users order by id desc limit 2").await.unwrap();
             assert_eq!(out.rows, vec![vec![None], vec![Some("a".into())]]);
             pool.run("shop", "delete from users where id > 3").await.unwrap();
+            // Import into MySQL: append works; a failing new table is dropped again.
+            let users_t = users.table_ref("shop");
+            let plan = ImportPlan { table: users_t.clone(), columns: vec![Column { name: "name".into(), data_type: "varchar(50)".into() }], create: false };
+            assert_eq!(pool.import_rows(&plan, &[vec![Some("imp".into())]], &mut |_| {}).await.unwrap(), 1);
+            pool.run("shop", "delete from users where name = 'imp'").await.unwrap();
+            let fresh = TableRef { name: "fresh".into(), display: "fresh".into(), ..users_t.clone() };
+            let bad = ImportPlan { table: fresh, columns: vec![Column { name: "n".into(), data_type: "INT NOT NULL".into() }], create: true };
+            assert!(pool.import_rows(&bad, &[vec![None]], &mut |_| {}).await.is_err());
+            let left = pool.run("shop", "select count(*) from information_schema.tables where table_schema = 'shop' and table_name = 'fresh'").await.unwrap();
+            assert_eq!(left.rows[0][0].as_deref(), Some("0"));
+            pool.run("shop", "create table blobs (id int primary key, b varbinary(600)); \
+                              insert into blobs values (1, repeat(x'AB', 600))").await.unwrap();
+            struct Rows(Vec<Vec<Option<String>>>);
+            impl RowSink for Rows {
+                fn columns(&mut self, _: &[Column]) -> Result<(), String> { Ok(()) }
+                fn row(&mut self, v: Vec<Option<String>>) -> Result<(), String> { self.0.push(v); Ok(()) }
+            }
+            let blobs = TableRef { database: "shop".into(), schema: None, name: "blobs".into(), display: "blobs".into() };
+            let mut rows = Rows(Vec::new());
+            pool.export_rows(&blobs, &[], None, None, &mut rows).await.unwrap();
+            // Full binary value, not the grid's 32-byte preview.
+            assert_eq!(rows.0[0][1].as_ref().map(String::len), Some(2 + 1200));
             let desc = Sort { column: "name".into(), descending: true };
             let sorted = pool.page(&users.table_ref("shop"), 0, &[], Some(&desc)).await.unwrap();
             assert_eq!(sorted.rows[0][1].as_deref(), Some("c"));

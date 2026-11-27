@@ -8,17 +8,19 @@ use dioxus::prelude::*;
 use dioxus_free_icons::{
     icons::ld_icons::{
         LdCalendarClock, LdChevronRight, LdCircleAlert, LdDatabase, LdEye, LdLoaderCircle, LdPin, LdPinOff,
-        LdEllipsisVertical, LdRefreshCw, LdSquareFunction, LdSquareTerminal, LdTable, LdTableProperties, LdZap,
+        LdCopy, LdDatabaseBackup, LdEllipsisVertical, LdFileInput, LdEraser, LdPencil, LdTrash2, LdRefreshCw, LdSquareFunction, LdSquareTerminal, LdTable, LdTableProperties, LdZap,
     },
     Icon,
 };
 
 use crate::{
     app::{AppState, Collapse, SearchBox},
-    db::{DbObject, ObjectKind, TableRef},
+    db::{DbObject, Engine, ObjectKind, TableRef},
     saved::SavedQueries,
     sql,
     store::Pin,
+    importwizard::ImportWizard,
+    tableops::{TableAction, TableActionDialog},
 };
 
 /// Objects of one kind, e.g. all tables.
@@ -92,6 +94,7 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
     let state = use_context::<AppState>();
     let query = use_signal(String::new);
     let mut collapsed = use_signal(HashSet::<ObjectKind>::new);
+    let mut importing = use_signal(|| false);
     let mut objects = use_resource(move || async move {
         let selected = (state.selected_db)();
         let pool = selected.as_ref().and_then(|(c, _)| state.sessions.peek().get(c).map(|s| s.pool.clone()));
@@ -150,6 +153,15 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                 span { class: "section-label", "Tables, views, functions" }
                 button {
                     class: "icon-btn",
+                    title: "Import data from CSV, JSON, Excel or SQL",
+                    onclick: move |e| {
+                        e.stop_propagation();
+                        importing.set(true);
+                    },
+                    Icon { icon: LdFileInput }
+                }
+                button {
+                    class: "icon-btn",
                     title: "New SQL query",
                     onclick: move |e| {
                         e.stop_propagation();
@@ -179,7 +191,7 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                     }
                     SearchBox {
                         value: query,
-                        placeholder: "Search tables, views…  (Ctrl+F)",
+                        placeholder: "Search tables, views…  (Ctrl+P)",
                     }
                     SavedQueries { conn, database: db.clone(), filter: q.clone() }
                     match groups {
@@ -216,6 +228,7 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                                                 conn,
                                                 database: db.clone(),
                                                 pinned: true,
+                                                on_changed: move |_| objects.restart(),
                                             }
                                         }
                                     }
@@ -246,6 +259,7 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                                                     conn,
                                                     database: db.clone(),
                                                     pinned: false,
+                                                    on_changed: move |_| objects.restart(),
                                                 }
                                             }
                                         }
@@ -257,12 +271,21 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                 }
             }
         }
+        if let (true, Some((conn, db))) = (importing(), (state.selected_db)()) {
+            ImportWizard {
+                conn,
+                database: db,
+                append_to: None,
+                on_close: move |_| importing.set(false),
+                on_done: move |_| objects.restart(),
+            }
+        }
     }
 }
 
 /// One object row. Tables and views open their rows in the main area.
 #[component]
-fn ObjectItem(object: DbObject, conn: u64, database: String, pinned: bool) -> Element {
+fn ObjectItem(object: DbObject, conn: u64, database: String, pinned: bool, on_changed: EventHandler<()>) -> Element {
     let state = use_context::<AppState>();
     let table = object.table_ref(&database);
     let browsable = is_browsable(object.kind);
@@ -277,6 +300,30 @@ fn ObjectItem(object: DbObject, conn: u64, database: String, pinned: bool) -> El
     };
     // Right-click or the ⋯ button opens the actions menu at the pointer.
     let mut menu = use_signal(|| None::<(f64, f64)>);
+    // Drop/rename/truncate/backup waiting for confirmation.
+    let mut action = use_signal(|| None::<TableAction>);
+    let mut importing = use_signal(|| false);
+    let is_view = object.kind == ObjectKind::View;
+    let engine = state.sessions.read().get(&conn).map(|s| s.config.engine);
+    // After a drop or rename: close the table's tabs, move its pin, reload the list.
+    let finished = {
+        let (old, display, database) = (object.table_ref(&database), object.name.clone(), database.clone());
+        move |renamed: Option<String>| {
+            action.set(None);
+            let stale: Vec<u64> =
+                state.tabs.peek().iter().filter(|t| t.conn == conn && t.table == old).map(|t| t.id).collect();
+            // Only called after a drop or rename: the old table is gone either way.
+            for id in stale {
+                state.discard_tab(id);
+            }
+            // The sidebar name is schema-qualified outside `public`; keep that prefix.
+            let prefix = display.strip_suffix(old.name.as_str()).unwrap_or_default().to_string();
+            let to = renamed.map(|n| format!("{prefix}{n}"));
+            state.update(|d| d.move_pin(conn, &database, &display, to.as_deref()));
+            on_changed.call(());
+        }
+    };
+
     let mut open_menu = move |e: MouseEvent| {
         e.prevent_default();
         e.stop_propagation();
@@ -347,7 +394,47 @@ fn ObjectItem(object: DbObject, conn: u64, database: String, pinned: bool) -> El
                 conn,
                 table: object.table_ref(&database),
                 is_table: object.kind == ObjectKind::Table,
+                // SQLite can't rename a view.
+                can_rename: !(is_view && engine == Some(Engine::Sqlite)),
                 on_close: move |_| menu.set(None),
+                on_action: move |a| {
+                    menu.set(None);
+                    action.set(Some(a));
+                },
+                on_import: move |_| {
+                    menu.set(None);
+                    importing.set(true);
+                },
+            }
+        }
+        if importing() {
+            ImportWizard {
+                conn,
+                database: database.clone(),
+                append_to: Some(object.table.clone()),
+                on_close: move |_| importing.set(false),
+                on_done: move |_| on_changed.call(()),
+            }
+        }
+        if let Some(a) = action() {
+            TableActionDialog {
+                conn,
+                table: object.table_ref(&database),
+                view: is_view,
+                action: a,
+                on_close: move |_| action.set(None),
+                on_done: {
+                    let mut finished = finished.clone();
+                    move |renamed: Option<String>| {
+                        if a == TableAction::Drop || renamed.is_some() {
+                            finished(renamed);
+                        } else {
+                            // Truncate and backup leave the table as is; backups add a new one.
+                            action.set(None);
+                            on_changed.call(());
+                        }
+                    }
+                },
             }
         }
     }
@@ -361,10 +448,21 @@ fn is_browsable(kind: ObjectKind) -> bool {
 /// Actions for a table or view, shown at the pointer.
 // shortcut: not clamped to the window, so near the bottom edge it can spill off-screen.
 #[component]
-fn ObjectMenu(x: f64, y: f64, conn: u64, table: TableRef, is_table: bool, on_close: EventHandler<()>) -> Element {
+fn ObjectMenu(
+    x: f64,
+    y: f64,
+    conn: u64,
+    table: TableRef,
+    is_table: bool,
+    can_rename: bool,
+    on_close: EventHandler<()>,
+    on_action: EventHandler<TableAction>,
+    on_import: EventHandler<()>,
+) -> Element {
     let state = use_context::<AppState>();
     let t = table.clone();
     let s = table.clone();
+    let name = serde_json::to_string(&table.name).unwrap_or_default();
     rsx! {
         div {
             class: "menu-backdrop",
@@ -427,8 +525,62 @@ fn ObjectMenu(x: f64, y: f64, conn: u64, table: TableRef, is_table: bool, on_clo
                 Icon { icon: LdSquareTerminal }
                 "New query"
             }
+            div { class: "menu-sep" }
+            button {
+                class: "menu-item",
+                role: "menuitem",
+                onclick: move |_| {
+                    on_close.call(());
+                    let _ = document::eval(&format!("{}({name})", crate::table::COPY_TEXT));
+                },
+                Icon { icon: LdCopy }
+                "Copy {kind_word(is_table)} name"
+            }
+            if can_rename {
+                button {
+                    class: "menu-item",
+                    role: "menuitem",
+                    onclick: move |_| on_action.call(TableAction::Rename),
+                    Icon { icon: LdPencil }
+                    "Rename {kind_word(is_table)}"
+                }
+            }
+            if is_table {
+                button {
+                    class: "menu-item",
+                    role: "menuitem",
+                    onclick: move |_| on_import.call(()),
+                    Icon { icon: LdFileInput }
+                    "Import data…"
+                }
+                button {
+                    class: "menu-item",
+                    role: "menuitem",
+                    onclick: move |_| on_action.call(TableAction::Backup),
+                    Icon { icon: LdDatabaseBackup }
+                    "Create table backup"
+                }
+                button {
+                    class: "menu-item danger",
+                    role: "menuitem",
+                    onclick: move |_| on_action.call(TableAction::Truncate),
+                    Icon { icon: LdEraser }
+                    "Truncate table"
+                }
+            }
+            button {
+                class: "menu-item danger",
+                role: "menuitem",
+                onclick: move |_| on_action.call(TableAction::Drop),
+                Icon { icon: LdTrash2 }
+                "Drop {kind_word(is_table)}"
+            }
         }
     }
+}
+
+fn kind_word(is_table: bool) -> &'static str {
+    if is_table { "table" } else { "view" }
 }
 
 #[component]

@@ -132,7 +132,7 @@ ta.addEventListener('keydown', (e) => {
     e.preventDefault();
     dioxus.send({ t: 'format' });
   } else if (mod && !e.shiftKey && (key === 'f' || key === 'h' || key === 'g')) {
-    // Not the app-wide Ctrl+F (table search): the editor has its own.
+    // Not the app-wide Ctrl+F (column search): the editor has its own find.
     e.preventDefault();
     e.stopPropagation();
     state(false);

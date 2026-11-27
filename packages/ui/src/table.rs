@@ -10,15 +10,18 @@ use std::{
 use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
+        LdCalendarDays,
         LdBraces, LdArrowDown, LdArrowUp, LdChevronDown, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
-        LdPanelLeftClose, LdPanelLeftOpen, LdCopyPlus, LdPlus, LdTrash2, LdUndo2, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX,
+        LdPanelLeftClose, LdPanelLeftOpen, LdCopyPlus, LdDownload, LdPlus, LdRedo2, LdTrash2, LdUndo2, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX,
     },
     Icon,
 };
 
 use crate::{
+    datepicker::{is_date_type, DatePicker},
     app::{AppState, SearchBox, Session},
     db::{editable, parse_filter, Column, Filter, Sort, TableRef, FILTER_HELP},
+    dataexport::ExportDataDialog,
     json::{looks_like_json, JsonCell, JsonDoc},
     db::{save_preview, NewValue},
     querylog::LogEntry,
@@ -43,6 +46,8 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
     // Row order, and the column whose header menu is open.
     let mut sort = use_signal(|| None::<Sort>);
     let mut menu = use_signal(|| None::<usize>);
+    // Column whose date picker is open.
+    let mut date_pick = use_signal(|| None::<usize>);
     // Cell edits not yet saved, the cell being edited (row, column index), and the save dialog.
     let mut edits = use_signal(Vec::<CellEdit>::new);
     let mut editing = use_signal(|| None::<(usize, usize)>);
@@ -53,6 +58,13 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
     let next_new = use_signal(|| 1u64);
     // Loaded rows marked for deletion, by primary key.
     let mut deleted = use_signal(Vec::<RowKey>::new);
+    // Undo/redo stacks of unsaved changes, and the state they were last at.
+    let mut history = use_signal(Vec::<Pending>::new);
+    let mut future = use_signal(Vec::<Pending>::new);
+    let mut last = use_signal(Pending::default);
+    // Set while undo/redo/save writes the state, so that write isn't recorded as a new step.
+    let mut replaying = use_signal(|| false);
+    let mut exporting = use_signal(|| false);
 
     // Fetch the first page (append = false) or the next one (append = true).
     // Held in a signal so `load` captures only Copy handles and can be reused freely.
@@ -257,6 +269,11 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
             state.log_query(conn, entry);
             match result {
                 Ok(()) => {
+                    // Saved changes are in the database now; undo can't take them back.
+                    let (mut history, mut future, mut replaying) = (history, future, replaying);
+                    history.write().clear();
+                    future.write().clear();
+                    replaying.set(true);
                     edits.set(Vec::new());
                     new_rows.set(Vec::new());
                     deleted.set(Vec::new());
@@ -275,6 +292,60 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
             seen.set(n);
             if *state.active_tab.peek() == Some(id) && !*state.form_open.peek() {
                 open_save();
+            }
+        }
+    });
+
+    // Undo/redo of unsaved changes. Every change to edits/new rows/deletes is recorded by
+    // watching them, so each action (and anything that changes several at once) is one step.
+    use_effect(move || {
+        let now = Pending { edits: edits.read().clone(), new_rows: new_rows.read().clone(), deleted: deleted.read().clone() };
+        let before = last.peek().clone();
+        if now == before {
+            return;
+        }
+        if *replaying.peek() {
+            replaying.set(false);
+        } else {
+            let mut h = history.write();
+            h.push(before);
+            if h.len() > UNDO_LIMIT {
+                h.remove(0);
+            }
+            future.write().clear();
+        }
+        last.set(now);
+    });
+    // Restore `to`, moving the current state onto `onto` (the other stack).
+    let mut restore = move |to: Pending, mut onto: Signal<Vec<Pending>>| {
+        onto.write().push(last.peek().clone());
+        replaying.set(true);
+        editing.set(None);
+        editing_new.set(None);
+        edits.set(to.edits);
+        new_rows.set(to.new_rows);
+        deleted.set(to.deleted);
+    };
+    let mut seen_undo = use_signal(|| (*state.undo_request.peek(), *state.redo_request.peek()));
+    use_effect(move || {
+        let now = ((state.undo_request)(), (state.redo_request)());
+        let (undo, redo) = *seen_undo.peek();
+        if now == (undo, redo) {
+            return;
+        }
+        seen_undo.set(now);
+        if *state.active_tab.peek() != Some(id) || *state.form_open.peek() || saving.peek().is_some() {
+            return;
+        }
+        if now.0 != undo {
+            let step = history.write().pop();
+            if let Some(step) = step {
+                restore(step, future);
+            }
+        } else {
+            let step = future.write().pop();
+            if let Some(step) = step {
+                restore(step, history);
             }
         }
     });
@@ -485,11 +556,47 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                 }
                 button {
                     class: "btn",
+                    title: "Export rows to CSV, JSON, Excel or SQL",
+                    disabled: columns.read().is_empty(),
+                    onclick: move |_| exporting.set(true),
+                    Icon { icon: LdDownload }
+                    "Export"
+                }
+                button {
+                    class: "btn",
                     title: "Add a new row (saved only when you save)",
                     disabled: columns.read().is_empty(),
                     onclick: move |_| add_row(),
                     Icon { icon: LdPlus }
                     "Add row"
+                }
+                if !history.read().is_empty() || !future.read().is_empty() {
+                    span { class: "undo-group",
+                        button {
+                            class: "icon-btn",
+                            title: "Undo (Ctrl+Z)",
+                            disabled: history.read().is_empty(),
+                            onclick: move |_| {
+                                let step = history.write().pop();
+                                if let Some(step) = step {
+                                    restore(step, future);
+                                }
+                            },
+                            Icon { icon: LdUndo2 }
+                        }
+                        button {
+                            class: "icon-btn",
+                            title: "Redo (Ctrl+Shift+Z)",
+                            disabled: future.read().is_empty(),
+                            onclick: move |_| {
+                                let step = future.write().pop();
+                                if let Some(step) = step {
+                                    restore(step, history);
+                                }
+                            },
+                            Icon { icon: LdRedo2 }
+                        }
+                    }
                 }
                 if change_count > 0 {
                     button {
@@ -500,13 +607,6 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                         "Save {change_count}"
                     }
                 }
-                button {
-                    class: if panel_open() { "icon-btn on" } else { "icon-btn" },
-                    title: if panel_open() { "Hide columns panel" } else { "Show columns panel" },
-                    onclick: move |_| panel_open.toggle(),
-                    Icon { icon: LdColumns3 }
-                }
-                Guide {}
                 button {
                     class: "btn",
                     title: "Open a SQL query on this table",
@@ -523,6 +623,16 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                 button { class: "btn", onclick: move |_| load(false),
                     Icon { icon: LdRefreshCw }
                     "Refresh"
+                }
+                // Icon-only buttons stay together at the right edge.
+                div { class: "head-icons",
+                    button {
+                        class: if panel_open() { "icon-btn on" } else { "icon-btn" },
+                        title: if panel_open() { "Hide columns panel" } else { "Show columns panel" },
+                        onclick: move |_| panel_open.toggle(),
+                        Icon { icon: LdColumns3 }
+                    }
+                    Guide {}
                 }
             }
             if let Some(e) = error() {
@@ -568,6 +678,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                                                 id: "g{grid_id}-c{ci}",
                                                 class: "{cell_class(ci, false)}",
                                                 class: if menu() == Some(ci) { "menu-open" },
+                                                class: if date_pick() == Some(ci) { "menu-open" },
                                                 div {
                                                     class: "col-head",
                                                     title: "{c.name} · {c.data_type}",
@@ -631,6 +742,32 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                                                             _ => {}
                                                         }
                                                     },
+                                                }
+                                                if is_date_type(&c.data_type) {
+                                                    button {
+                                                        class: if date_pick() == Some(ci) { "icon-btn date-btn on" } else { "icon-btn date-btn" },
+                                                        title: "Pick a day or a range",
+                                                        onclick: move |_| date_pick.set(if date_pick() == Some(ci) { None } else { Some(ci) }),
+                                                        Icon { icon: LdCalendarDays }
+                                                    }
+                                                    if date_pick() == Some(ci) {
+                                                        DatePicker {
+                                                            value: filter_text.read().get(&c.name).cloned().unwrap_or_default(),
+                                                            on_pick: {
+                                                                let name = c.name.clone();
+                                                                move |v: String| {
+                                                                    if v.is_empty() {
+                                                                        filter_text.write().remove(&name);
+                                                                    } else {
+                                                                        filter_text.write().insert(name.clone(), v);
+                                                                    }
+                                                                    date_pick.set(None);
+                                                                    apply();
+                                                                }
+                                                            },
+                                                            on_close: move |_| date_pick.set(None),
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -713,6 +850,22 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                 div { class: "table-note",
                     Icon { icon: LdLoaderCircle, class: "spin" }
                     "Loading rows…"
+                }
+            }
+            if exporting() {
+                ExportDataDialog {
+                    conn,
+                    table: table.clone(),
+                    filters: applied.read().iter().filter_map(|(c, v)| parse_filter(c, v)).collect::<Vec<_>>(),
+                    sort: sort(),
+                    visible: columns
+                        .read()
+                        .iter()
+                        .filter(|c| !hidden.read().contains(&c.name))
+                        .map(|c| c.name.clone())
+                        .collect::<Vec<_>>(),
+                    all_columns: columns.read().len(),
+                    on_close: move |_| exporting.set(false),
                 }
             }
             if let (Some(st), Some(engine)) = (saving(), engine) {
@@ -867,7 +1020,7 @@ pub(crate) fn ColumnsPanel(
                         Icon { icon: LdPanelLeftClose }
                     }
                 }
-                SearchBox { value: query, placeholder: "Search columns" }
+                SearchBox { value: query, placeholder: "Search columns  (Ctrl+F)" }
                 div { class: "col-list",
                     for c in listed.iter().cloned() {
                         div {
@@ -1000,7 +1153,7 @@ pub(crate) fn filter_class(column: &str, typed: &HashMap<String, String>, applie
 }
 
 /// Filter syntax, shown in the guide popover.
-const FILTER_GUIDE: [(&str, &str); 10] = [
+const FILTER_GUIDE: [(&str, &str); 11] = [
     ("abc", "Contains; on numeric columns, equals (default with no operator)"),
     ("!abc", "Does not contain; on numeric columns, not equal"),
     ("^abc", "Starts with"),
@@ -1010,11 +1163,13 @@ const FILTER_GUIDE: [(&str, &str); 10] = [
     (">v  >=v  <v  <=v", "Greater / less than (numbers compare as numbers)"),
     ("~pat  !~pat", "LIKE / NOT LIKE with your own % and _ wildcards"),
     ("NULL  !NULL", "Is null / is not null"),
+    ("a..b  a..  ..b", "Between (numbers or dates; a date end includes that whole day). Date columns have a calendar button"),
     ("=a,b  !=a,b  a,b", "Commas give several values: any of them, or none for ! and !="),
 ];
 
-const SHORTCUT_GUIDE: [(&str, &str); 5] = [
-    ("Ctrl+F", "Search tables (or connections)"),
+const SHORTCUT_GUIDE: [(&str, &str); 6] = [
+    ("Ctrl+P", "Search tables (or connections)"),
+    ("Ctrl+F", "Search this table's columns"),
     ("Ctrl+W", "Close the active tab"),
     ("Enter", "Apply the filters (typing alone doesn't)"),
     ("Esc", "Clear the focused filter and re-apply"),
@@ -1091,15 +1246,58 @@ fn Guide() -> Element {
 
 /// Copying from the grid: selecting a cell's text in WebKit runs the selection to the end
 /// of the cell, so the clipboard got trailing newlines. Trim trailing whitespace instead.
-/// Arrow keys move focus between grid cells (installed once for every grid).
+/// Unsaved changes of a table tab, as one undo step.
+#[derive(Clone, PartialEq, Default)]
+struct Pending {
+    edits: Vec<CellEdit>,
+    new_rows: Vec<NewRow>,
+    deleted: Vec<RowKey>,
+}
+
+/// Undo steps kept per tab.
+const UNDO_LIMIT: usize = 200;
+
+/// Arrow keys move focus between grid cells (installed once for every grid). Shift+Up/Down
+/// (or Shift+click) highlights the rows from where the selection started; Escape clears it.
 /// Only acts on a focused cell, so arrows inside an editor still move the caret.
+/// Highlights are a `data-selected` attribute, which re-renders leave alone (unlike `class`).
 const GRID_NAV: &str = r#"
 if (!window.__nidoranGridNav) {
   window.__nidoranGridNav = true;
+  const clear = (tbody) => tbody.querySelectorAll('tr[data-selected]').forEach((r) => r.removeAttribute('data-selected'));
+  const select = (tbody, from, to) => {
+    clear(tbody);
+    const rows = Array.from(tbody.children);
+    let a = rows.indexOf(from), b = rows.indexOf(to);
+    if (a < 0 || b < 0) return;
+    if (a > b) [a, b] = [b, a];
+    for (let i = a; i <= b; i++) rows[i].setAttribute('data-selected', '');
+  };
+  document.addEventListener('mousedown', (e) => {
+    const td = e.target.closest ? e.target.closest('.grid tbody td') : null;
+    if (!td) {
+      document.querySelectorAll('.grid tbody').forEach(clear);
+      return;
+    }
+    const tbody = td.closest('tbody');
+    if (e.shiftKey && tbody.__anchor && tbody.contains(tbody.__anchor)) {
+      e.preventDefault(); // no text selection
+      select(tbody, tbody.__anchor, td.parentElement);
+      td.focus({ preventScroll: true });
+    } else {
+      clear(tbody);
+      tbody.__anchor = td.parentElement;
+    }
+  });
   document.addEventListener('keydown', (e) => {
     const td = e.target;
     if (!(td instanceof HTMLTableCellElement) || !td.closest('.grid tbody')) return;
-    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const tbody = td.closest('tbody');
+    if (e.key === 'Escape' && !e.shiftKey) {
+      clear(tbody);
+      return;
+    }
     const step = { ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [-1, 0], ArrowDown: [1, 0] }[e.key];
     if (!step) return;
     const row = td.parentElement;
@@ -1113,6 +1311,13 @@ if (!window.__nidoranGridNav) {
       if (next && next.classList.contains('rownum')) next = null;
     }
     e.preventDefault();
+    if (e.shiftKey && step[0]) {
+      if (!tbody.__anchor || !tbody.contains(tbody.__anchor)) tbody.__anchor = row;
+      select(tbody, tbody.__anchor, next ? next.parentElement : row);
+    } else if (!e.shiftKey && next) {
+      clear(tbody);
+      tbody.__anchor = next.parentElement;
+    }
     if (!next) return;
     next.focus({ preventScroll: true });
     next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
