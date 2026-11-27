@@ -279,7 +279,7 @@ enum OnDisk {
 }
 
 /// `~/.config/nidoran` on Linux, the app's private files dir on Android.
-fn dir() -> Option<PathBuf> {
+pub(crate) fn dir() -> Option<PathBuf> {
     #[cfg(target_os = "android")]
     {
         // shortcut: Android names an app's process after its package, so we read that instead
@@ -331,6 +331,42 @@ fn load_from(path: &Path) -> Data {
     };
     data.repair();
     data
+}
+
+/// A copy of `data` for exporting. Without `passwords`, saved passwords are blanked,
+/// including any in a connection URL; without `history`, the run history is dropped.
+pub fn export(data: &Data, passwords: bool, history: bool) -> Data {
+    let mut out = data.clone();
+    if !passwords {
+        for c in &mut out.connections {
+            c.password.clear();
+            c.url = strip_url_password(&c.url);
+            c.ssh.password.clear();
+            c.ssh.passphrase.clear();
+        }
+    }
+    if !history {
+        out.history.clear();
+    }
+    out
+}
+
+/// `scheme://user:secret@host/db` to `scheme://user@host/db`; anything else unchanged.
+fn strip_url_password(url: &str) -> String {
+    let Some(scheme_end) = url.find("://").map(|i| i + 3) else { return url.to_string() };
+    let rest = &url[scheme_end..];
+    // The credentials end at the last '@' before the path.
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let Some(at) = rest[..authority_end].rfind('@') else { return url.to_string() };
+    match rest[..at].find(':') {
+        Some(colon) => format!("{}{}{}", &url[..scheme_end], &rest[..colon], &rest[at..]),
+        None => url.to_string(),
+    }
+}
+
+/// Write an export, owner-readable only like the config file itself.
+pub fn export_to(path: &Path, data: &Data) -> Result<(), String> {
+    save_to(path, data).map_err(|e| format!("Could not write {}: {e}", path.display()))
 }
 
 /// Write to a temp file and rename, so a crash mid-write never leaves a half-written file.
@@ -386,6 +422,39 @@ mod tests {
         assert_eq!(load_from(&path), Data::default());
         assert_eq!(fs::read_to_string(path.with_extension("json.bak")).unwrap(), "{not json");
 
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn exports_without_secrets_unless_asked() {
+        let mut data = Data::default();
+        let mut a = ConnConfig { name: "a".into(), password: "hunter2".into(), ..Default::default() };
+        a.ssh.password = "sshpw".into();
+        a.ssh.passphrase = "keypass".into();
+        a.ssh.key_file = "/home/me/.ssh/id_ed25519".into();
+        data.upsert(a);
+        data.upsert(ConnConfig {
+            use_url: true,
+            url: "postgres://me:p%40ss:w@db.example.com:5432/app?sslmode=require".into(),
+            ..Default::default()
+        });
+        data.upsert(ConnConfig { use_url: true, url: "sqlite:///tmp/a.db".into(), ..Default::default() });
+
+        let safe = export(&data, false, true);
+        assert_eq!(safe.connections[0].password, "");
+        assert_eq!(safe.connections[1].url, "postgres://me@db.example.com:5432/app?sslmode=require");
+        assert_eq!(safe.connections[2].url, "sqlite:///tmp/a.db");
+        let text = serde_json::to_string(&safe).unwrap();
+        for secret in ["hunter2", "sshpw", "keypass", "p%40ss"] {
+            assert!(!text.contains(secret), "{secret} leaked");
+        }
+        assert_eq!(safe.connections[0].ssh.key_file, "/home/me/.ssh/id_ed25519", "paths are kept");
+        assert_eq!(export(&data, true, true), data);
+
+        // The export is a normal config file: it loads back as is.
+        let path = temp_path("export");
+        export_to(&path, &safe).unwrap();
+        assert_eq!(load_from(&path), safe);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

@@ -81,6 +81,65 @@ pub struct ConnConfig {
     pub url: String,
     /// Label colour (CSS hex), see [`crate::app::COLORS`].
     pub color: Option<String>,
+    pub ssh: SshConfig,
+    pub ssl: SslConfig,
+}
+
+/// How to log in to the SSH server.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SshAuth {
+    #[default]
+    Password,
+    /// A private key file, optionally encrypted with `passphrase`.
+    Key,
+    /// Keys held by the running ssh-agent (`SSH_AUTH_SOCK`).
+    Agent,
+}
+
+/// Reach the database through an SSH tunnel (see [`crate::ssh`]).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: String,
+    /// Jump host, `host` or `host:port`; empty for none.
+    pub bastion: String,
+    pub auth: SshAuth,
+    pub user: String,
+    pub password: String,
+    pub key_file: String,
+    pub passphrase: String,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: "22".into(),
+            bastion: String::new(),
+            auth: SshAuth::Password,
+            user: String::new(),
+            password: String::new(),
+            key_file: String::new(),
+            passphrase: String::new(),
+        }
+    }
+}
+
+/// TLS settings. Paths to PEM files; empty means unused.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SslConfig {
+    pub enabled: bool,
+    pub ca_cert: String,
+    pub client_cert: String,
+    pub client_key: String,
+    /// Reject a server certificate the CA can't vouch for (and, without a tunnel,
+    /// one issued for another host name).
+    pub verify: bool,
 }
 
 impl Default for ConnConfig {
@@ -98,6 +157,8 @@ impl Default for ConnConfig {
             use_url: false,
             url: String::new(),
             color: None,
+            ssh: SshConfig::default(),
+            ssl: SslConfig::default(),
         }
     }
 }
@@ -268,11 +329,88 @@ impl Pool {
 
 /// Open one real connection to surface the true error (a pool would hide it
 /// behind "pool timed out"), read the server version, then hand back a lazy pool.
-pub async fn connect(c: &ConnConfig) -> Result<(Pool, String), String> {
+/// Also returns the SSH tunnel, if one is used; the pool only works while it is kept.
+pub async fn connect(c: &ConnConfig) -> Result<(Pool, String, Option<crate::ssh::Tunnel>), String> {
     let opts = c.options()?;
-    tokio::time::timeout(CONNECT_TIMEOUT, open(opts))
+    let attempt = async {
+        let tunneled = c.ssh.enabled && c.engine != Engine::Sqlite;
+        let (opts, tunnel) = match opts.target() {
+            Some((host, port)) if tunneled => {
+                let tunnel = crate::ssh::open(&c.ssh, &host, port).await?;
+                (opts.via_local(tunnel.port), Some(tunnel))
+            }
+            _ => (opts, None),
+        };
+        let opts = if c.ssl.enabled { opts.with_ssl(&c.ssl, tunneled) } else { opts };
+        let (pool, version) = open(opts).await?;
+        Ok((pool, version, tunnel))
+    };
+    tokio::time::timeout(CONNECT_TIMEOUT, attempt)
         .await
         .map_err(|_| format!("Timed out after {}s", CONNECT_TIMEOUT.as_secs()))?
+}
+
+impl Options {
+    /// Server host and port (not for SQLite).
+    fn target(&self) -> Option<(String, u16)> {
+        match self {
+            Self::Postgres(o) => Some((o.get_host().to_string(), o.get_port())),
+            Self::MySql(o) => Some((o.get_host().to_string(), o.get_port())),
+            Self::Sqlite(_) => None,
+        }
+    }
+
+    /// Point at a local tunnel port instead of the server.
+    fn via_local(self, port: u16) -> Self {
+        match self {
+            Self::Postgres(o) => Self::Postgres(o.host("127.0.0.1").port(port)),
+            Self::MySql(o) => Self::MySql(o.host("127.0.0.1").port(port)),
+            s => s,
+        }
+    }
+
+    /// Require TLS. Through a tunnel the host name is 127.0.0.1, so only the CA is checked.
+    fn with_ssl(self, ssl: &SslConfig, tunneled: bool) -> Self {
+        use sqlx::{mysql::MySqlSslMode, postgres::PgSslMode};
+        let file = |p: &str| Some(p.trim().to_string()).filter(|p| !p.is_empty());
+        match self {
+            Self::Postgres(mut o) => {
+                o = o.ssl_mode(match (ssl.verify, tunneled) {
+                    (false, _) => PgSslMode::Require,
+                    (true, true) => PgSslMode::VerifyCa,
+                    (true, false) => PgSslMode::VerifyFull,
+                });
+                if let Some(p) = file(&ssl.ca_cert) {
+                    o = o.ssl_root_cert(p);
+                }
+                if let Some(p) = file(&ssl.client_cert) {
+                    o = o.ssl_client_cert(p);
+                }
+                if let Some(p) = file(&ssl.client_key) {
+                    o = o.ssl_client_key(p);
+                }
+                Self::Postgres(o)
+            }
+            Self::MySql(mut o) => {
+                o = o.ssl_mode(match (ssl.verify, tunneled) {
+                    (false, _) => MySqlSslMode::Required,
+                    (true, true) => MySqlSslMode::VerifyCa,
+                    (true, false) => MySqlSslMode::VerifyIdentity,
+                });
+                if let Some(p) = file(&ssl.ca_cert) {
+                    o = o.ssl_ca(p);
+                }
+                if let Some(p) = file(&ssl.client_cert) {
+                    o = o.ssl_client_cert(p);
+                }
+                if let Some(p) = file(&ssl.client_key) {
+                    o = o.ssl_client_key(p);
+                }
+                Self::MySql(o)
+            }
+            s => s,
+        }
+    }
 }
 
 async fn open(opts: Options) -> Result<(Pool, String), String> {
@@ -1159,6 +1297,11 @@ impl Binder {
         format!("UPDATE {}{nl}SET {}{nl}WHERE {}", relation(self.engine, table), set.join(sep), self.key(&u.key))
     }
 
+    fn delete(&mut self, table: &TableRef, key: &[CellValue]) -> String {
+        let nl = if self.literal { "\n" } else { " " };
+        format!("DELETE FROM {}{nl}WHERE {}", relation(self.engine, table), self.key(key))
+    }
+
     fn insert(&mut self, table: &TableRef, row: &RowInsert) -> String {
         let rel = relation(self.engine, table);
         let nl = if self.literal { "\n" } else { " " };
@@ -1189,11 +1332,20 @@ impl Binder {
     }
 }
 
+/// Everything a save does to one table, run in this order. `deletes` are primary keys.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct RowChanges {
+    pub updates: Vec<RowUpdate>,
+    pub inserts: Vec<RowInsert>,
+    pub deletes: Vec<Vec<CellValue>>,
+}
+
 /// The statements a save will run, with values written in, for showing first.
-pub fn save_preview(engine: Engine, table: &TableRef, updates: &[RowUpdate], inserts: &[RowInsert]) -> String {
+pub fn save_preview(engine: Engine, table: &TableRef, changes: &RowChanges) -> String {
     let mut b = Binder { engine, literal: true, params: Vec::new() };
-    let mut out: Vec<String> = updates.iter().map(|u| b.update(table, u) + ";").collect();
-    out.extend(inserts.iter().map(|r| b.insert(table, r) + ";"));
+    let mut out: Vec<String> = changes.updates.iter().map(|u| b.update(table, u) + ";").collect();
+    out.extend(changes.inserts.iter().map(|r| b.insert(table, r) + ";"));
+    out.extend(changes.deletes.iter().map(|k| b.delete(table, k) + ";"));
     out.join("\n\n")
 }
 
@@ -1233,11 +1385,11 @@ impl Pool {
     /// Save row edits to `table` in one transaction.
     #[cfg(test)]
     pub async fn update_rows(&self, table: &TableRef, updates: &[RowUpdate]) -> Result<(), String> {
-        self.save_rows(table, updates, &[]).await
+        self.save_rows(table, &RowChanges { updates: updates.to_vec(), ..Default::default() }).await
     }
 
-    /// Run `updates` then `inserts` against `table` in one transaction.
-    pub async fn save_rows(&self, table: &TableRef, updates: &[RowUpdate], inserts: &[RowInsert]) -> Result<(), String> {
+    /// Run updates, inserts, then deletes against `table` in one transaction.
+    pub async fn save_rows(&self, table: &TableRef, changes: &RowChanges) -> Result<(), String> {
         let engine = match self {
             Self::Postgres(_) => Engine::Postgres,
             Self::MySql(_) => Engine::MySql,
@@ -1248,12 +1400,12 @@ impl Pool {
         };
         // (sql, params, what it should do) per statement.
         let mut statements: Vec<(String, Vec<String>, String)> = Vec::new();
-        for u in updates {
+        for u in &changes.updates {
             let mut b = Binder { engine, literal: false, params: Vec::new() };
             let sql = b.update(table, u);
             statements.push((sql, b.params, format!("update 1 row where {}", describe(&u.key))));
         }
-        for r in inserts {
+        for r in &changes.inserts {
             let mut b = Binder { engine, literal: false, params: Vec::new() };
             let sql = b.insert(table, r);
             let what = match &r.copy_of {
@@ -1261,6 +1413,11 @@ impl Pool {
                 None => "insert 1 row".into(),
             };
             statements.push((sql, b.params, what));
+        }
+        for key in &changes.deletes {
+            let mut b = Binder { engine, literal: false, params: Vec::new() };
+            let sql = b.delete(table, key);
+            statements.push((sql, b.params, format!("delete 1 row where {}", describe(key))));
         }
         let result = match self {
             Self::Postgres(p) => {
@@ -1703,7 +1860,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("nidoran-page-{}.db", std::process::id()));
         std::fs::File::create(&path).unwrap();
         let c = ConnConfig { engine: Engine::Sqlite, database: path.display().to_string(), ..Default::default() };
-        let (pool, _) = connect(&c).await.unwrap();
+        let (pool, _, _) = connect(&c).await.unwrap();
         if let Pool::Sqlite(p) = &pool {
             sqlx::query(r#"CREATE TABLE "odd ""name""" (id INTEGER, price REAL, note TEXT, raw BLOB)"#).execute(p).await.unwrap();
             sqlx::query(r#"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 250)
@@ -1755,7 +1912,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("nidoran-edit-{}.db", std::process::id()));
         std::fs::File::create(&path).unwrap();
         let c = ConnConfig { engine: Engine::Sqlite, database: path.display().to_string(), ..Default::default() };
-        let (pool, _) = connect(&c).await.unwrap();
+        let (pool, _, _) = connect(&c).await.unwrap();
         pool.run("main", "create table t (id integer primary key, name text, note text); \
                           insert into t values (1, 'a', 'x'), (2, 'b', null)").await.unwrap();
         let table = TableRef { database: "main".into(), schema: None, name: "t".into(), display: "t".into() };
@@ -1771,7 +1928,7 @@ mod tests {
             update("2", vec![cell("note", Some("new"))]),
         ];
         assert_eq!(
-            save_preview(Engine::Sqlite, &table, &edits[..1], &[]),
+            save_preview(Engine::Sqlite, &table, &RowChanges { updates: edits[..1].to_vec(), ..Default::default() }),
             "UPDATE \"main\".\"t\"\nSET \"name\" = 'it''s',\n    \"note\" = NULL\nWHERE \"id\" = '1';"
         );
         pool.update_rows(&table, &edits).await.unwrap();
@@ -1799,10 +1956,10 @@ mod tests {
             ins(vec![("id", NewValue::Default), ("name", NewValue::Copy), ("note", NewValue::Value(Some("copied".into())))], Some("1")),
         ];
         assert_eq!(
-            save_preview(Engine::Sqlite, &table, &[], &rows[2..]),
+            save_preview(Engine::Sqlite, &table, &RowChanges { inserts: rows[2..].to_vec(), ..Default::default() }),
             "INSERT INTO \"main\".\"t\" (\"name\", \"note\")\nSELECT \"name\", 'copied'\nFROM \"main\".\"t\"\nWHERE \"id\" = '1';"
         );
-        pool.save_rows(&table, &[], &rows).await.unwrap();
+        pool.save_rows(&table, &RowChanges { inserts: rows.to_vec(), ..Default::default() }).await.unwrap();
         let out = pool.run("main", "select id, name, note from t where id > 2 order by id").await.unwrap().rows;
         assert_eq!(
             out,
@@ -1815,9 +1972,24 @@ mod tests {
         // Copying a row that's gone saves nothing, updates included.
         let gone = [ins(vec![("name", NewValue::Copy)], Some("99"))];
         let upd = [update("2", vec![cell("name", Some("never"))])];
-        assert!(pool.save_rows(&table, &upd, &gone).await.is_err());
+        assert!(pool
+            .save_rows(&table, &RowChanges { updates: upd.to_vec(), inserts: gone.to_vec(), ..Default::default() })
+            .await
+            .is_err());
         let out = pool.run("main", "select name from t where id = 2").await.unwrap().rows;
         assert_eq!(out[0][0].as_deref(), Some("b"));
+
+        // Deletes: run last, one row each; a missing row cancels the whole save.
+        let key = |id: &str| vec![cell("id", Some(id))];
+        assert_eq!(
+            save_preview(Engine::Sqlite, &table, &RowChanges { deletes: vec![key("10")], ..Default::default() }),
+            "DELETE FROM \"main\".\"t\"\nWHERE \"id\" = '10';"
+        );
+        let missing = RowChanges { deletes: vec![key("10"), key("99")], ..Default::default() };
+        assert!(pool.save_rows(&table, &missing).await.is_err());
+        pool.save_rows(&table, &RowChanges { deletes: vec![key("10"), key("11")], ..Default::default() }).await.unwrap();
+        let ids = pool.run("main", "select id from t order by id").await.unwrap().rows;
+        assert_eq!(ids, vec![vec![Some("1".into())], vec![Some("2".into())], vec![Some("3".into())]]);
 
         assert!(editable("text", Some("short")));
         assert!(!editable("text", Some(&"x".repeat(CELL_LIMIT as usize))), "may be cut off");
@@ -1832,7 +2004,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("nidoran-run-{}.db", std::process::id()));
         std::fs::File::create(&path).unwrap();
         let c = ConnConfig { engine: Engine::Sqlite, database: path.display().to_string(), ..Default::default() };
-        let (pool, _) = connect(&c).await.unwrap();
+        let (pool, _, _) = connect(&c).await.unwrap();
         let out = pool
             .run("main", "create table t (id integer, name text, data blob); insert into t values (1, 'a', x'0102'), (2, null, null)")
             .await
@@ -1866,7 +2038,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("nidoran-browse-{}.db", std::process::id()));
         std::fs::File::create(&path).unwrap();
         let c = ConnConfig { engine: Engine::Sqlite, database: path.display().to_string(), ..Default::default() };
-        let (pool, _) = connect(&c).await.unwrap();
+        let (pool, _, _) = connect(&c).await.unwrap();
         if let Pool::Sqlite(p) = &pool {
             for sql in [
                 "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)",
@@ -1904,7 +2076,7 @@ mod tests {
             database: path.display().to_string(),
             ..Default::default()
         };
-        let (pool, version) = connect(&c).await.unwrap();
+        let (pool, version, _) = connect(&c).await.unwrap();
         assert!(version.starts_with("SQLite 3"), "{version}");
         pool.close().await;
 
@@ -1913,7 +2085,7 @@ mod tests {
             url: format!("sqlite://{}", path.display()),
             ..Default::default()
         };
-        let (pool, _) = connect(&by_url).await.unwrap();
+        let (pool, _, _) = connect(&by_url).await.unwrap();
         pool.close().await;
         std::fs::remove_file(&path).unwrap();
 
@@ -1939,7 +2111,7 @@ mod tests {
         // function add, procedure noop, trigger fn touch, billing.invoices, database analytics
         if let Ok(url) = std::env::var("NIDORAN_TEST_PG") {
             let c = ConnConfig { use_url: true, url, ..Default::default() };
-            let (pool, version) = connect(&c).await.unwrap();
+            let (pool, version, _) = connect(&c).await.unwrap();
             assert!(version.starts_with("PostgreSQL"), "{version}");
             let dbs = pool.databases().await.unwrap();
             assert!(dbs.contains(&"analytics".to_string()) && !dbs.contains(&"template0".to_string()), "{dbs:?}");
@@ -1992,7 +2164,7 @@ mod tests {
                 copy_of: Some(vec![cell("id", "integer", "7")]),
             };
             let blank = RowInsert { values: vec![], copy_of: None };
-            pool.save_rows(&users_ref, &[], &[copy, blank]).await.unwrap();
+            pool.save_rows(&users_ref, &RowChanges { inserts: vec![copy, blank], ..Default::default() }).await.unwrap();
             let out = pool.run("postgres", "select name from users order by id desc limit 2").await.unwrap();
             assert_eq!(out.rows, vec![vec![None], vec![Some("seven".into())]]);
             pool.run("postgres", "delete from users where id > 1000").await.unwrap();
@@ -2011,7 +2183,7 @@ mod tests {
         // function add2, event nightly
         if let Ok(url) = std::env::var("NIDORAN_TEST_MYSQL") {
             let c = ConnConfig { use_url: true, url, ..Default::default() };
-            let (pool, version) = connect(&c).await.unwrap();
+            let (pool, version, _) = connect(&c).await.unwrap();
             assert!(version.starts_with("MySQL"), "{version}");
             let dbs = pool.databases().await.unwrap();
             assert!(dbs.contains(&"shop".to_string()) && dbs.contains(&"information_schema".to_string()), "{dbs:?}");
@@ -2057,7 +2229,7 @@ mod tests {
                 copy_of: Some(vec![cell("id", "1")]),
             };
             let blank = RowInsert { values: vec![], copy_of: None };
-            pool.save_rows(&users.table_ref("shop"), &[], &[copy, blank]).await.unwrap();
+            pool.save_rows(&users.table_ref("shop"), &RowChanges { inserts: vec![copy, blank], ..Default::default() }).await.unwrap();
             let out = pool.run("shop", "select name from users order by id desc limit 2").await.unwrap();
             assert_eq!(out.rows, vec![vec![None], vec![Some("a".into())]]);
             pool.run("shop", "delete from users where id > 3").await.unwrap();
@@ -2072,4 +2244,20 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn tunnels_and_tls_rewrite_connect_options() {
+        let c = ConnConfig { host: "db.internal".into(), ..Default::default() };
+        let opts = c.options().unwrap();
+        assert_eq!(opts.target(), Some(("db.internal".to_string(), 5432)));
+        let local = opts.via_local(40000).with_ssl(&SslConfig { enabled: true, verify: true, ..Default::default() }, true);
+        let Options::Postgres(o) = local else { panic!("postgres") };
+        assert_eq!((o.get_host(), o.get_port()), ("127.0.0.1", 40000));
+        assert!(matches!(o.get_ssl_mode(), sqlx::postgres::PgSslMode::VerifyCa), "a tunnel can't match the host name");
+        let lite = ConnConfig { engine: Engine::Sqlite, database: "/tmp/x.db".into(), ..Default::default() };
+        assert_eq!(lite.options().unwrap().target(), None);
+        // Older saved connections load without the new sections.
+        let old: ConnConfig = serde_json::from_str(r#"{"name":"x"}"#).unwrap();
+        assert!(!old.ssh.enabled && old.ssh.port == "22" && !old.ssl.enabled);
+    }
 }

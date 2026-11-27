@@ -11,9 +11,10 @@ use dioxus_free_icons::{
 };
 
 use crate::{
-    db::{self, ConnConfig, Engine, Pool, TableRef},
+    db::{self, ConnConfig, Engine, Pool, SshAuth, TableRef},
     json::{JsonDoc, JsonModal, JsonTab},
     query::QueryView,
+    querylog::{self, LogEntry},
     sidebar::Sidebar,
     structure::StructureView,
     table::{TabBar, TableView},
@@ -29,6 +30,9 @@ pub(crate) struct Session {
     pub config: ConnConfig,
     pub pool: Pool,
     pub version: String,
+    /// The SSH tunnel the pool connects through; forwarding stops when the last clone goes.
+    #[allow(dead_code)]
+    pub tunnel: Option<std::sync::Arc<crate::ssh::Tunnel>>,
 }
 
 /// App-wide state, shared through context.
@@ -67,6 +71,8 @@ pub(crate) struct AppState {
     pub dirty_tabs: Signal<HashSet<u64>>,
     /// Dirty tab waiting for the user to confirm closing it.
     pub closing: Signal<Option<u64>>,
+    /// Queries run, newest first; mirrors the log file (see [`crate::querylog`]).
+    pub query_log: Signal<Vec<LogEntry>>,
 }
 
 /// Label colours for connections and projects, picked in the sidebar.
@@ -99,6 +105,20 @@ pub(crate) struct Tab {
 }
 
 impl AppState {
+    /// Record a query run on connection `conn` in the log file and the log view.
+    pub fn log_query(mut self, conn: u64, mut entry: LogEntry) {
+        if let Some(c) = self.data.peek().connections.iter().find(|c| c.id == conn) {
+            entry.conn_name = c.display_name();
+            entry.engine = c.engine.label().to_string();
+        }
+        entry.conn = conn;
+        entry.at = querylog::now();
+        if let Err(e) = querylog::append(&entry) {
+            self.save_error.set(Some(e));
+        }
+        self.query_log.write().insert(0, entry);
+    }
+
     /// Change saved data and write it to disk.
     pub fn update(mut self, change: impl FnOnce(&mut Data)) {
         change(&mut self.data.write());
@@ -130,9 +150,10 @@ impl AppState {
         let result = db::connect(&config).await;
         self.connecting.write().remove(&id);
         match result {
-            Ok((pool, version)) => {
+            Ok((pool, version, tunnel)) => {
                 let db = config.default_database();
-                self.sessions.write().insert(id, Session { config, pool, version });
+                let tunnel = tunnel.map(std::sync::Arc::new);
+                self.sessions.write().insert(id, Session { config, pool, version, tunnel });
                 self.focused.set(Some(id));
                 if let Some(db) = db {
                     self.selected_db.set(Some((id, db)));
@@ -326,6 +347,7 @@ pub fn App() -> Element {
             json_modal: Signal::new(None),
             dirty_tabs: Signal::new(HashSet::new()),
             closing: Signal::new(None),
+            query_log: Signal::new(querylog::load()),
         }
     });
     let show_table = !(state.form_open)() && state.active_tab.read().is_some();
@@ -405,6 +427,7 @@ pub fn App() -> Element {
                                     database: tab.table.database,
                                     title: tab.table.display,
                                     text,
+                                    on_save: None,
                                 },
                                 visible: (state.active_tab)() == Some(tab.id),
                             }
@@ -487,11 +510,203 @@ fn CloseConfirm() -> Element {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum FormTab {
+    General,
+    Ssh,
+    Ssl,
+}
+
+/// SSH tunnel settings of the connection being edited.
+#[component]
+fn SshForm(draft: Signal<ConnConfig>) -> Element {
+    let ssh = draft.read().ssh.clone();
+    let off = !ssh.enabled;
+    rsx! {
+        label { class: "check",
+            input {
+                r#type: "checkbox",
+                checked: ssh.enabled,
+                onchange: move |e| draft.write().ssh.enabled = e.checked(),
+            }
+            "Use SSH tunnel"
+        }
+        p { class: "hint",
+            "The database host and port (General tab) are reached from the SSH server, so \"localhost\" there means the SSH server itself."
+        }
+        fieldset { class: "fields", disabled: off,
+            div { class: "row",
+                Field {
+                    label: "SSH host",
+                    class: "grow",
+                    value: ssh.host.clone(),
+                    oninput: move |v| draft.write().ssh.host = v,
+                }
+                Field {
+                    label: "Port",
+                    class: "port",
+                    value: ssh.port.clone(),
+                    oninput: move |v| draft.write().ssh.port = v,
+                }
+            }
+            Field {
+                label: "Bastion host (jump host)",
+                placeholder: "Optional: host or host:port, same login as the SSH host",
+                value: ssh.bastion.clone(),
+                oninput: move |v| draft.write().ssh.bastion = v,
+            }
+            label { class: "field",
+                span { class: "field-label", "SSH authentication" }
+                select {
+                    onchange: move |e| {
+                        draft.write().ssh.auth = match e.value().as_str() {
+                            "key" => SshAuth::Key,
+                            "agent" => SshAuth::Agent,
+                            _ => SshAuth::Password,
+                        };
+                    },
+                    option {
+                        value: "password",
+                        selected: ssh.auth == SshAuth::Password,
+                        "Username & password"
+                    }
+                    option { value: "key", selected: ssh.auth == SshAuth::Key, "Private key file" }
+                    option { value: "agent", selected: ssh.auth == SshAuth::Agent, "SSH agent" }
+                }
+            }
+            div { class: "row",
+                Field {
+                    label: "Login",
+                    class: "grow",
+                    value: ssh.user.clone(),
+                    oninput: move |v| draft.write().ssh.user = v,
+                }
+                if ssh.auth == SshAuth::Password {
+                    Field {
+                        label: "Password",
+                        class: "grow",
+                        kind: "password",
+                        value: ssh.password.clone(),
+                        oninput: move |v| draft.write().ssh.password = v,
+                    }
+                }
+            }
+            if ssh.auth == SshAuth::Key {
+                PathField {
+                    label: "Private key file",
+                    placeholder: "~/.ssh/id_ed25519",
+                    value: ssh.key_file.clone(),
+                    oninput: move |v| draft.write().ssh.key_file = v,
+                }
+                Field {
+                    label: "Key passphrase",
+                    placeholder: "Only if the key is encrypted",
+                    kind: "password",
+                    value: ssh.passphrase.clone(),
+                    oninput: move |v| draft.write().ssh.passphrase = v,
+                }
+            }
+        }
+    }
+}
+
+/// TLS settings of the connection being edited.
+#[component]
+fn SslForm(draft: Signal<ConnConfig>) -> Element {
+    let ssl = draft.read().ssl.clone();
+    rsx! {
+        label { class: "check",
+            input {
+                r#type: "checkbox",
+                checked: ssl.enabled,
+                onchange: move |e| draft.write().ssl.enabled = e.checked(),
+            }
+            "Use SSL"
+        }
+        fieldset { class: "fields", disabled: !ssl.enabled,
+            PathField {
+                label: "CA certificate (optional)",
+                placeholder: "PEM file",
+                value: ssl.ca_cert.clone(),
+                oninput: move |v| draft.write().ssl.ca_cert = v,
+            }
+            PathField {
+                label: "Client certificate (optional)",
+                placeholder: "PEM file",
+                value: ssl.client_cert.clone(),
+                oninput: move |v| draft.write().ssl.client_cert = v,
+            }
+            PathField {
+                label: "Client key file (optional)",
+                placeholder: "PEM file, unencrypted",
+                value: ssl.client_key.clone(),
+                oninput: move |v| draft.write().ssl.client_key = v,
+            }
+            label { class: "check",
+                input {
+                    r#type: "checkbox",
+                    checked: ssl.verify,
+                    onchange: move |e| draft.write().ssl.verify = e.checked(),
+                }
+                "Reject unauthorized (verify the server certificate)"
+            }
+        }
+    }
+}
+
+/// A file path input with a Browse button where a native file picker exists.
+#[component]
+fn PathField(label: String, value: String, oninput: EventHandler<String>, #[props(default)] placeholder: String) -> Element {
+    rsx! {
+        label { class: "field",
+            span { class: "field-label", "{label}" }
+            div { class: "path-input",
+                input {
+                    value,
+                    placeholder,
+                    spellcheck: false,
+                    autocomplete: "off",
+                    autocapitalize: "off",
+                    oninput: move |e| oninput.call(e.value()),
+                }
+                if cfg!(feature = "desktop") {
+                    button {
+                        class: "btn",
+                        r#type: "button",
+                        onclick: move |e| {
+                            // Inside a label, a click would also focus the input.
+                            e.prevent_default();
+                            async move {
+                                if let Some(path) = pick_file().await {
+                                    oninput.call(path);
+                                }
+                            }
+                        },
+                        "Browse"
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+async fn pick_file() -> Option<String> {
+    let file = rfd::AsyncFileDialog::new().pick_file().await?;
+    Some(file.path().to_string_lossy().into_owned())
+}
+
+#[cfg(not(feature = "desktop"))]
+async fn pick_file() -> Option<String> {
+    None
+}
+
 #[component]
 fn ConnectionForm() -> Element {
     let state = use_context::<AppState>();
     let AppState { mut draft, mut editing, mut form_open, data, .. } = state;
     let mut status = use_signal(|| Status::Idle);
+    let mut tab = use_signal(|| FormTab::General);
     let busy = status() == Status::Busy;
     let engine = draft.read().engine;
     let use_url = draft.read().use_url;
@@ -505,7 +720,8 @@ fn ConnectionForm() -> Element {
     let test = move |_| async move {
         status.set(Status::Busy);
         status.set(match db::connect(&draft()).await {
-            Ok((pool, version)) => {
+            // The tunnel stays up until the pool has closed.
+            Ok((pool, version, _tunnel)) => {
                 pool.close().await;
                 Status::Ok(format!("Connection OK · {version}"))
             }
@@ -569,106 +785,132 @@ fn ConnectionForm() -> Element {
                 }
                 p { class: "muted", "Connect to a PostgreSQL, MySQL or SQLite database." }
             }
+            if engine != Engine::Sqlite {
+                div { class: "form-tabs", role: "tablist",
+                    for (t, label, on) in [
+                        (FormTab::General, "General", false),
+                        (FormTab::Ssh, "SSH tunnel", draft.read().ssh.enabled),
+                        (FormTab::Ssl, "SSL", draft.read().ssl.enabled),
+                    ]
+                    {
+                        button {
+                            class: if tab() == t { "form-tab active" } else { "form-tab" },
+                            role: "tab",
+                            onclick: move |_| tab.set(t),
+                            "{label}"
+                            if on {
+                                span { class: "dot on", title: "Enabled" }
+                            }
+                        }
+                    }
+                }
+            }
             div { class: "card",
-                div { class: "segmented",
-                    button {
-                        class: if use_url { "seg" } else { "seg active" },
-                        onclick: move |_| draft.write().use_url = false,
-                        Icon { icon: LdSlidersHorizontal }
-                        "Parameters"
-                    }
-                    button {
-                        class: if use_url { "seg active" } else { "seg" },
-                        onclick: move |_| draft.write().use_url = true,
-                        Icon { icon: LdLink }
-                        "Connection URL"
-                    }
-                }
-                Field {
-                    label: "Name",
-                    placeholder: "Optional",
-                    value: draft.read().name.clone(),
-                    oninput: move |v| draft.write().name = v,
-                }
-                if !projects.is_empty() {
-                    label { class: "field",
-                        span { class: "field-label", "Project" }
-                        select { onchange: move |e| draft.write().project = e.value().parse().ok(),
-                            option { value: "", selected: project.is_none(), "No project" }
-                            for p in projects {
-                                option {
-                                    value: "{p.id}",
-                                    selected: project == Some(p.id),
-                                    "{p.name}"
-                                }
-                            }
-                        }
-                    }
-                }
-                if use_url {
-                    Field {
-                        label: "Connection URL",
-                        placeholder: "postgres://user:password@host:5432/database",
-                        value: draft.read().url.clone(),
-                        oninput: move |v| draft.with_mut(|d| d.set_url(v)),
-                    }
-                    p { class: "hint", "{url_hint}" }
+                if engine != Engine::Sqlite && tab() == FormTab::Ssh {
+                    SshForm { draft }
+                } else if engine != Engine::Sqlite && tab() == FormTab::Ssl {
+                    SslForm { draft }
                 } else {
-                    div { class: "field",
-                        span { class: "field-label", "Database type" }
-                        div { class: "segmented",
-                            for e in Engine::ALL {
-                                button {
-                                    class: if e == engine { "seg active" } else { "seg" },
-                                    onclick: move |_| draft.with_mut(|d| d.set_engine(e)),
-                                    {engine_icon(e)}
-                                    "{e.label()}"
+                    div { class: "segmented",
+                        button {
+                            class: if use_url { "seg" } else { "seg active" },
+                            onclick: move |_| draft.write().use_url = false,
+                            Icon { icon: LdSlidersHorizontal }
+                            "Parameters"
+                        }
+                        button {
+                            class: if use_url { "seg active" } else { "seg" },
+                            onclick: move |_| draft.write().use_url = true,
+                            Icon { icon: LdLink }
+                            "Connection URL"
+                        }
+                    }
+                    Field {
+                        label: "Name",
+                        placeholder: "Optional",
+                        value: draft.read().name.clone(),
+                        oninput: move |v| draft.write().name = v,
+                    }
+                    if !projects.is_empty() {
+                        label { class: "field",
+                            span { class: "field-label", "Project" }
+                            select { onchange: move |e| draft.write().project = e.value().parse().ok(),
+                                option { value: "", selected: project.is_none(), "No project" }
+                                for p in projects {
+                                    option {
+                                        value: "{p.id}",
+                                        selected: project == Some(p.id),
+                                        "{p.name}"
+                                    }
                                 }
                             }
                         }
                     }
-                    if engine == Engine::Sqlite {
+                    if use_url {
                         Field {
-                            label: "Database file",
-                            placeholder: "/path/to/database.db",
-                            value: draft.read().database.clone(),
-                            oninput: move |v| draft.write().database = v,
+                            label: "Connection URL",
+                            placeholder: "postgres://user:password@host:5432/database",
+                            value: draft.read().url.clone(),
+                            oninput: move |v| draft.with_mut(|d| d.set_url(v)),
                         }
+                        p { class: "hint", "{url_hint}" }
                     } else {
-                        div { class: "row",
-                            Field {
-                                label: "Host",
-                                class: "grow",
-                                value: draft.read().host.clone(),
-                                oninput: move |v| draft.write().host = v,
-                            }
-                            Field {
-                                label: "Port",
-                                class: "port",
-                                value: draft.read().port.clone(),
-                                oninput: move |v| draft.write().port = v,
-                            }
-                        }
-                        div { class: "row",
-                            Field {
-                                label: "User",
-                                class: "grow",
-                                value: draft.read().user.clone(),
-                                oninput: move |v| draft.write().user = v,
-                            }
-                            Field {
-                                label: "Password",
-                                class: "grow",
-                                kind: "password",
-                                value: draft.read().password.clone(),
-                                oninput: move |v| draft.write().password = v,
+                        div { class: "field",
+                            span { class: "field-label", "Database type" }
+                            div { class: "segmented",
+                                for e in Engine::ALL {
+                                    button {
+                                        class: if e == engine { "seg active" } else { "seg" },
+                                        onclick: move |_| draft.with_mut(|d| d.set_engine(e)),
+                                        {engine_icon(e)}
+                                        "{e.label()}"
+                                    }
+                                }
                             }
                         }
-                        Field {
-                            label: "Database",
-                            placeholder: "Optional",
-                            value: draft.read().database.clone(),
-                            oninput: move |v| draft.write().database = v,
+                        if engine == Engine::Sqlite {
+                            Field {
+                                label: "Database file",
+                                placeholder: "/path/to/database.db",
+                                value: draft.read().database.clone(),
+                                oninput: move |v| draft.write().database = v,
+                            }
+                        } else {
+                            div { class: "row",
+                                Field {
+                                    label: "Host",
+                                    class: "grow",
+                                    value: draft.read().host.clone(),
+                                    oninput: move |v| draft.write().host = v,
+                                }
+                                Field {
+                                    label: "Port",
+                                    class: "port",
+                                    value: draft.read().port.clone(),
+                                    oninput: move |v| draft.write().port = v,
+                                }
+                            }
+                            div { class: "row",
+                                Field {
+                                    label: "User",
+                                    class: "grow",
+                                    value: draft.read().user.clone(),
+                                    oninput: move |v| draft.write().user = v,
+                                }
+                                Field {
+                                    label: "Password",
+                                    class: "grow",
+                                    kind: "password",
+                                    value: draft.read().password.clone(),
+                                    oninput: move |v| draft.write().password = v,
+                                }
+                            }
+                            Field {
+                                label: "Database",
+                                placeholder: "Optional",
+                                value: draft.read().database.clone(),
+                                oninput: move |v| draft.write().database = v,
+                            }
                         }
                     }
                 }

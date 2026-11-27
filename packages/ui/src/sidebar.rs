@@ -8,14 +8,16 @@
 use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
-        LdChevronRight, LdCircleAlert, LdDatabase, LdFolder, LdFolderOpen, LdFolderPlus,
-        LdBan, LdLoaderCircle, LdPalette, LdPencil, LdPlus, LdTrash2, LdUnplug,
+        LdDownload, LdChevronRight, LdCircleAlert, LdDatabase, LdFolder, LdFolderOpen, LdFolderPlus,
+        LdBan, LdLoaderCircle, LdScrollText, LdPalette, LdPencil, LdPlus, LdTrash2, LdUnplug,
     },
     Icon,
 };
 
 use crate::{
     app::{engine_icon, AppState, Collapse, SearchBox, COLORS},
+    export::ExportDialog,
+    querylog::QueryLogDialog,
     browser::{DatabaseList, ObjectsPanel},
     db::ConnConfig,
     store::Project,
@@ -182,6 +184,9 @@ pub fn Sidebar() -> Element {
     let conn_grow = grow(conn_open(), split());
     let objects_grow = grow(objects_open(), 1.0 - split());
 
+    let mut exporting = use_signal(|| false);
+    let mut logging = use_signal(|| false);
+
     rsx! {
         aside {
             class: if splitting().is_some() { "sidebar splitting" } else { "sidebar" },
@@ -199,6 +204,28 @@ pub fn Sidebar() -> Element {
                         Icon { icon: LdDatabase }
                     }
                     "Nidoran"
+                    span { class: "spacer" }
+                    button {
+                        class: "icon-btn",
+                        title: "Export config (connections, projects, saved queries…)",
+                        // Not a window drag.
+                        onmousedown: move |e| e.stop_propagation(),
+                        onclick: move |_| exporting.set(true),
+                        Icon { icon: LdDownload }
+                    }
+                    button {
+                        class: "icon-btn",
+                        title: "Query log",
+                        onmousedown: move |e| e.stop_propagation(),
+                        onclick: move |_| logging.set(true),
+                        Icon { icon: LdScrollText }
+                    }
+                }
+                if exporting() {
+                    ExportDialog { open: exporting }
+                }
+                if logging() {
+                    QueryLogDialog { open: logging }
                 }
             }
             div {
@@ -599,10 +626,18 @@ fn activate(state: AppState, conn: ConnConfig, mut expanded: Signal<bool>) {
 fn ColorPicker(id: u64, current: Option<String>) -> Element {
     let state = use_context::<AppState>();
     let mut open = use_signal(|| false);
+    // The native colour dialog takes the pointer away; keep the strip (and its input) mounted meanwhile.
+    let mut custom = use_signal(|| false);
+    let mut button = use_signal(|| None::<std::rc::Rc<MountedData>>);
+    // Viewport position for the strip: right of the button, vertically centred on it.
+    let mut pos = use_signal(|| (0.0, 0.0));
     let mut pick = move |color: Option<String>| {
         state.update(|d| d.set_color(id, color));
         open.set(false);
+        custom.set(false);
     };
+    let is_custom = current.as_deref().is_some_and(|c| !COLORS.iter().any(|(_, h)| *h == c));
+    let custom_value = current.clone().unwrap_or_else(|| "#b56576".into());
 
     rsx! {
         span {
@@ -610,21 +645,56 @@ fn ColorPicker(id: u64, current: Option<String>) -> Element {
             // Keep clicks here from connecting, toggling the project or starting a drag.
             onmousedown: move |e| e.stop_propagation(),
             onclick: move |e| e.stop_propagation(),
-            onmouseleave: move |_| open.set(false),
+            onmouseleave: move |_| {
+                if !custom() {
+                    open.set(false);
+                }
+            },
             button {
                 class: if open() { "icon-btn on" } else { "icon-btn" },
                 title: "Colour",
-                onclick: move |_| open.toggle(),
+                onmounted: move |e| button.set(Some(e.data())),
+                onclick: move |_| {
+                    custom.set(false);
+                    if open() {
+                        open.set(false);
+                        return;
+                    }
+                    let Some(el) = button() else { return };
+                    spawn(async move {
+                        if let Ok(r) = el.get_client_rect().await {
+                            pos.set((
+                                r.origin.x + r.size.width + 6.0,
+                                r.origin.y + r.size.height / 2.0,
+                            ));
+                            open.set(true);
+                        }
+                    });
+                },
                 Icon { icon: LdPalette }
             }
             if open() {
-                span { class: "swatches", role: "listbox",
+                span {
+                    class: "swatches",
+                    role: "listbox",
+                    style: "left: {pos().0}px; top: {pos().1}px",
                     for (name, hex) in COLORS {
                         button {
                             class: if current.as_deref() == Some(hex) { "swatch on" } else { "swatch" },
                             style: "background: {hex}",
                             title: "{name}",
                             onclick: move |_| pick(Some(hex.to_string())),
+                        }
+                    }
+                    label {
+                        class: if is_custom { "swatch custom on" } else { "swatch custom" },
+                        style: if is_custom { "background: {custom_value}" },
+                        title: "Custom colour",
+                        input {
+                            r#type: "color",
+                            value: "{custom_value}",
+                            onclick: move |_| custom.set(true),
+                            onchange: move |e| pick(Some(e.value())),
                         }
                     }
                     button {

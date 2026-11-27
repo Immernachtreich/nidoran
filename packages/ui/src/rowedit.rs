@@ -8,7 +8,7 @@ use dioxus_free_icons::{
 };
 
 use crate::{
-    db::{save_preview, CellValue, Column, Engine, InsertValue, NewValue, RowInsert, RowUpdate, TableRef},
+    db::{save_preview, CellValue, Column, Engine, InsertValue, NewValue, RowChanges, RowInsert, RowUpdate, TableRef},
     sql,
 };
 
@@ -213,19 +213,46 @@ pub struct SaveState {
     pub error: Option<String>,
 }
 
-/// Preview of the UPDATEs about to run, with Save, Cancel (keep editing) and Undo (drop edits).
+/// Everything pending, as statements to run. Edits to rows marked for deletion are dropped.
+pub fn changes(
+    edits: &[CellEdit],
+    new_rows: &[NewRow],
+    deleted: &[RowKey],
+    pk: Option<&[String]>,
+    columns: &[Column],
+) -> RowChanges {
+    let pk_names = pk.unwrap_or_default();
+    let kept: Vec<CellEdit> = edits.iter().filter(|e| !deleted.contains(&e.key)).cloned().collect();
+    let type_of = |name: &str| columns.iter().find(|c| c.name == name).map(|c| c.data_type.clone()).unwrap_or_default();
+    RowChanges {
+        updates: updates(&kept, pk_names, columns),
+        inserts: inserts(new_rows, pk, columns),
+        deletes: deleted
+            .iter()
+            .map(|key| {
+                pk_names
+                    .iter()
+                    .zip(key)
+                    .map(|(c, v)| CellValue { column: c.clone(), data_type: type_of(c), value: v.clone() })
+                    .collect()
+            })
+            .collect(),
+    }
+}
+
+/// Preview of the statements about to run, with Save, Cancel (keep editing) and Undo (drop everything).
 #[component]
 pub fn SaveDialog(
     engine: Engine,
     table: TableRef,
-    updates: Vec<RowUpdate>,
-    inserts: Vec<RowInsert>,
+    changes: RowChanges,
     state: SaveState,
     on_save: EventHandler<()>,
     on_cancel: EventHandler<()>,
     on_undo: EventHandler<()>,
 ) -> Element {
-    let text = save_preview(engine, &table, &updates, &inserts);
+    let text = save_preview(engine, &table, &changes);
+    let RowChanges { updates, inserts, deletes } = &changes;
     let cells: usize = updates.iter().map(|u| u.set.len()).sum();
     let mut parts = Vec::new();
     if cells > 0 {
@@ -234,7 +261,10 @@ pub fn SaveDialog(
     if !inserts.is_empty() {
         parts.push(format!("{} new row{}", inserts.len(), plural(inserts.len())));
     }
-    let title = format!("Save {}", parts.join(" and "));
+    if !deletes.is_empty() {
+        parts.push(format!("{} deleted row{}", deletes.len(), plural(deletes.len())));
+    }
+    let title = format!("Save {}", parts.join(", "));
     let running = state.running;
 
     rsx! {
@@ -287,7 +317,7 @@ pub fn SaveDialog(
                 button {
                     class: "btn btn-danger",
                     disabled: running,
-                    title: "Discard every pending edit and new row",
+                    title: "Discard every pending edit, new row and delete",
                     onclick: move |_| on_undo.call(()),
                     Icon { icon: LdUndo2 }
                     "Undo changes"
@@ -352,6 +382,11 @@ mod tests {
         assert_eq!((copy.text(1), copy.text(2)), (Some("z".into()), None));
         let ins = inserts(&[copy], Some(&["id".into()]), &columns);
         assert_eq!(ins[0].copy_of.as_ref().map(|k| k[0].data_type.as_str()), Some("integer"));
+
+        // Deleting row 1 drops its edits from the save.
+        let all = changes(&edits, &[], &[key("1")], Some(&["id".into()]), &columns);
+        assert!(all.updates.is_empty());
+        assert_eq!(all.deletes, [vec![CellValue { column: "id".into(), data_type: "integer".into(), value: Some("1".into()) }]]);
 
         let ups = updates(&edits, &["id".into()], &columns);
         assert_eq!(ups.len(), 1);

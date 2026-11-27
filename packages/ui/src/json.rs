@@ -3,7 +3,7 @@
 
 use dioxus::prelude::*;
 use dioxus_free_icons::{
-    icons::ld_icons::{LdBraces, LdCopy, LdSquareArrowOutUpRight, LdTriangleAlert, LdX},
+    icons::ld_icons::{LdBraces, LdCheck, LdCopy, LdPencil, LdSquareArrowOutUpRight, LdTriangleAlert, LdWandSparkles, LdX},
     Icon,
 };
 
@@ -17,6 +17,8 @@ pub struct JsonDoc {
     /// e.g. `payload · row 12`
     pub title: String,
     pub text: String,
+    /// Set where the value can be edited: called with the new JSON (compact) on Apply.
+    pub on_save: Option<EventHandler<String>>,
 }
 
 /// Cheap check used for every cell: an object or array. Parsing happens only on open.
@@ -29,6 +31,12 @@ pub fn looks_like_json(value: &str) -> bool {
 pub fn pretty(text: &str) -> Result<String, String> {
     let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+}
+
+/// `text` as compact JSON, keeping key order. Err (why) if it isn't valid JSON.
+pub fn compact(text: &str) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    serde_json::to_string(&value).map_err(|e| e.to_string())
 }
 
 /// Split pretty JSON into (css class, text) runs for highlighting.
@@ -123,7 +131,9 @@ pub fn JsonCell(doc: JsonDoc, #[props(default)] class: String, on_edit: Option<E
                         }
                     }
                     // Dragging to select text also ends in a click; don't open over a selection.
-                    let selected = document::eval("return window.getSelection().toString().length")
+                    let selected = document::eval(
+                            "return window.getSelection().toString().length",
+                        )
                         .join::<usize>()
                         .await
                         .unwrap_or(0);
@@ -162,17 +172,46 @@ pub fn JsonCell(doc: JsonDoc, #[props(default)] class: String, on_edit: Option<E
 pub fn JsonModal() -> Element {
     let state = use_context::<AppState>();
     let mut modal = state.json_modal;
+    // Some(text) while editing.
+    let mut draft = use_signal(|| None::<String>);
     let Some(doc) = modal() else { return rsx! {} };
     let copy_text = pretty(&doc.text).unwrap_or_else(|_| doc.text.clone());
     let tab_doc = doc.clone();
+    // Only valid JSON can be edited: an invalid value may have been cut off by the grid.
+    let editable = doc.on_save.is_some() && pretty(&doc.text).is_ok();
+    let problem = draft.read().as_ref().and_then(|d| compact(d).err());
+    let mut close = move || {
+        draft.set(None);
+        modal.set(None);
+    };
+    let apply = move || {
+        let (Some(text), Some(save)) = (draft.peek().clone(), modal.peek().as_ref().and_then(|d| d.on_save)) else {
+            return;
+        };
+        if let Ok(json) = compact(&text) {
+            save.call(json);
+            let (mut draft, mut modal) = (draft, modal);
+            draft.set(None);
+            modal.set(None);
+        }
+    };
 
     rsx! {
         div {
             class: "json-backdrop",
-            onclick: move |_| modal.set(None),
+            // While editing, a stray click outside must not throw the edit away.
+            onclick: move |_| {
+                if draft.peek().is_none() {
+                    close();
+                }
+            },
             onkeydown: move |e: KeyboardEvent| {
                 if e.key() == Key::Escape {
-                    modal.set(None);
+                    if draft.peek().is_some() {
+                        draft.set(None);
+                    } else {
+                        close();
+                    }
                 }
             },
             div {
@@ -190,25 +229,91 @@ pub fn JsonModal() -> Element {
                     }
                     h3 { "{doc.title}" }
                     span { class: "spacer" }
-                    CopyButton { text: copy_text }
-                    button {
-                        class: "btn",
-                        onclick: move |_| {
-                            modal.set(None);
-                            state.open_json(tab_doc.clone());
-                        },
-                        Icon { icon: LdSquareArrowOutUpRight }
-                        "Open in tab"
-                    }
-                    button {
-                        class: "icon-btn",
-                        title: "Close (Esc)",
-                        onclick: move |_| modal.set(None),
-                        Icon { icon: LdX }
+                    if draft.read().is_some() {
+                        button {
+                            class: "btn",
+                            title: "Pretty-print the JSON being edited",
+                            disabled: problem.is_some(),
+                            onclick: move |_| {
+                                let formatted = draft.peek().as_deref().and_then(|d| pretty(d).ok());
+                                if let Some(f) = formatted {
+                                    draft.set(Some(f));
+                                }
+                            },
+                            Icon { icon: LdWandSparkles }
+                            "Format"
+                        }
+                        button {
+                            class: "btn",
+                            title: "Discard the edit (Esc)",
+                            onclick: move |_| draft.set(None),
+                            "Cancel"
+                        }
+                        button {
+                            class: "btn btn-primary",
+                            title: "Use this value (Ctrl+Enter); save the table's changes to write it",
+                            disabled: problem.is_some(),
+                            onclick: move |_| apply(),
+                            Icon { icon: LdCheck }
+                            "Apply"
+                        }
+                    } else {
+                        CopyButton { text: copy_text.clone() }
+                        if editable {
+                            button {
+                                class: "btn",
+                                onclick: move |_| draft.set(Some(copy_text.clone())),
+                                Icon { icon: LdPencil }
+                                "Edit"
+                            }
+                        }
+                        button {
+                            class: "btn",
+                            onclick: move |_| {
+                                close();
+                                state.open_json(tab_doc.clone());
+                            },
+                            Icon { icon: LdSquareArrowOutUpRight }
+                            "Open in tab"
+                        }
+                        button {
+                            class: "icon-btn",
+                            title: "Close (Esc)",
+                            onclick: move |_| close(),
+                            Icon { icon: LdX }
+                        }
                     }
                 }
-                div { class: "json-dialog-body",
-                    JsonCode { text: doc.text.clone() }
+                if let Some(text) = draft() {
+                    if let Some(e) = &problem {
+                        div { class: "alert err json-note",
+                            Icon { icon: LdTriangleAlert }
+                            span { "Not valid JSON: {e}" }
+                        }
+                    }
+                    textarea {
+                        class: "json-edit",
+                        spellcheck: false,
+                        autocomplete: "off",
+                        autocapitalize: "off",
+                        wrap: "off",
+                        value: "{text}",
+                        onmounted: move |e| async move {
+                            let _ = e.set_focus(true).await;
+                        },
+                        oninput: move |e| draft.set(Some(e.value())),
+                        onkeydown: move |e: KeyboardEvent| {
+                            let ctrl = e.modifiers().ctrl() || e.modifiers().meta();
+                            if ctrl && e.key() == Key::Enter {
+                                e.prevent_default();
+                                apply();
+                            }
+                        },
+                    }
+                } else {
+                    div { class: "json-dialog-body",
+                        JsonCode { text: doc.text.clone() }
+                    }
                 }
             }
         }
@@ -283,6 +388,8 @@ mod tests {
         assert!(!looks_like_json(r#"{"cut": "off"#));
         assert_eq!(pretty(r#"{"z":1,"a":[true,null]}"#).unwrap(), "{\n  \"z\": 1,\n  \"a\": [\n    true,\n    null\n  ]\n}");
         assert!(pretty("{oops").is_err());
+        assert_eq!(compact("{\n  \"z\": 1,\n  \"a\": [true]\n}").unwrap(), r#"{"z":1,"a":[true]}"#);
+        assert!(compact("{\"a\": }").unwrap_err().contains("line 1"));
     }
 
     #[test]

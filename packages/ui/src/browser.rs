@@ -416,7 +416,12 @@ fn ObjectMenu(x: f64, y: f64, conn: u64, table: TableRef, is_table: bool, on_clo
                     on_close.call(());
                     let engine = state.sessions.peek().get(&conn).map(|s| s.config.engine);
                     if let Some(engine) = engine {
-                        state.open_query(conn, table.database.clone(), sql::select_from(&table, engine));
+                        state
+                            .open_query(
+                                conn,
+                                table.database.clone(),
+                                sql::select_from(&table, engine),
+                            );
                     }
                 },
                 Icon { icon: LdSquareTerminal }

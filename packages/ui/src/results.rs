@@ -137,7 +137,9 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
                                         "data-col": "{c.name}",
                                         class: if flashing.as_ref() == Some(&c.name) { "flash" },
                                         class: if menu() == Some(ci) { "menu-open" },
-                                        div { class: "col-head", title: "{c.name} · {c.data_type}",
+                                        div {
+                                            class: "col-head",
+                                            title: "{c.name} · {c.data_type}",
                                             span { class: "col-name", "{c.name}" }
                                             span { class: "col-type", "{c.data_type}" }
                                             match sort.read().as_ref().filter(|s| s.column == c.name) {
@@ -217,6 +219,7 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
                                                     database: database.clone(),
                                                     title: format!("{} · row {}", columns[ci].name, r + 1),
                                                     text: value.clone(),
+                                                    on_save: None,
                                                 },
                                             }
                                         } else if let Some(value) = cell {

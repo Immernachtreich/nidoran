@@ -32,6 +32,7 @@ use crate::{
     db::{Engine, Pool, QueryOutput, RunError, RunId, QUERY_ROW_LIMIT},
     results::ResultGrid,
     sql::{self, Completion, ItemKind},
+    querylog::LogEntry,
     store::HistoryEntry,
 };
 
@@ -372,6 +373,13 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                 Ok(_) => {}
             }
             let error = out.as_ref().err().map(|e| e.message.clone());
+            let (rows, affected) = match &out {
+                Ok(o) => ((!o.columns.is_empty()).then_some(o.rows.len()), Some(o.affected)),
+                Err(_) => (None, None),
+            };
+            let source = "Editor".into();
+            let entry = LogEntry { database: database.clone(), source, sql: text.clone(), millis, rows, affected, error: error.clone(), ..Default::default() };
+            state.log_query(conn, entry);
             state.update(|d| d.push_history(HistoryEntry { conn, database, sql: text, at: now(), millis, error }));
             *run_seq.write() += 1;
             result.set(Some(out));
@@ -386,6 +394,20 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
         } else {
             let mut pending = pending;
             pending.set(Some(Pending::Confirm { sql: text, offset, reasons }));
+        }
+    };
+    // Pick what to run: the selection, the statement at the caret, or (`all`) everything.
+    // Run `text`, found at byte `offset` of the editor: ask for parameters, then confirm.
+    let run_text = move |text: String, offset: usize| {
+        if running() || text.trim().is_empty() {
+            return;
+        }
+        let names = sql::params(&text, engine);
+        if names.is_empty() {
+            check(text, offset);
+        } else {
+            let mut pending = pending;
+            pending.set(Some(Pending::Params { sql: text, offset, names }));
         }
     };
     // Pick what to run: the selection, the statement at the caret, or (`all`) everything.
@@ -405,16 +427,7 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                 None => return,
             }
         };
-        if chosen.trim().is_empty() {
-            return;
-        }
-        let names = sql::params(&chosen, engine);
-        if names.is_empty() {
-            check(chosen, offset);
-        } else {
-            let mut pending = pending;
-            pending.set(Some(Pending::Params { sql: chosen, offset, names }));
-        }
+        run_text(chosen, offset);
     };
     let cancel = move || {
         let mut cancelling = cancelling;
@@ -618,6 +631,9 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     }
     let segments = mark_segments(text.len(), &marks);
     let line_count = text.matches('\n').count() + 1;
+    // Each statement's range, by the line it starts on, for the gutter's run buttons.
+    let starts: HashMap<usize, Range<usize>> =
+        sql::statements(&text).into_iter().map(|r| (text[..r.start].matches('\n').count(), r)).collect();
 
     let run_label = if has_selection {
         "Run selection"
@@ -680,9 +696,10 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                             let value = e.value();
                             db.set(value.clone());
                             let mut tabs = state.tabs;
-                            if let Some(t) = tabs.write().iter_mut().find(|t| t.id == id) {
+                            let mut tabs = tabs.write();
+                            if let Some(t) = tabs.iter_mut().find(|t| t.id == id) {
                                 t.table.database = value;
-                            };
+                            }
                         },
                         // The current database first, in case the list is still loading.
                         option { value: "{db}", selected: true, "{db}" }
@@ -715,7 +732,10 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                         "History"
                     }
                     if history_open() {
-                        div { class: "guide-backdrop", onclick: move |_| history_open.set(false) }
+                        div {
+                            class: "guide-backdrop",
+                            onclick: move |_| history_open.set(false),
+                        }
                         div {
                             class: "guide-pop history-pop",
                             role: "dialog",
@@ -730,7 +750,9 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                                 }
                             },
                             div { class: "guide-head",
-                                span { class: "section-label", "History · click to load into the editor" }
+                                span { class: "section-label",
+                                    "History · click to load into the editor"
+                                }
                             }
                             if history.is_empty() {
                                 p { class: "empty", "Nothing run on this connection yet" }
@@ -752,7 +774,11 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                                         span { "{h.database}" }
                                         span { "{h.millis} ms" }
                                         if let Some(e) = &h.error {
-                                            span { class: "history-err", title: "{e}", "failed" }
+                                            span {
+                                                class: "history-err",
+                                                title: "{e}",
+                                                "failed"
+                                            }
                                         }
                                     }
                                     code { "{h.sql.trim()}" }
@@ -771,7 +797,8 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                 button {
                     class: "btn",
                     title: "Save this query (Ctrl+S)",
-                    disabled: text == *baseline.read() && state.tabs.read().iter().any(|t| t.id == id && t.saved.is_some()),
+                    disabled: text == *baseline.read()
+                        && state.tabs.read().iter().any(|t| t.id == id && t.saved.is_some()),
                     onclick: move |_| save(),
                     Icon { icon: LdSave }
                     "Save"
@@ -848,10 +875,16 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                         onclick: move |_| match_case.toggle(),
                         Icon { icon: LdCaseSensitive }
                     }
-                    button { class: "icon-btn", title: "Previous (Shift+Enter)", onclick: move |_| step(false),
+                    button {
+                        class: "icon-btn",
+                        title: "Previous (Shift+Enter)",
+                        onclick: move |_| step(false),
                         Icon { icon: LdArrowUp }
                     }
-                    button { class: "icon-btn", title: "Next (Enter)", onclick: move |_| step(true),
+                    button {
+                        class: "icon-btn",
+                        title: "Next (Enter)",
+                        onclick: move |_| step(true),
                         Icon { icon: LdArrowDown }
                     }
                     button {
@@ -880,7 +913,11 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                                 let found = sql::find_all(&sql.peek(), &find_text.peek(), *match_case.peek());
                                 if let Some(m) = found.get(*find_index.peek()) {
                                     insert(m.start, m.end, replace_text.peek().clone());
-                                    eval(format!("setTimeout(() => document.getElementById('find-{id}')?.focus(), 0)"));
+                                    eval(
+                                        format!(
+                                            "setTimeout(() => document.getElementById('find-{id}')?.focus(), 0)",
+                                        ),
+                                    );
                                 }
                             },
                             "Replace"
@@ -906,7 +943,10 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                         }
                     }
                     span { class: "spacer" }
-                    button { class: "icon-btn", title: "Close (Esc)", onclick: move |_| close_find(),
+                    button {
+                        class: "icon-btn",
+                        title: "Close (Esc)",
+                        onclick: move |_| close_find(),
                         Icon { icon: LdX }
                     }
                 }
@@ -937,24 +977,43 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                     }
                     span { class: "muted", "of {line_count}" }
                     span { class: "spacer" }
-                    button { class: "icon-btn", title: "Close (Esc)", onclick: move |_| goto.set(None),
+                    button {
+                        class: "icon-btn",
+                        title: "Close (Esc)",
+                        onclick: move |_| goto.set(None),
                         Icon { icon: LdX }
                     }
                 }
             }
             div { class: "sql-editor",
                 div { class: "sql-stack",
-                    div { class: "sql-gutter", aria_hidden: "true",
+                    div { class: "sql-gutter",
                         for n in 0..line_count {
                             div {
                                 key: "{n}",
                                 class: if err_line() == Some(n) { "gl err" } else { "gl" },
-                                "{n + 1}"
+                                if let Some(r) = starts.get(&n).cloned() {
+                                    button {
+                                        class: "gl-run",
+                                        title: "Run this statement",
+                                        disabled: running(),
+                                        // Keep the caret where it is.
+                                        onmousedown: move |e| e.prevent_default(),
+                                        onclick: move |_| {
+                                            let text = sql.peek().get(r.clone()).map(String::from);
+                                            if let Some(text) = text {
+                                                run_text(text, r.start);
+                                            }
+                                        },
+                                        Icon { icon: LdPlay }
+                                    }
+                                }
+                                span { aria_hidden: "true", "{n + 1}" }
                             }
                         }
                     }
                     pre { class: "sql-marks", aria_hidden: "true",
-                        for (r , class) in segments {
+                        for (r, class) in segments {
                             if class.is_empty() {
                                 "{&text[r.start..r.end]}"
                             } else {
@@ -1023,7 +1082,7 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                         p { class: "hint modal-hint",
                             "Numbers and NULL are used as typed; anything else is sent as quoted text."
                         }
-                        for (i , name) in names.iter().cloned().enumerate() {
+                        for (i, name) in names.iter().cloned().enumerate() {
                             label { key: "{name}", class: "field param-field",
                                 span { class: "field-label", "{name}" }
                                 input {
@@ -1172,7 +1231,13 @@ fn Results(
         };
     }
     rsx! {
-        ResultGrid { key: "{seq}", out, summary, conn, database }
+        ResultGrid {
+            key: "{seq}",
+            out,
+            summary,
+            conn,
+            database,
+        }
     }
 }
 

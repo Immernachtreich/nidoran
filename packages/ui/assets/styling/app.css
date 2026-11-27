@@ -801,12 +801,10 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px v
 .group.colored > .group-head .folder { color: var(--label); }
 .group.colored > .collapse .group-body { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--label) 45%, transparent); }
 .color-picker { position: relative; display: flex; }
-/* One strip over the row itself, so the collapsible groups' clipping can't cut it off. */
+/* Fixed to the viewport (placed from the button's rect), so the sidebar's clipping can't cut it off. */
 .swatches {
-  position: absolute;
+  position: fixed;
   z-index: 20;
-  top: 50%;
-  right: calc(100% + 2px);
   transform: translateY(-50%);
   display: flex;
   gap: 4px;
@@ -816,6 +814,7 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px v
   background: var(--card);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
 }
+.swatches::before { content: ""; position: absolute; top: 0; bottom: 0; right: 100%; width: 8px; } /* hover bridge to the button */
 .swatch {
   width: 16px;
   height: 16px;
@@ -828,6 +827,8 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px v
 .swatch:hover { transform: scale(1.12); }
 .swatch.on { border-color: var(--text); }
 .swatch.none { display: flex; align-items: center; justify-content: center; background: transparent; color: var(--faint); border-color: var(--border); }
+.swatch.custom { position: relative; overflow: hidden; background: conic-gradient(#e56b6f, #eaac8b, #e9d985, #6ab187, #5aa9e6, #6d597a, #b56576, #e56b6f); }
+.swatch.custom input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .swatch.none svg { width: 11px; height: 11px; }
 .color-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
 
@@ -1044,7 +1045,9 @@ th:hover .col-menu-btn, .col-menu-btn.on { opacity: 1; }
   display: flex;
   flex-direction: column;
   width: min(880px, 100%);
-  max-height: 100%;
+  /* Not 100%: the backdrop's grid row grows with the content, so % never limits it. */
+  max-height: min(80vh, calc(100vh - 48px));
+  overflow: hidden;
   border: 1px solid var(--border-strong);
   border-radius: 10px;
   background: var(--panel);
@@ -1052,9 +1055,9 @@ th:hover .col-menu-btn, .col-menu-btn.on { opacity: 1; }
   outline: none;
   animation: pop-in 0.14s ease;
 }
-.json-dialog-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--border); }
+.json-dialog-head { flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--border); }
 .json-dialog-head h3 { margin: 0; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.json-dialog-body { min-height: 0; overflow: auto; background: var(--input); border-radius: 0 0 10px 10px; }
+.json-dialog-body { flex: 1; min-height: 0; overflow: auto; background: var(--input); border-radius: 0 0 10px 10px; }
 @keyframes fade-in { from { opacity: 0; } }
 @keyframes pop-in { from { opacity: 0; transform: scale(0.97); } }
 @media (prefers-reduced-motion: reduce) { .json-backdrop, .json-dialog { animation: none; } }
@@ -1195,6 +1198,105 @@ th:hover .col-menu-btn, .col-menu-btn.on { opacity: 1; }
 .grid tbody tr.new-row td.rownum { box-shadow: inset 3px 0 0 #6fbf73; }
 .grid td.default-cell { color: var(--faint); font-style: italic; font-size: 11px; }
 .grid td.new-mark .icon-btn { width: 18px; height: 18px; margin-left: auto; }
-.grid td.rownum .copy-row { display: none; width: 18px; height: 18px; margin-left: auto; }
-.grid tbody tr:hover td.rownum .copy-row { display: grid; }
-.grid tbody tr:hover td.rownum .rownum-n { display: none; }
+.grid td.rownum .row-actions { display: none; gap: 1px; justify-content: flex-end; }
+.grid td.rownum .row-actions .icon-btn { width: 18px; height: 18px; }
+.grid tbody tr:hover td.rownum .row-actions, .grid tbody tr.deleted td.rownum .row-actions { display: flex; }
+.grid tbody tr:hover td.rownum .rownum-n, .grid tbody tr.deleted td.rownum .rownum-n { display: none; }
+
+/* Rows marked for deletion */
+.grid tbody tr.deleted td { background: rgba(229, 72, 77, 0.13); color: var(--faint); text-decoration: line-through; }
+.grid tbody tr.deleted td.rownum { box-shadow: inset 3px 0 0 #e5484d; text-decoration: none; }
+
+/* JSON modal: edit mode */
+.json-edit {
+  flex: 1;
+  min-height: 320px;
+  width: 100%;
+  margin: 0;
+  padding: 12px 16px;
+  resize: none;
+  border: 0;
+  border-radius: 0 0 10px 10px;
+  outline: none;
+  background: var(--input);
+  color: var(--text);
+  caret-color: var(--peach);
+  font: 12.5px/1.6 "JetBrains Mono", "Fira Code", ui-monospace, "DejaVu Sans Mono", monospace;
+  tab-size: 2;
+  white-space: pre;
+}
+.json-dialog .json-note { flex-shrink: 0; margin: 10px 16px; }
+
+/* Run button beside each statement in the query gutter */
+.sql-gutter .gl { display: flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 38px; }
+.gl-run {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  margin-right: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ok);
+  cursor: pointer;
+}
+.gl-run svg { width: 11px; height: 11px; fill: currentColor; }
+.gl-run:hover:not(:disabled) { background: var(--ok-soft); }
+.gl-run:disabled { opacity: 0.35; cursor: default; }
+
+/* Export dialog */
+.export-modal { width: min(460px, calc(100vw - 32px)); }
+.export-summary { margin: 0; font-size: 12px; }
+.check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.check input { width: 13px; height: 13px; margin: 0; accent-color: var(--accent); }
+.brand .icon-btn { cursor: pointer; }
+
+/* Connection form: General / SSH tunnel / SSL tabs */
+.form-tabs { display: flex; gap: 2px; margin-bottom: 10px; border-bottom: 1px solid var(--border); }
+.form-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: inset 0 -2px 0 transparent;
+}
+.form-tab:hover { color: var(--text); }
+.form-tab.active { color: var(--text); box-shadow: inset 0 -2px 0 var(--accent); }
+.check { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 500; }
+.check input { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }
+.fields { display: flex; flex-direction: column; gap: 14px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.fields:disabled { opacity: 0.45; }
+.card > .hint { margin: -6px 0 0; }
+.path-input { display: flex; gap: 6px; }
+.path-input input { flex: 1; min-width: 0; }
+.path-input .btn { flex-shrink: 0; }
+
+/* Query log dialog */
+.modal.log-modal { width: min(960px, calc(100vw - 32px)); height: 76vh; }
+.log-tools { display: flex; align-items: center; gap: 12px; }
+.log-tools .search { flex: 1; }
+.log-list { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
+.log-entry { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius); }
+.log-entry.failed { border-color: color-mix(in srgb, var(--err) 45%, var(--border)); }
+.log-meta { display: flex; align-items: center; gap: 10px; font-size: 11.5px; cursor: pointer; }
+.log-time { color: var(--faint); }
+.log-tag { padding: 0 6px; border-radius: 999px; background: var(--selected); }
+.log-sql {
+  margin: 0;
+  max-height: 3em;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+  cursor: pointer;
+  font: 11.5px/1.5 "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+}
+.log-sql.open { max-height: 40vh; overflow: auto; cursor: text; user-select: text; }
+.log-entry .actions { display: flex; }

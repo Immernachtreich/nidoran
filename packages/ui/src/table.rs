@@ -11,7 +11,7 @@ use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
         LdBraces, LdArrowDown, LdArrowUp, LdChevronDown, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
-        LdPanelLeftClose, LdPanelLeftOpen, LdCopyPlus, LdPlus, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX,
+        LdPanelLeftClose, LdPanelLeftOpen, LdCopyPlus, LdPlus, LdTrash2, LdUndo2, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX,
     },
     Icon,
 };
@@ -20,8 +20,9 @@ use crate::{
     app::{AppState, SearchBox, Session},
     db::{editable, parse_filter, Column, Filter, Sort, TableRef, FILTER_HELP},
     json::{looks_like_json, JsonCell, JsonDoc},
-    db::NewValue,
-    rowedit::{copy_row, find, inserts, record, updates, CellEdit, CellEditor, NewRow, RowKey, SaveDialog, SaveState},
+    db::{save_preview, NewValue},
+    querylog::LogEntry,
+    rowedit::{changes, copy_row, find, record, CellEdit, CellEditor, NewRow, RowKey, SaveDialog, SaveState},
     sql,
 };
 
@@ -50,6 +51,8 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
     let mut new_rows = use_signal(Vec::<NewRow>::new);
     let mut editing_new = use_signal(|| None::<(u64, usize)>);
     let next_new = use_signal(|| 1u64);
+    // Loaded rows marked for deletion, by primary key.
+    let mut deleted = use_signal(Vec::<RowKey>::new);
 
     // Fetch the first page (append = false) or the next one (append = true).
     // Held in a signal so `load` captures only Copy handles and can be reused freely.
@@ -165,7 +168,8 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
         .collect();
     let pending = edits.read().clone();
     let added = new_rows.read().clone();
-    let change_count = pending.len() + added.len();
+    let doomed = deleted.read().clone();
+    let change_count = pending.len() + added.len() + doomed.len();
     let read_only = primary_key.read().is_some() && pk_index.is_none();
 
     // Grid order: new rows without a visible anchor on top, copies right below their source.
@@ -212,25 +216,50 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
         new_rows.write().push(copy_row(id, key, &row, &edits.peek(), &pk, &columns.peek()));
     };
 
+    let toggle_delete = move |i: usize| {
+        let mut deleted = deleted;
+        let Some(Some(key)) = keys_of(i) else { return };
+        let mut list = deleted.write();
+        match list.iter().position(|k| *k == key) {
+            Some(at) => {
+                list.remove(at);
+            }
+            None => list.push(key),
+        }
+    };
+
     let open_save = move || {
         let mut saving = saving;
-        if !edits.peek().is_empty() || !new_rows.peek().is_empty() {
+        if !edits.peek().is_empty() || !new_rows.peek().is_empty() || !deleted.peek().is_empty() {
             saving.set(Some(SaveState::default()));
         }
     };
     let save = move || {
-        let (mut saving, mut edits, mut new_rows) = (saving, edits, new_rows);
+        let (mut saving, mut edits, mut new_rows, mut deleted) = (saving, edits, new_rows, deleted);
         let pk = primary_key.peek().clone().flatten();
-        let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
-        let ups = updates(&edits.peek(), pk.as_deref().unwrap_or_default(), &columns.peek());
-        let ins = inserts(&new_rows.peek(), pk.as_deref(), &columns.peek());
+        let Some((pool, engine)) = state.sessions.peek().get(&conn).map(|s| (s.pool.clone(), s.config.engine)) else { return };
+        let all = changes(&edits.peek(), &new_rows.peek(), &deleted.peek(), pk.as_deref(), &columns.peek());
         let table = source.peek().clone();
         saving.set(Some(SaveState { running: true, error: None }));
         spawn(async move {
-            match pool.save_rows(&table, &ups, &ins).await {
+            let started = std::time::Instant::now();
+            let result = pool.save_rows(&table, &all).await;
+            let affected = (all.updates.len() + all.inserts.len() + all.deletes.len()) as u64;
+            let entry = LogEntry {
+                database: table.database.clone(),
+                source: "Row edit".into(),
+                sql: save_preview(engine, &table, &all),
+                millis: started.elapsed().as_millis() as u64,
+                affected: result.is_ok().then_some(affected),
+                error: result.as_ref().err().cloned(),
+                ..Default::default()
+            };
+            state.log_query(conn, entry);
+            match result {
                 Ok(()) => {
                     edits.set(Vec::new());
                     new_rows.set(Vec::new());
+                    deleted.set(Vec::new());
                     saving.set(None);
                     load(false);
                 }
@@ -251,7 +280,10 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
     });
 
     // Unsaved edits mark the tab, so closing it asks first.
-    use_effect(move || state.set_dirty(id, !edits.read().is_empty() || !new_rows.read().is_empty()));
+    use_effect(move || {
+        let dirty = !edits.read().is_empty() || !new_rows.read().is_empty() || !deleted.read().is_empty();
+        state.set_dirty(id, dirty);
+    });
 
     // A row added in the grid: every cell editable, DEFAULT until given a value.
     let render_new = |n: usize| -> Element {
@@ -270,7 +302,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                         Icon { icon: LdX }
                     }
                 }
-                for (ci , col) in cols.iter().enumerate() {
+                for (ci, col) in cols.iter().enumerate() {
                     if shown.get(ci).copied().unwrap_or(true) {
                         if editing_new() == Some((rid, ci)) {
                             td { class: "editing",
@@ -326,7 +358,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
         let Some(column) = columns.read().get(ci).cloned() else { return rsx! {} };
         let edit = key.as_ref().and_then(|k| find(&pending, k, &column.name));
         let value = edit.map_or_else(|| loaded.clone(), |e| e.new.clone());
-        let can_edit = key.is_some() && editable(&column.data_type, loaded.as_deref());
+        let can_edit = key.as_ref().is_some_and(|k| !doomed.contains(k)) && editable(&column.data_type, loaded.as_deref());
         let class = format!(
             "{}{}",
             cell_class(ci, value.is_none()),
@@ -375,6 +407,25 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                         database: table.database.clone(),
                         title: format!("{} · {} row {}", table.display, column.name, i + 1),
                         text,
+                        // Editing in the viewer records a pending edit, like the cell editor.
+                        on_save: match (can_edit, key.clone()) {
+                            (true, Some(key)) => {
+                                let (loaded, name) = (loaded.clone(), column.name.clone());
+                                Some(
+                                    EventHandler::new(move |new: String| {
+                                        let mut edits = edits;
+                                        record(
+                                            &mut edits.write(),
+                                            key.clone(),
+                                            &name,
+                                            loaded.clone(),
+                                            Some(new),
+                                        );
+                                    }),
+                                )
+                            }
+                            _ => None,
+                        },
                     },
                     on_edit: can_edit.then(|| EventHandler::new(move |_| start())),
                 }
@@ -593,19 +644,40 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                                         Line::Loaded(i) => rsx! {
                                             tr {
                                                 key: "{i}",
-                                                class: if keys.get(i).cloned().flatten().is_some_and(|k| pending.iter().any(|e| e.key == k)) { "edited" },
+                                                class: match keys.get(i).cloned().flatten() {
+                                                    Some(k) if doomed.contains(&k) => "deleted",
+                                                    Some(k) if pending.iter().any(|e| e.key == k) => "edited",
+                                                    _ => "",
+                                                },
                                                 td { class: "rownum",
                                                     span { class: "rownum-n", "{i + 1}" }
-                                                    if keys.get(i).cloned().flatten().is_some() {
-                                                        button {
-                                                            class: "icon-btn copy-row",
-                                                            title: "Copy this row below (saved only when you save)",
-                                                            onclick: move |_| copy(i),
-                                                            Icon { icon: LdCopyPlus }
+                                                    if let Some(k) = keys.get(i).cloned().flatten() {
+                                                        span { class: "row-actions",
+                                                            button {
+                                                                class: "icon-btn",
+                                                                title: "Copy this row below (saved only when you save)",
+                                                                onclick: move |_| copy(i),
+                                                                Icon { icon: LdCopyPlus }
+                                                            }
+                                                            if doomed.contains(&k) {
+                                                                button {
+                                                                    class: "icon-btn",
+                                                                    title: "Keep this row",
+                                                                    onclick: move |_| toggle_delete(i),
+                                                                    Icon { icon: LdUndo2 }
+                                                                }
+                                                            } else {
+                                                                button {
+                                                                    class: "icon-btn danger",
+                                                                    title: "Delete this row (saved only when you save)",
+                                                                    onclick: move |_| toggle_delete(i),
+                                                                    Icon { icon: LdTrash2 }
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
-                                                for (ci , cell) in rows.read().get(i).cloned().unwrap_or_default().iter().enumerate() {
+                                                for (ci, cell) in rows.read().get(i).cloned().unwrap_or_default().iter().enumerate() {
                                                     if shown.get(ci).copied().unwrap_or(true) {
                                                         {render_cell(i, ci, cell)}
                                                     }
@@ -647,14 +719,14 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                 SaveDialog {
                     engine,
                     table: table.clone(),
-                    updates: updates(&pending, pk.as_deref().unwrap_or_default(), &columns.read()),
-                    inserts: inserts(&added, pk.as_deref(), &columns.read()),
+                    changes: changes(&pending, &added, &doomed, pk.as_deref(), &columns.read()),
                     state: st,
                     on_save: move |_| save(),
                     on_cancel: move |_| saving.set(None),
                     on_undo: move |_| {
                         edits.set(Vec::new());
                         new_rows.set(Vec::new());
+                        deleted.set(Vec::new());
                         saving.set(None);
                     },
                 }

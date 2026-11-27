@@ -16,6 +16,7 @@ use sqlx::{postgres::PgConnection, Connection};
 
 use crate::{
     app::AppState,
+    querylog::LogEntry,
     db::{quote_ident, quote_mysql, Engine, Pool, TableRef, BROWSE_TIMEOUT},
     sql,
 };
@@ -747,7 +748,19 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
             }
         });
         spawn(async move {
-            match pool.run(&database, &sql).await {
+            let started = std::time::Instant::now();
+            let result = pool.run(&database, &sql).await;
+            let entry = LogEntry {
+                database,
+                source: "Structure".into(),
+                sql,
+                millis: started.elapsed().as_millis() as u64,
+                affected: result.as_ref().ok().map(|o| o.affected),
+                error: result.as_ref().err().cloned(),
+                ..Default::default()
+            };
+            state.log_query(conn, entry);
+            match result {
                 Ok(_) => {
                     preview.set(None);
                     load();
@@ -893,7 +906,9 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
                             if removed > 0 {
                                 span { class: "count removed", "{removed} removed" }
                             }
-                            button { class: "link-btn", onclick: move |_| add_column(),
+                            button {
+                                class: "link-btn",
+                                onclick: move |_| add_column(),
                                 Icon { icon: LdPlus }
                                 "Add column"
                             }
@@ -959,7 +974,9 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
                                             td {
                                                 div { class: "name-cell",
                                                     if s.primary_key.contains(&c.name) {
-                                                        span { class: "pk-mark", title: "Primary key",
+                                                        span {
+                                                            class: "pk-mark",
+                                                            title: "Primary key",
                                                             Icon { icon: LdKeyRound }
                                                         }
                                                     }
@@ -977,15 +994,26 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
                                                         oninput: move |e| edited.write().columns[i].name = e.value(),
                                                     }
                                                     if c.auto_increment {
-                                                        span { class: "tag", title: "AUTO_INCREMENT", "auto" }
+                                                        span {
+                                                            class: "tag",
+                                                            title: "AUTO_INCREMENT",
+                                                            "auto"
+                                                        }
                                                     }
                                                 }
                                             }
                                             td {
-                                                select {
-                                                    onchange: move |e| edited.write().columns[i].nullable = e.value() == "null",
-                                                    option { value: "null", selected: c.nullable, "NULL" }
-                                                    option { value: "not", selected: !c.nullable, "NOT NULL" }
+                                                select { onchange: move |e| edited.write().columns[i].nullable = e.value() == "null",
+                                                    option {
+                                                        value: "null",
+                                                        selected: c.nullable,
+                                                        "NULL"
+                                                    }
+                                                    option {
+                                                        value: "not",
+                                                        selected: !c.nullable,
+                                                        "NOT NULL"
+                                                    }
                                                 }
                                             }
                                             td {
@@ -1065,20 +1093,32 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
                         title: "Indexes",
                         empty: "No indexes",
                         headers: vec!["Name".into(), "Columns".into(), "Unique".into()],
-                        rows: s.indexes.iter().map(|ix| vec![ix.name.clone(), ix.columns.join(", "), yes_no(ix.unique)]).collect::<Vec<_>>(),
+                        rows: s.indexes
+                            .iter()
+                            .map(|ix| vec![ix.name.clone(), ix.columns.join(", "), yes_no(ix.unique)])
+                            .collect::<Vec<_>>(),
                     }
                     KeyList {
                         title: "Unique constraints",
                         empty: "No unique constraints",
                         headers: vec!["Name".into(), "Columns".into()],
-                        rows: s.uniques.iter().map(|ix| vec![ix.name.clone(), ix.columns.join(", ")]).collect::<Vec<_>>(),
+                        rows: s.uniques
+                            .iter()
+                            .map(|ix| vec![ix.name.clone(), ix.columns.join(", ")])
+                            .collect::<Vec<_>>(),
                     }
                     KeyList {
                         title: "Foreign keys",
                         empty: "No foreign keys",
-                        headers: vec!["Name".into(), "Columns".into(), "References".into(), "On update".into(), "On delete".into()],
+                        headers: vec![
+                            "Name".into(),
+                            "Columns".into(),
+                            "References".into(),
+                            "On update".into(),
+                            "On delete".into(),
+                        ],
                         rows: s
-                            .foreign_keys
+                                                                                                    .foreign_keys
                             .iter()
                             .map(|fk| {
                                 vec![
@@ -1117,7 +1157,8 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
                         let _ = e.set_focus(true).await;
                     },
                     onkeydown: move |e| {
-                        if e.key() == Key::Escape && !preview.peek().as_ref().is_some_and(|p| p.running) {
+                        if e.key() == Key::Escape && !preview.peek().as_ref().is_some_and(|p| p.running)
+                        {
                             preview.set(None);
                         }
                     },
