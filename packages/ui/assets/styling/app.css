@@ -1443,3 +1443,6 @@ th:hover .col-menu-btn, .col-menu-btn.on { opacity: 1; }
 /* Undo / redo of unsaved grid changes */
 .undo-group { display: flex; gap: 1px; }
 .undo-group .icon-btn:disabled { opacity: 0.35; cursor: default; }
+
+/* Flash after Ctrl+C copies rows or a cell */
+.grid tbody tr[data-copied] td, .grid tbody td[data-copied] { background-image: linear-gradient(rgba(234, 172, 139, 0.35), rgba(234, 172, 139, 0.35)); }

@@ -1289,11 +1289,43 @@ if (!window.__nidoranGridNav) {
       tbody.__anchor = td.parentElement;
     }
   });
+  // A cell's value as shown (NULL is empty); quoted like a spreadsheet when it holds
+  // a tab, line break or quote, so pasting keeps rows and columns apart.
+  const cellText = (cell) => {
+    if (cell.classList.contains('null')) return '';
+    const preview = cell.querySelector('.json-preview');
+    const v = (preview || cell).textContent;
+    return /[\t\n\r"]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+  };
+  const copyText = (text) => {
+    const ta = Object.assign(document.createElement('textarea'), { value: text });
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  };
   document.addEventListener('keydown', (e) => {
     const td = e.target;
     if (!(td instanceof HTMLTableCellElement) || !td.closest('.grid tbody')) return;
-    if (e.altKey || e.ctrlKey || e.metaKey) return;
     const tbody = td.closest('tbody');
+    // Ctrl+C: highlighted rows as tab-separated lines, else the focused cell. A text
+    // selection inside the grid is left to the normal copy.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'c') {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString()) return;
+      const rows = Array.from(tbody.querySelectorAll('tr[data-selected]'));
+      const text = rows.length
+        ? rows.map((r) => Array.from(r.children).filter((c) => !c.classList.contains('rownum')).map(cellText).join('\t')).join('\n')
+        : cellText(td);
+      e.preventDefault();
+      copyText(text);
+      // Brief confirmation on what was copied.
+      const copied = rows.length ? rows : [td];
+      copied.forEach((el) => el.setAttribute('data-copied', ''));
+      setTimeout(() => copied.forEach((el) => el.removeAttribute('data-copied')), 400);
+      return;
+    }
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
     if (e.key === 'Escape' && !e.shiftKey) {
       clear(tbody);
       return;
