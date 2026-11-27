@@ -321,7 +321,7 @@ async fn open(opts: Options) -> Result<(Pool, String), String> {
 // Schema browsing
 // ---------------------------------------------------------------------------
 
-const BROWSE_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const BROWSE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// name, type, rows, bytes, engine
 type MySqlTableRow = (String, String, Option<i64>, Option<i64>, Option<String>);
@@ -590,6 +590,10 @@ impl Pool {
 pub const PAGE_SIZE: usize = 200;
 /// Cells longer than this are cut off in SQL, so one huge value can't stall the grid.
 const CELL_LIMIT: u32 = 500;
+/// JSON is kept far longer so the JSON viewer gets a complete, parseable value.
+// shortcut: very large JSON values still get cut (and show as invalid in the viewer);
+// fetch the single value on demand if that matters.
+const JSON_LIMIT: u32 = 256 * 1024;
 /// Leading bytes of a binary value shown as hex.
 const BINARY_PREVIEW: u32 = 32;
 
@@ -601,6 +605,13 @@ pub struct TableRef {
     pub name: String,
     /// How the sidebar shows it.
     pub display: String,
+}
+
+/// Row order for a table page.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Sort {
+    pub column: String,
+    pub descending: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -620,17 +631,29 @@ pub struct Page {
 
 impl Pool {
     /// Up to [`PAGE_SIZE`] rows of `table` matching every filter, starting at row `offset`.
-    pub async fn page(&self, table: &TableRef, offset: usize, filters: &[Filter]) -> Result<Page, String> {
-        tokio::time::timeout(BROWSE_TIMEOUT, self.page_inner(table, offset, filters))
+    pub async fn page(&self, table: &TableRef, offset: usize, filters: &[Filter], sort: Option<&Sort>) -> Result<Page, String> {
+        tokio::time::timeout(BROWSE_TIMEOUT, self.page_inner(table, offset, filters, sort))
             .await
             .map_err(|_| format!("Timed out after {}s", BROWSE_TIMEOUT.as_secs()))?
             .map_err(|e| e.to_string())
     }
 
-    async fn page_inner(&self, t: &TableRef, offset: usize, filters: &[Filter]) -> Result<Page, sqlx::Error> {
+    async fn page_inner(
+        &self,
+        t: &TableRef,
+        offset: usize,
+        filters: &[Filter],
+        sort: Option<&Sort>,
+    ) -> Result<Page, sqlx::Error> {
         use sqlx::Row;
-        // shortcut: no ORDER BY, so paging relies on the engine's natural order, which is
-        // stable for an unchanged table in practice. Order by primary key once known.
+        // shortcut: unsorted (or sorted by a non-unique column), paging relies on the engine's
+        // natural order, which is stable for an unchanged table in practice. Add the primary key
+        // as a tiebreaker once known.
+        // Sorts by the column itself, not its text cast, so numbers and dates order properly.
+        let order = |quote: fn(&str) -> String| match sort {
+            Some(s) => format!(" ORDER BY {} {}", quote(&s.column), if s.descending { "DESC" } else { "ASC" }),
+            None => String::new(),
+        };
         let window = format!("LIMIT {} OFFSET {offset}", PAGE_SIZE + 1);
         let (columns, rows): (Vec<Column>, Vec<Vec<Option<String>>>) = match self {
             Self::MySql(p) => {
@@ -650,7 +673,7 @@ impl Pool {
                         if is_binary(base) {
                             format!("CONCAT('0x', HEX(LEFT({col}, {BINARY_PREVIEW})))")
                         } else {
-                            format!("LEFT(CAST({col} AS CHAR), {CELL_LIMIT})")
+                            format!("LEFT(CAST({col} AS CHAR), {})", cell_limit(base))
                         }
                     })
                     .collect();
@@ -660,10 +683,11 @@ impl Pool {
                     Vec::new()
                 } else {
                     let sql = format!(
-                        "SELECT {} FROM {}.{}{filter_sql} {window}",
+                        "SELECT {} FROM {}.{}{filter_sql}{} {window}",
                         select.join(", "),
                         quote_mysql(&t.database),
-                        quote_mysql(&t.name)
+                        quote_mysql(&t.name),
+                        order(quote_mysql),
                     );
                     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
                     for param in params {
@@ -696,14 +720,14 @@ impl Pool {
                 .await?;
                 let select: Vec<String> = cols
                     .iter()
-                    .map(|(name, _)| format!("left({}::text, {CELL_LIMIT})", quote_ident(name)))
+                    .map(|(name, ty)| format!("left({}::text, {})", quote_ident(name), cell_limit(ty)))
                     .collect();
                 let rows = if select.is_empty() {
                     Vec::new()
                 } else {
                     let types = cols.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
                     let (filter_sql, params) = where_clause(Engine::Postgres, filters, &types)?;
-                    let sql = format!("SELECT {} FROM {relation}{filter_sql} {window}", select.join(", "));
+                    let sql = format!("SELECT {} FROM {relation}{filter_sql}{} {window}", select.join(", "), order(quote_ident));
                     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
                     for param in params {
                         query = query.bind(param);
@@ -728,11 +752,12 @@ impl Pool {
                 // SQLite types are per value, so pick hex vs text per value.
                 let select: Vec<String> = cols
                     .iter()
-                    .map(|(name, _)| {
+                    .map(|(name, ty)| {
                         let col = quote_ident(name);
+                        let limit = cell_limit(ty);
                         format!(
                             "CASE typeof({col}) WHEN 'blob' THEN '0x' || hex(substr({col}, 1, {BINARY_PREVIEW})) \
-                             ELSE substr(CAST({col} AS TEXT), 1, {CELL_LIMIT}) END"
+                             ELSE substr(CAST({col} AS TEXT), 1, {limit}) END"
                         )
                     })
                     .collect();
@@ -742,10 +767,11 @@ impl Pool {
                     let types = cols.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
                     let (filter_sql, params) = where_clause(Engine::Sqlite, filters, &types)?;
                     let sql = format!(
-                        "SELECT {} FROM {}.{}{filter_sql} {window}",
+                        "SELECT {} FROM {}.{}{filter_sql}{} {window}",
                         select.join(", "),
                         quote_ident(&t.database),
-                        quote_ident(&t.name)
+                        quote_ident(&t.name),
+                        order(quote_ident),
                     );
                     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
                     for param in params {
@@ -779,6 +805,8 @@ pub const QUERY_ROW_LIMIT: usize = 1000;
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct QueryOutput {
     pub columns: Vec<String>,
+    /// Type of each column as the server reports it, e.g. `INT4` or `VARCHAR`.
+    pub types: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
     /// More rows existed past [`QUERY_ROW_LIMIT`].
     pub truncated: bool,
@@ -804,7 +832,7 @@ type ColumnRow = (Option<String>, String, String, String);
 macro_rules! collect_raw {
     ($executor:expr, $sql:expr, $cell:expr) => {{
         use futures_util::StreamExt;
-        use sqlx::{Column as _, Either, Row as _};
+        use sqlx::{Column as _, Either, Row as _, TypeInfo as _};
         let mut out = QueryOutput::default();
         let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe($sql.to_string())).fetch_many($executor);
         let mut new_set = true;
@@ -818,6 +846,7 @@ macro_rules! collect_raw {
                 Either::Right(row) => {
                     if new_set {
                         out.columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+                        out.types = row.columns().iter().map(|c| c.type_info().name().to_string()).collect();
                         out.rows.clear();
                         new_set = false;
                     }
@@ -833,20 +862,53 @@ macro_rules! collect_raw {
     }};
 }
 
+/// Server-side id of the connection running a query (0 until known), for [`Pool::cancel`].
+pub type RunId = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
+/// Why a raw query failed, and the 0-based line of the SQL it failed at, when known.
+#[derive(Clone, PartialEq, Debug)]
+pub struct RunError {
+    pub message: String,
+    pub line: Option<usize>,
+}
+
 impl Pool {
     /// Run `sql` (one or more statements) in `database`.
     pub async fn run(&self, database: &str, sql: &str) -> Result<QueryOutput, String> {
-        self.run_inner(database, sql).await.map_err(|e| e.to_string())
+        self.run_inner(database, sql, None).await.map_err(|e| e.to_string())
     }
 
-    async fn run_inner(&self, database: &str, sql: &str) -> Result<QueryOutput, sqlx::Error> {
+    /// Like [`Pool::run`], recording the connection id in `id` so the query can be
+    /// cancelled, and reporting where in `sql` it failed.
+    pub async fn run_query(&self, database: &str, sql: &str, id: &RunId) -> Result<QueryOutput, RunError> {
+        self.run_inner(database, sql, Some(id))
+            .await
+            .map_err(|e| RunError { line: error_line(&e, sql), message: e.to_string() })
+    }
+
+    /// Ask the server to stop the query running on connection `id` (see [`RunId`]).
+    pub async fn cancel(&self, id: u64) -> Result<(), String> {
+        let result = match self {
+            Self::Postgres(p) => sqlx::query("SELECT pg_cancel_backend($1)").bind(id as i32).execute(p).await.map(drop),
+            Self::MySql(p) => sqlx::raw_sql(sqlx::AssertSqlSafe(format!("KILL QUERY {id}"))).execute(p).await.map(drop),
+            Self::Sqlite(_) => return Err("SQLite queries can't be cancelled on the server".into()),
+        };
+        result.map_err(|e| e.to_string())
+    }
+
+    async fn run_inner(&self, database: &str, sql: &str, id: Option<&RunId>) -> Result<QueryOutput, sqlx::Error> {
         use sqlx::ValueRef;
+        use std::sync::atomic::Ordering;
         match self {
             Self::Postgres(p) => {
                 // shortcut: a fresh connection per run, so session state (SET, temp tables,
                 // open transactions) doesn't carry over between runs. Keep one per tab if needed.
                 let opts = (*p.connect_options()).clone().database(database);
                 let mut conn = PgConnection::connect_with(&opts).await?;
+                if let Some(id) = id {
+                    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut conn).await?;
+                    id.store(pid as u64, Ordering::Relaxed);
+                }
                 // The simple query protocol sends every value as text.
                 let out = collect_raw!(&mut conn, sql, |row: &sqlx::postgres::PgRow, i| {
                     let value = row.try_get_raw(i).ok()?;
@@ -860,6 +922,10 @@ impl Pool {
                 sqlx::raw_sql(sqlx::AssertSqlSafe(format!("USE {}", quote_mysql(database))))
                     .execute(&mut *conn)
                     .await?;
+                if let Some(id) = id {
+                    let conn_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut *conn).await?;
+                    id.store(conn_id, Ordering::Relaxed);
+                }
                 // The text protocol sends every value as text, so raw bytes decode anything.
                 collect_raw!(&mut *conn, sql, |row: &sqlx::mysql::MySqlRow, i| {
                     let bytes: Vec<u8> = row.try_get_unchecked::<Option<Vec<u8>>, _>(i).ok()??;
@@ -943,14 +1009,181 @@ impl Pool {
     }
 }
 
-/// Cut a cell to [`CELL_LIMIT`] characters, like table pages do in SQL.
+/// 0-based line of `sql` an error points at: Postgres reports a character position;
+/// MySQL and SQLite quote the text "near" the error, which is looked up in `sql`.
+fn error_line(e: &sqlx::Error, sql: &str) -> Option<usize> {
+    let db = e.as_database_error()?;
+    let line_at = |byte: usize| sql[..byte].matches('\n').count();
+    if let Some(pg) = db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>() {
+        let sqlx::postgres::PgErrorPosition::Original(pos) = pg.position()? else { return None };
+        let byte = sql.char_indices().nth(pos.saturating_sub(1)).map_or(sql.len(), |(b, _)| b);
+        return Some(line_at(byte));
+    }
+    let msg = db.message();
+    // MySQL: near 'text' at line 3 / SQLite: near "text": syntax error
+    let near = msg
+        .split_once("near '")
+        .and_then(|(_, rest)| rest.rsplit_once("' at line").map(|(near, _)| near))
+        .or_else(|| msg.split_once("near \"").and_then(|(_, rest)| rest.split_once('"').map(|(near, _)| near)));
+    match near {
+        Some("") => Some(line_at(sql.trim_end().len())),
+        Some(near) => sql.find(near).map(line_at),
+        None => None,
+    }
+}
+
+/// Characters kept of a cell of this declared type.
+fn cell_limit(data_type: &str) -> u32 {
+    if data_type.to_ascii_lowercase().contains("json") { JSON_LIMIT } else { CELL_LIMIT }
+}
+
+/// Cut a cell like table pages do in SQL. Raw results have no declared types,
+/// so values that look like JSON get the JSON limit.
 fn clip(s: &str) -> String {
-    s.chars().take(CELL_LIMIT as usize).collect()
+    let limit = if crate::json::looks_like_json(s) { JSON_LIMIT } else { CELL_LIMIT };
+    s.chars().take(limit as usize).collect()
 }
 
 fn hex_preview(bytes: &[u8]) -> String {
     let head = &bytes[..bytes.len().min(BINARY_PREVIEW as usize)];
     format!("0x{}", head.iter().map(|b| format!("{b:02X}")).collect::<String>())
+}
+
+// ---------------------------------------------------------------------------
+// Row edits
+// ---------------------------------------------------------------------------
+
+/// A column value in an UPDATE: name, declared type (for Postgres casts), value (None = NULL).
+#[derive(Clone, PartialEq, Debug)]
+pub struct CellValue {
+    pub column: String,
+    pub data_type: String,
+    pub value: Option<String>,
+}
+
+/// Change one row: `set` its columns where the primary key equals `key`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct RowUpdate {
+    pub key: Vec<CellValue>,
+    pub set: Vec<CellValue>,
+}
+
+/// Whether a grid cell holds the full value, so editing it can't save a cut-off copy.
+pub fn editable(data_type: &str, value: Option<&str>) -> bool {
+    let base = data_type.split('(').next().unwrap_or_default().trim();
+    let complete = value.is_none_or(|v| v.chars().count() < cell_limit(data_type) as usize);
+    !is_binary(base) && complete
+}
+
+impl RowUpdate {
+    /// The statement with a placeholder per value (`$n` or `?`); returns it and the bound values.
+    fn sql(&self, engine: Engine, table: &TableRef, first: usize) -> (String, Vec<String>) {
+        let mut params = Vec::new();
+        let mut value = |c: &CellValue| match &c.value {
+            None => "NULL".to_string(),
+            Some(v) => {
+                params.push(v.clone());
+                match engine {
+                    // Postgres won't turn a text parameter into e.g. an integer by itself.
+                    Engine::Postgres => format!("CAST(${} AS {})", first + params.len(), c.data_type),
+                    _ => "?".into(),
+                }
+            }
+        };
+        let set: Vec<String> = self.set.iter().map(|c| format!("{} = {}", quote_for(engine, &c.column), value(c))).collect();
+        let key: Vec<String> = self
+            .key
+            .iter()
+            .map(|c| match c.value {
+                None => format!("{} IS NULL", quote_for(engine, &c.column)),
+                Some(_) => format!("{} = {}", quote_for(engine, &c.column), value(c)),
+            })
+            .collect();
+        let sql = format!("UPDATE {} SET {} WHERE {}", relation(engine, table), set.join(", "), key.join(" AND "));
+        (sql, params)
+    }
+
+    /// The statement with values written in, for showing before it runs.
+    pub fn preview(&self, engine: Engine, table: &TableRef) -> String {
+        let literal = |v: &Option<String>| match v {
+            None => "NULL".to_string(),
+            // MySQL also treats backslash as an escape inside strings.
+            Some(v) if engine == Engine::MySql => format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''")),
+            Some(v) => format!("'{}'", v.replace('\'', "''")),
+        };
+        let set: Vec<String> =
+            self.set.iter().map(|c| format!("{} = {}", quote_for(engine, &c.column), literal(&c.value))).collect();
+        let key: Vec<String> = self
+            .key
+            .iter()
+            .map(|c| match c.value {
+                None => format!("{} IS NULL", quote_for(engine, &c.column)),
+                Some(_) => format!("{} = {}", quote_for(engine, &c.column), literal(&c.value)),
+            })
+            .collect();
+        format!("UPDATE {}\nSET {}\nWHERE {};", relation(engine, table), set.join(",\n    "), key.join(" AND "))
+    }
+}
+
+fn quote_for(engine: Engine, name: &str) -> String {
+    if engine == Engine::MySql { quote_mysql(name) } else { quote_ident(name) }
+}
+
+/// `table` as table pages read it.
+fn relation(engine: Engine, t: &TableRef) -> String {
+    match (engine, &t.schema) {
+        (Engine::Postgres, Some(schema)) => format!("{}.{}", quote_ident(schema), quote_ident(&t.name)),
+        (Engine::Postgres, None) => quote_ident(&t.name),
+        (Engine::MySql, _) => format!("{}.{}", quote_mysql(&t.database), quote_mysql(&t.name)),
+        (Engine::Sqlite, _) => format!("{}.{}", quote_ident(&t.database), quote_ident(&t.name)),
+    }
+}
+
+/// Run every update in one transaction. Each must hit exactly one row, else nothing is saved.
+macro_rules! apply_updates {
+    ($conn:expr, $engine:expr, $table:expr, $updates:expr) => {{
+        let mut tx = $conn.begin().await?;
+        for u in $updates {
+            let (sql, params) = u.sql($engine, $table, 0);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            for p in params {
+                query = query.bind(p);
+            }
+            let hit = query.execute(&mut *tx).await?.rows_affected();
+            // sqlx asks MySQL for matched rows (CLIENT_FOUND_ROWS), so an unchanged value still counts.
+            if hit != 1 {
+                let key: Vec<String> =
+                    u.key.iter().map(|k| format!("{} = {}", k.column, k.value.as_deref().unwrap_or("NULL"))).collect();
+                return Err(sqlx::Error::Protocol(format!(
+                    "Expected to update 1 row where {}, but {hit} matched. Nothing was saved.",
+                    key.join(", ")
+                )));
+            }
+        }
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(())
+    }};
+}
+
+impl Pool {
+    /// Save row edits to `table` in one transaction.
+    pub async fn update_rows(&self, table: &TableRef, updates: &[RowUpdate]) -> Result<(), String> {
+        self.update_inner(table, updates).await.map_err(|e| e.to_string())
+    }
+
+    async fn update_inner(&self, table: &TableRef, updates: &[RowUpdate]) -> Result<(), sqlx::Error> {
+        match self {
+            Self::Postgres(p) => {
+                let opts = (*p.connect_options()).clone().database(&table.database);
+                let mut conn = PgConnection::connect_with(&opts).await?;
+                let result = apply_updates!(conn, Engine::Postgres, table, updates);
+                let _ = conn.close().await;
+                result
+            }
+            Self::MySql(p) => apply_updates!(p, Engine::MySql, table, updates),
+            Self::Sqlite(p) => apply_updates!(p, Engine::Sqlite, table, updates),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1180,7 +1413,7 @@ fn is_binary(data_type: &str) -> bool {
 }
 
 /// Quote a MySQL identifier with backticks, doubling any inside it.
-fn quote_mysql(name: &str) -> String {
+pub(crate) fn quote_mysql(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
@@ -1194,7 +1427,7 @@ fn qualify(schema: &str, name: String) -> String {
 }
 
 /// Quote an SQL identifier with double quotes, doubling any inside it.
-fn quote_ident(name: &str) -> String {
+pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -1386,7 +1619,7 @@ mod tests {
         let table = objects[0].table_ref("main");
         assert_eq!(table.name, r#"odd "name""#);
 
-        let first = pool.page(&table, 0, &[]).await.unwrap();
+        let first = pool.page(&table, 0, &[], None).await.unwrap();
         let names: Vec<&str> = first.columns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["id", "price", "note", "raw"]);
         assert_eq!(first.columns[1].data_type, "REAL");
@@ -1396,7 +1629,7 @@ mod tests {
         let filtered = |input: &str, col: &str| {
             let filter = parse_filter(col, input).unwrap();
             let (pool, table) = (pool.clone(), table.clone());
-            async move { pool.page(&table, 0, &[filter]).await.unwrap().rows }
+            async move { pool.page(&table, 0, &[filter], None).await.unwrap().rows }
         };
         assert_eq!(filtered("=7,9", "id").await.len(), 2);
         assert_eq!(filtered(">240", "id").await.len(), 10, "numeric compare, not text");
@@ -1405,15 +1638,64 @@ mod tests {
         assert_eq!(filtered("!=1", "id").await.len(), PAGE_SIZE);
         assert_eq!(filtered("NULL", "note").await.len(), PAGE_SIZE);
         assert!(filtered("!NULL", "note").await.is_empty());
-        let not_a_number = pool.page(&table, 0, &[parse_filter("price", "%").unwrap()]).await;
+        let not_a_number = pool.page(&table, 0, &[parse_filter("price", "%").unwrap()], None).await;
         assert_eq!(not_a_number.unwrap_err(), r#""price" is a numeric column; "%" is not a number"#);
 
-        let rest = pool.page(&table, PAGE_SIZE, &[]).await.unwrap();
+        let rest = pool.page(&table, PAGE_SIZE, &[], None).await.unwrap();
         assert_eq!((rest.rows.len(), rest.has_more), (50, false));
         assert_eq!(rest.rows[49][0].as_deref(), Some("250"));
 
+        // Sorted by the numeric value (250 first), not its text ("99" would win).
+        let desc = Sort { column: "id".into(), descending: true };
+        let sorted = pool.page(&table, 0, &[parse_filter("id", ">5").unwrap()], Some(&desc)).await.unwrap();
+        assert_eq!(sorted.rows[0][0].as_deref(), Some("250"));
+        assert_eq!(sorted.rows[1][0].as_deref(), Some("249"));
+
         pool.close().await;
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn saves_row_edits_in_one_transaction() {
+        let path = std::env::temp_dir().join(format!("nidoran-edit-{}.db", std::process::id()));
+        std::fs::File::create(&path).unwrap();
+        let c = ConnConfig { engine: Engine::Sqlite, database: path.display().to_string(), ..Default::default() };
+        let (pool, _) = connect(&c).await.unwrap();
+        pool.run("main", "create table t (id integer primary key, name text, note text); \
+                          insert into t values (1, 'a', 'x'), (2, 'b', null)").await.unwrap();
+        let table = TableRef { database: "main".into(), schema: None, name: "t".into(), display: "t".into() };
+        let cell = |column: &str, value: Option<&str>| CellValue {
+            column: column.into(),
+            data_type: "TEXT".into(),
+            value: value.map(Into::into),
+        };
+        let update = |id: &str, set: Vec<CellValue>| RowUpdate { key: vec![cell("id", Some(id))], set };
+
+        let edits = [
+            update("1", vec![cell("name", Some("it's")), cell("note", None)]),
+            update("2", vec![cell("note", Some("new"))]),
+        ];
+        assert_eq!(
+            edits[0].preview(Engine::Sqlite, &table),
+            "UPDATE \"main\".\"t\"\nSET \"name\" = 'it''s',\n    \"note\" = NULL\nWHERE \"id\" = '1';"
+        );
+        pool.update_rows(&table, &edits).await.unwrap();
+        let rows = pool.run("main", "select name, note from t order by id").await.unwrap().rows;
+        assert_eq!(rows, vec![vec![Some("it's".into()), None], vec![Some("b".into()), Some("new".into())]]);
+
+        // A row that's gone fails the whole save; the first update is rolled back.
+        let edits = [update("1", vec![cell("name", Some("changed"))]), update("99", vec![cell("name", Some("z"))])];
+        let err = pool.update_rows(&table, &edits).await.unwrap_err();
+        assert!(err.contains("Nothing was saved"), "{err}");
+        let rows = pool.run("main", "select name from t where id = 1").await.unwrap().rows;
+        assert_eq!(rows[0][0].as_deref(), Some("it's"));
+
+        assert!(editable("text", Some("short")));
+        assert!(!editable("text", Some(&"x".repeat(CELL_LIMIT as usize))), "may be cut off");
+        assert!(editable("jsonb", Some(&"x".repeat(CELL_LIMIT as usize))));
+        assert!(!editable("varbinary(16)", Some("0x00")));
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -1438,6 +1720,11 @@ mod tests {
             ]
         );
         assert!(pool.run("main", "select * from missing").await.is_err());
+        // JSON-looking values aren't cut at CELL_LIMIT, other text is.
+        let json = format!("[{}]", vec!["1"; 400].join(","));
+        let out = pool.run("main", &format!("select '{json}', '{}'", "x".repeat(800))).await.unwrap();
+        assert_eq!(out.rows[0][0].as_deref(), Some(json.as_str()));
+        assert_eq!(out.rows[0][1].as_ref().map(String::len), Some(CELL_LIMIT as usize));
         let tables = pool.columns("main").await.unwrap();
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["id", "name", "data"]);
@@ -1546,7 +1833,7 @@ mod tests {
             assert!(users.detail.starts_with("1,000 rows, "), "{}", users.detail);
             assert!(pool.objects("analytics").await.unwrap().is_empty(), "other database browses separately");
             let filters = [parse_filter("id", ">=990").unwrap(), parse_filter("name", "U99").unwrap()];
-            let page = pool.page(&users.table_ref("postgres"), 0, &filters).await.unwrap();
+            let page = pool.page(&users.table_ref("postgres"), 0, &filters, None).await.unwrap();
             assert_eq!(page.rows.len(), 10, "u990..u999, matched case-insensitively: {:?}", page.rows);
             let out = pool.run("postgres", "select id, now()::date > '2000-01-01' as recent, null as n from users order by id limit 2").await.unwrap();
             assert_eq!(out.columns, ["id", "recent", "n"]);
@@ -1554,11 +1841,27 @@ mod tests {
             let all = pool.run("postgres", "select g from generate_series(1, 1500) g").await.unwrap();
             assert!(all.truncated && all.rows.len() == QUERY_ROW_LIMIT);
             assert!(pool.columns("postgres").await.unwrap().iter().any(|t| t.name == "users" && t.schema.as_deref() == Some("public")));
-            let page = pool.page(&users.table_ref("postgres"), 0, &[]).await.unwrap();
+            // Typed columns take text values through a cast.
+            let users_ref = users.table_ref("postgres");
+            let cell = |column: &str, data_type: &str, value: &str| CellValue {
+                column: column.into(),
+                data_type: data_type.into(),
+                value: Some(value.into()),
+            };
+            let edit = RowUpdate { key: vec![cell("id", "integer", "7")], set: vec![cell("name", "text", "seven")] };
+            pool.update_rows(&users_ref, &[edit]).await.unwrap();
+            let out = pool.run("postgres", "select name from users where id = 7").await.unwrap();
+            assert_eq!(out.rows[0][0].as_deref(), Some("seven"));
+            let bad = RowUpdate { key: vec![cell("id", "integer", "7")], set: vec![cell("id", "integer", "x")] };
+            assert!(pool.update_rows(&users_ref, &[bad]).await.is_err());
+            let desc = Sort { column: "id".into(), descending: true };
+            let sorted = pool.page(&users.table_ref("postgres"), 0, &[], Some(&desc)).await.unwrap();
+            assert_eq!(sorted.rows[0][0].as_deref(), Some("1000"));
+            let page = pool.page(&users.table_ref("postgres"), 0, &[], None).await.unwrap();
             assert_eq!(page.columns[0].data_type, "integer");
             assert_eq!((page.rows.len(), page.has_more), (PAGE_SIZE, true));
             let invoices = objects.iter().find(|o| o.name == "billing.invoices").unwrap();
-            assert!(pool.page(&invoices.table_ref("postgres"), 0, &[]).await.unwrap().rows.is_empty());
+            assert!(pool.page(&invoices.table_ref("postgres"), 0, &[], None).await.unwrap().rows.is_empty());
             pool.close().await;
         }
 
@@ -1589,12 +1892,25 @@ mod tests {
             assert_eq!(trigger.detail, "before insert on users");
             assert!(!pool.objects("information_schema").await.unwrap().is_empty());
             let filters = [parse_filter("name", "!=a,b").unwrap(), parse_filter("id", "<10").unwrap()];
-            let page = pool.page(&users.table_ref("shop"), 0, &filters).await.unwrap();
+            let page = pool.page(&users.table_ref("shop"), 0, &filters, None).await.unwrap();
             assert_eq!(page.rows.len(), 1);
             let out = pool.run("shop", "select id, 1.5 as x, x'00ff' as b from users order by id limit 1").await.unwrap();
             assert_eq!(out.rows, vec![vec![Some("1".into()), Some("1.5".into()), Some("0x00FF".into())]]);
             assert!(pool.columns("shop").await.unwrap().iter().any(|t| t.name == "users"));
-            let page = pool.page(&users.table_ref("shop"), 0, &[]).await.unwrap();
+            let cell = |column: &str, value: &str| CellValue {
+                column: column.into(),
+                data_type: String::new(),
+                value: Some(value.into()),
+            };
+            // Same value again still matches one row (CLIENT_FOUND_ROWS).
+            let edit = RowUpdate { key: vec![cell("id", "2")], set: vec![cell("name", "b")] };
+            pool.update_rows(&users.table_ref("shop"), &[edit]).await.unwrap();
+            let gone = RowUpdate { key: vec![cell("id", "99")], set: vec![cell("name", "x")] };
+            assert!(pool.update_rows(&users.table_ref("shop"), &[gone]).await.is_err());
+            let desc = Sort { column: "name".into(), descending: true };
+            let sorted = pool.page(&users.table_ref("shop"), 0, &[], Some(&desc)).await.unwrap();
+            assert_eq!(sorted.rows[0][1].as_deref(), Some("c"));
+            let page = pool.page(&users.table_ref("shop"), 0, &[], None).await.unwrap();
             assert_eq!(page.columns[1].data_type, "varchar(50)");
             assert_eq!(page.rows.len(), 3);
             assert!(!page.has_more);

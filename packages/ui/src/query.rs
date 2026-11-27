@@ -16,6 +16,7 @@ use serde::Deserialize;
 
 use crate::{
     app::AppState,
+    json::{looks_like_json, JsonCell, JsonDoc},
     db::{QueryOutput, QUERY_ROW_LIMIT},
     sql::{self, Completion, ItemKind},
 };
@@ -336,7 +337,13 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                     }
                 }
             }
-            Results { result: result(), elapsed: elapsed(), running: running() }
+            Results {
+                result: result(),
+                elapsed: elapsed(),
+                running: running(),
+                conn,
+                database: database.clone(),
+            }
         }
     }
 }
@@ -382,7 +389,13 @@ fn Popup(completion: Option<Completion>, selected: usize, on_pick: EventHandler<
 }
 
 #[component]
-fn Results(result: Option<Result<QueryOutput, String>>, elapsed: u128, running: bool) -> Element {
+fn Results(
+    result: Option<Result<QueryOutput, String>>,
+    elapsed: u128,
+    running: bool,
+    conn: u64,
+    database: String,
+) -> Element {
     let out = match result {
         None if running => {
             return rsx! {
@@ -437,8 +450,21 @@ fn Results(result: Option<Result<QueryOutput, String>>, elapsed: u128, running: 
                         for (i, row) in out.rows.iter().enumerate() {
                             tr { key: "{i}",
                                 td { class: "rownum", "{i + 1}" }
-                                for cell in row.iter() {
-                                    if let Some(value) = cell {
+                                for (ci , cell) in row.iter().enumerate() {
+                                    if let Some(value) = cell.as_ref().filter(|v| looks_like_json(v)) {
+                                        JsonCell {
+                                            doc: JsonDoc {
+                                                conn,
+                                                database: database.clone(),
+                                                title: format!(
+                                                    "{} · row {}",
+                                                    out.columns.get(ci).cloned().unwrap_or_default(),
+                                                    i + 1,
+                                                ),
+                                                text: value.clone(),
+                                            },
+                                        }
+                                    } else if let Some(value) = cell {
                                         td { title: "{value}", "{value}" }
                                     } else {
                                         td { class: "null", "NULL" }

@@ -30,6 +30,50 @@ pub struct Project {
 pub struct Data {
     pub projects: Vec<Project>,
     pub connections: Vec<ConnConfig>,
+    /// Tables and views pinned to the top of the objects list.
+    pub pins: Vec<Pin>,
+    /// Saved SQL queries, in the order they were saved.
+    pub queries: Vec<SavedQuery>,
+    /// Queries run, newest first, at most [`HISTORY_LIMIT`].
+    pub history: Vec<HistoryEntry>,
+}
+
+/// Runs kept in the history.
+pub const HISTORY_LIMIT: usize = 200;
+/// Longer SQL is cut in the history so one huge script can't bloat the file.
+const HISTORY_SQL_LIMIT: usize = 20_000;
+
+/// A query saved under a name. It belongs to one connection and database.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct SavedQuery {
+    /// Own id space, separate from connections and projects.
+    pub id: u64,
+    pub name: String,
+    pub conn: u64,
+    pub database: String,
+    pub sql: String,
+}
+
+/// One run of a query.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub conn: u64,
+    pub database: String,
+    pub sql: String,
+    /// Unix seconds.
+    pub at: u64,
+    pub millis: u64,
+    /// Why it failed, if it did.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// A pinned table or view: `name` is its sidebar name (schema-qualified where shown so).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Pin {
+    pub conn: u64,
+    pub database: String,
+    pub name: String,
 }
 
 impl Data {
@@ -73,6 +117,59 @@ impl Data {
 
     pub fn remove_connection(&mut self, id: u64) {
         self.connections.retain(|c| c.id != id);
+        self.pins.retain(|p| p.conn != id);
+        self.queries.retain(|q| q.conn != id);
+        self.history.retain(|h| h.conn != id);
+    }
+
+    /// Save a new query, or overwrite saved query `id`. Returns its id.
+    pub fn save_query(&mut self, id: Option<u64>, conn: u64, database: &str, name: &str, sql: &str) -> u64 {
+        if let Some(q) = id.and_then(|id| self.queries.iter_mut().find(|q| q.id == id)) {
+            q.database = database.into();
+            q.sql = sql.into();
+            return q.id;
+        }
+        let id = self.queries.iter().map(|q| q.id).max().unwrap_or(0) + 1;
+        let name = match name.trim() {
+            "" => format!("Query {id}"),
+            n => n.to_string(),
+        };
+        self.queries.push(SavedQuery { id, name, conn, database: database.into(), sql: sql.into() });
+        id
+    }
+
+    /// Rename a saved query; blank names are ignored.
+    pub fn rename_query(&mut self, id: u64, name: &str) {
+        let name = name.trim();
+        if let (Some(q), false) = (self.queries.iter_mut().find(|q| q.id == id), name.is_empty()) {
+            q.name = name.into();
+        }
+    }
+
+    pub fn delete_query(&mut self, id: u64) {
+        self.queries.retain(|q| q.id != id);
+    }
+
+    /// Record a run, newest first, dropping the oldest past [`HISTORY_LIMIT`].
+    pub fn push_history(&mut self, mut entry: HistoryEntry) {
+        if let Some((cut, _)) = entry.sql.char_indices().nth(HISTORY_SQL_LIMIT) {
+            entry.sql.truncate(cut);
+        }
+        self.history.insert(0, entry);
+        self.history.truncate(HISTORY_LIMIT);
+    }
+
+    pub fn is_pinned(&self, pin: &Pin) -> bool {
+        self.pins.contains(pin)
+    }
+
+    /// Pin, or unpin if already pinned. New pins go last.
+    pub fn toggle_pin(&mut self, pin: Pin) {
+        if self.is_pinned(&pin) {
+            self.pins.retain(|p| *p != pin);
+        } else {
+            self.pins.push(pin);
+        }
     }
 
     pub fn add_project(&mut self, name: &str) -> u64 {
@@ -223,7 +320,7 @@ fn load_from(path: &Path) -> Data {
     };
     let mut data = match serde_json::from_slice(&bytes) {
         Ok(OnDisk::Current(data)) => data,
-        Ok(OnDisk::Legacy(connections)) => Data { projects: Vec::new(), connections },
+        Ok(OnDisk::Legacy(connections)) => Data { connections, ..Default::default() },
         Err(e) => {
             // Move the unreadable file aside so the next save doesn't destroy it.
             let backup = path.with_extension("json.bak");
@@ -293,6 +390,20 @@ mod tests {
     }
 
     #[test]
+    fn pins_toggle_and_go_with_their_connection() {
+        let mut data = Data::default();
+        let a = data.upsert(ConnConfig::default());
+        let pin = Pin { conn: a, database: "app".into(), name: "users".into() };
+        data.toggle_pin(pin.clone());
+        assert!(data.is_pinned(&pin));
+        data.toggle_pin(pin.clone());
+        assert!(!data.is_pinned(&pin));
+        data.toggle_pin(pin.clone());
+        data.remove_connection(a);
+        assert!(data.pins.is_empty());
+    }
+
+    #[test]
     fn connections_inherit_project_color() {
         let mut data = Data::default();
         let p = data.add_project("Work");
@@ -359,5 +470,34 @@ mod tests {
         assert_eq!(d.project(home).unwrap().name, "Home", "blank rename is ignored");
         d.toggle_project(home);
         assert!(d.project(home).unwrap().collapsed);
+    }
+
+    #[test]
+    fn saves_renames_and_forgets_queries() {
+        let mut d = Data::default();
+        let c = d.upsert(ConnConfig::default());
+        let a = d.save_query(None, c, "app", " ", "SELECT 1");
+        assert_eq!(d.queries[0].name, "Query 1", "blank name gets a default");
+        assert_eq!(d.save_query(Some(a), c, "other", "ignored", "SELECT 2"), a, "saving again overwrites");
+        assert_eq!((d.queries[0].sql.as_str(), d.queries[0].database.as_str()), ("SELECT 2", "other"));
+        d.rename_query(a, "  Totals ");
+        d.rename_query(a, "");
+        assert_eq!(d.queries[0].name, "Totals");
+
+        for i in 0..HISTORY_LIMIT + 5 {
+            d.push_history(HistoryEntry { conn: c, database: "app".into(), sql: format!("SELECT {i}"), at: 0, millis: 1, error: None });
+        }
+        assert_eq!(d.history.len(), HISTORY_LIMIT);
+        assert_eq!(d.history[0].sql, format!("SELECT {}", HISTORY_LIMIT + 4), "newest first");
+
+        // Older files without these lists still load.
+        let old: Data = serde_json::from_str(r#"{"connections":[]}"#).unwrap();
+        assert!(old.queries.is_empty() && old.history.is_empty());
+
+        d.remove_connection(c);
+        assert!(d.queries.is_empty() && d.history.is_empty());
+        let b = d.save_query(None, c, "app", "x", "");
+        d.delete_query(b);
+        assert!(d.queries.is_empty());
     }
 }

@@ -7,15 +7,17 @@ use std::collections::HashSet;
 use dioxus::prelude::*;
 use dioxus_free_icons::{
     icons::ld_icons::{
-        LdCalendarClock, LdChevronRight, LdCircleAlert, LdDatabase, LdEye, LdLoaderCircle,
-        LdRefreshCw, LdSquareFunction, LdSquareTerminal, LdTable, LdZap,
+        LdCalendarClock, LdChevronRight, LdCircleAlert, LdDatabase, LdEye, LdLoaderCircle, LdPin, LdPinOff,
+        LdEllipsisVertical, LdRefreshCw, LdSquareFunction, LdSquareTerminal, LdTable, LdTableProperties, LdZap,
     },
     Icon,
 };
 
 use crate::{
     app::{AppState, Collapse, SearchBox},
-    db::{DbObject, ObjectKind},
+    db::{DbObject, ObjectKind, TableRef},
+    sql,
+    store::Pin,
 };
 
 /// Objects of one kind, e.g. all tables.
@@ -102,6 +104,21 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
     let conn_name = state.sessions.read().get(&conn).map(|s| s.config.display_name()).unwrap_or_default();
     let q = query.read().trim().to_lowercase();
     let searching = !q.is_empty();
+    let pinned_names: HashSet<String> = state
+        .data
+        .read()
+        .pins
+        .iter()
+        .filter(|p| p.conn == conn && p.database == db)
+        .map(|p| p.name.clone())
+        .collect();
+    let is_pinned = |o: &DbObject| is_browsable(o.kind) && pinned_names.contains(&o.name);
+    let shown = |o: &DbObject| !searching || o.name.to_lowercase().contains(&q);
+    // Pinned tables and views, listed above the groups instead of in them.
+    let pinned: Vec<DbObject> = match &*objects.read() {
+        Some(Ok(list)) => list.iter().filter(|o| is_pinned(o) && shown(o)).cloned().collect(),
+        _ => Vec::new(),
+    };
     // None while loading; groups with nothing to show are dropped.
     let groups: Option<Result<Vec<Group>, String>> =
         objects.read().as_ref().map(|result| {
@@ -111,7 +128,7 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                     .map(|kind| {
                         let items: Vec<DbObject> = list
                             .iter()
-                            .filter(|o| o.kind == kind && (!searching || o.name.to_lowercase().contains(&q)))
+                            .filter(|o| o.kind == kind && shown(o) && !is_pinned(o))
                             .cloned()
                             .collect();
                         (kind, items)
@@ -170,7 +187,7 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                         Some(Err(e)) => rsx! {
                             TreeError { text: e }
                         },
-                        Some(Ok(groups)) if groups.is_empty() => rsx! {
+                        Some(Ok(groups)) if groups.is_empty() && pinned.is_empty() => rsx! {
                             p { class: "empty",
                                 if searching {
                                     "Nothing matches \"{query.read().trim()}\""
@@ -180,6 +197,28 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                             }
                         },
                         Some(Ok(groups)) => rsx! {
+                            if !pinned.is_empty() {
+                                div { class: "group pinned-group",
+                                    div { class: "group-head static",
+                                        span { class: "pin-mark",
+                                            Icon { icon: LdPin }
+                                        }
+                                        span { class: "group-name", "Pinned" }
+                                        span { class: "count", "{pinned.len()}" }
+                                    }
+                                    div { class: "group-body",
+                                        for o in pinned {
+                                            ObjectItem {
+                                                key: "{o.name}",
+                                                object: o,
+                                                conn,
+                                                database: db.clone(),
+                                                pinned: true,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             for (kind, items) in groups {
                                 div { key: "{kind.label()}", class: "group",
                                     div {
@@ -204,6 +243,7 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                                                     object: o,
                                                     conn,
                                                     database: db.clone(),
+                                                    pinned: false,
                                                 }
                                             }
                                         }
@@ -220,10 +260,11 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
 
 /// One object row. Tables and views open their rows in the main area.
 #[component]
-fn ObjectItem(object: DbObject, conn: u64, database: String) -> Element {
+fn ObjectItem(object: DbObject, conn: u64, database: String, pinned: bool) -> Element {
     let state = use_context::<AppState>();
     let table = object.table_ref(&database);
-    let browsable = matches!(object.kind, ObjectKind::Table | ObjectKind::View);
+    let browsable = is_browsable(object.kind);
+    let pin = Pin { conn, database: database.clone(), name: object.name.clone() };
     let active = *state.active_tab.read();
     let selected = browsable
         && state.tabs.read().iter().any(|t| Some(t.id) == active && t.conn == conn && t.table == table);
@@ -232,10 +273,23 @@ fn ObjectItem(object: DbObject, conn: u64, database: String) -> Element {
         (true, false) => "tree-item object browsable",
         _ => "tree-item object",
     };
+    // Right-click or the ⋯ button opens the actions menu at the pointer.
+    let mut menu = use_signal(|| None::<(f64, f64)>);
+    let mut open_menu = move |e: MouseEvent| {
+        e.prevent_default();
+        e.stop_propagation();
+        let p = e.client_coordinates();
+        menu.set(Some((p.x, p.y)));
+    };
 
     rsx! {
         div {
             class,
+            oncontextmenu: move |e| {
+                if browsable {
+                    open_menu(e);
+                }
+            },
             title: "{object.name}",
             role: if browsable { "button" } else { "listitem" },
             tabindex: if browsable { "0" } else { "-1" },
@@ -243,19 +297,128 @@ fn ObjectItem(object: DbObject, conn: u64, database: String) -> Element {
                 let table = table.clone();
                 move |_| {
                     if browsable {
-                        state.open_tab(conn, table.clone());
+                        state.open_tab(conn, table.clone(), false);
                     }
                 }
             },
-            onkeydown: move |e: KeyboardEvent| {
-                if browsable && e.key() == Key::Enter {
-                    state.open_tab(conn, table.clone());
+            onkeydown: {
+                let table = table.clone();
+                move |e: KeyboardEvent| {
+                    if browsable && e.key() == Key::Enter {
+                        state.open_tab(conn, table.clone(), false);
+                    }
                 }
             },
             span { class: "object-icon {kind_class(object.kind)}", {kind_icon(object.kind)} }
             span { class: "object-name", "{object.name}" }
             if !object.detail.is_empty() {
                 span { class: "object-detail", "{object.detail}" }
+            }
+            if browsable {
+                button {
+                    class: if pinned { "icon-btn pin-btn on" } else { "icon-btn pin-btn" },
+                    title: if pinned { "Unpin" } else { "Pin to top" },
+                    onclick: move |e| {
+                        e.stop_propagation();
+                        let pin = pin.clone();
+                        state.update(|d| d.toggle_pin(pin));
+                    },
+                    if pinned {
+                        Icon { icon: LdPinOff }
+                    } else {
+                        Icon { icon: LdPin }
+                    }
+                }
+                button {
+                    class: "icon-btn more-btn",
+                    title: "More actions",
+                    onclick: open_menu,
+                    Icon { icon: LdEllipsisVertical }
+                }
+            }
+        }
+        // A sibling, not a child, so its clicks don't reach the row.
+        if let Some((x, y)) = menu() {
+            ObjectMenu {
+                x,
+                y,
+                conn,
+                table: object.table_ref(&database),
+                is_table: object.kind == ObjectKind::Table,
+                on_close: move |_| menu.set(None),
+            }
+        }
+    }
+}
+
+/// Tables and views open in a tab, and can be pinned.
+fn is_browsable(kind: ObjectKind) -> bool {
+    matches!(kind, ObjectKind::Table | ObjectKind::View)
+}
+
+/// Actions for a table or view, shown at the pointer.
+// shortcut: not clamped to the window, so near the bottom edge it can spill off-screen.
+#[component]
+fn ObjectMenu(x: f64, y: f64, conn: u64, table: TableRef, is_table: bool, on_close: EventHandler<()>) -> Element {
+    let state = use_context::<AppState>();
+    let t = table.clone();
+    let s = table.clone();
+    rsx! {
+        div {
+            class: "menu-backdrop",
+            onclick: move |_| on_close.call(()),
+            oncontextmenu: move |e| {
+                e.prevent_default();
+                on_close.call(());
+            },
+        }
+        div {
+            class: "menu",
+            role: "menu",
+            style: "left: {x}px; top: {y}px",
+            tabindex: -1,
+            onmounted: move |e| async move {
+                let _ = e.set_focus(true).await;
+            },
+            onkeydown: move |e| {
+                if e.key() == Key::Escape {
+                    on_close.call(());
+                }
+            },
+            button {
+                class: "menu-item",
+                role: "menuitem",
+                onclick: move |_| {
+                    on_close.call(());
+                    state.open_tab(conn, t.clone(), false);
+                },
+                Icon { icon: LdTable }
+                "Open data"
+            }
+            if is_table {
+                button {
+                    class: "menu-item",
+                    role: "menuitem",
+                    onclick: move |_| {
+                        on_close.call(());
+                        state.open_tab(conn, s.clone(), true);
+                    },
+                    Icon { icon: LdTableProperties }
+                    "Edit structure"
+                }
+            }
+            button {
+                class: "menu-item",
+                role: "menuitem",
+                onclick: move |_| {
+                    on_close.call(());
+                    let engine = state.sessions.peek().get(&conn).map(|s| s.config.engine);
+                    if let Some(engine) = engine {
+                        state.open_query(conn, table.database.clone(), sql::select_from(&table, engine));
+                    }
+                },
+                Icon { icon: LdSquareTerminal }
+                "New query"
             }
         }
     }

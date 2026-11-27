@@ -118,7 +118,10 @@ pub fn tokenize(sql: &str) -> Vec<Token> {
         } else if c.is_ascii_digit() || (c == '.' && rest[1..].starts_with(|n: char| n.is_ascii_digit())) {
             while chars.next_if(|&(_, c)| c.is_ascii_alphanumeric() || c == '.').is_some() {}
             Kind::Number
-        } else if (c == '$' || c == ':') && rest[1..].starts_with(|n: char| is_ident_char(n)) {
+        // `::` is a Postgres cast, not a `:name` parameter.
+        } else if (c == '$' || (c == ':' && !sql[..start].ends_with(':')))
+            && rest[1..].starts_with(|n: char| is_ident_char(n))
+        {
             while chars.next_if(|&(_, c)| is_ident_char(c)).is_some() {}
             Kind::Param
         } else if c == '?' {
@@ -378,6 +381,193 @@ pub fn byte_to_utf16(s: &str, b: usize) -> usize {
     s[..b.min(s.len())].chars().map(char::len_utf16).sum()
 }
 
+// ---------------------------------------------------------------------------
+// Statements, parameters and editor helpers
+// ---------------------------------------------------------------------------
+
+/// Byte ranges of the statements in `sql`, split at `;` outside strings and comments.
+/// Each range is trimmed and keeps its `;`; blank or comment-only pieces are left out.
+// shortcut: a `;` inside a Postgres $$ function body or after a MySQL DELIMITER splits too.
+pub fn statements(sql: &str) -> Vec<std::ops::Range<usize>> {
+    let tokens = tokenize(sql);
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut has_code = false;
+    let mut first_code = None;
+    for t in &tokens {
+        let is_semi = t.kind == Kind::Punct && &sql[t.start..t.end] == ";";
+        if !matches!(t.kind, Kind::Space | Kind::Comment) && !is_semi {
+            has_code = true;
+            first_code.get_or_insert(t.start);
+        }
+        if is_semi {
+            if has_code {
+                out.push(first_code.unwrap_or(start)..t.end);
+            }
+            start = t.end;
+            has_code = false;
+            first_code = None;
+        }
+    }
+    if has_code {
+        out.push(first_code.unwrap_or(start)..sql.trim_end().len());
+    }
+    out
+}
+
+/// The statement the caret is in, or the one just before it when it sits between two.
+pub fn statement_at(sql: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
+    let all = statements(sql);
+    all.iter().rev().find(|r| r.start <= cursor).or(all.first()).cloned()
+}
+
+/// Parameters in `sql`, each once, in order: `$1`, `:name`, and `?` (numbered `?1`, `?2`…).
+/// Postgres uses `?` as a JSON operator, so there it doesn't count.
+pub fn params(sql: &str, engine: Engine) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut questions = 0;
+    for t in tokenize(sql).iter().filter(|t| t.kind == Kind::Param) {
+        let text = &sql[t.start..t.end];
+        let name = if text == "?" {
+            if engine == Engine::Postgres {
+                continue;
+            }
+            questions += 1;
+            format!("?{questions}")
+        } else {
+            text.to_string()
+        };
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// `sql` with each parameter replaced by its value as a literal: `NULL` stays NULL,
+/// numbers stay bare, anything else becomes a quoted string.
+pub fn bind_params(sql: &str, engine: Engine, values: &std::collections::HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut questions = 0;
+    let mut last = 0;
+    for t in tokenize(sql).iter().filter(|t| t.kind == Kind::Param) {
+        let text = &sql[t.start..t.end];
+        let name = if text == "?" {
+            if engine == Engine::Postgres {
+                continue;
+            }
+            questions += 1;
+            format!("?{questions}")
+        } else {
+            text.to_string()
+        };
+        let Some(value) = values.get(&name) else { continue };
+        out.push_str(&sql[last..t.start]);
+        out.push_str(&literal(value, engine));
+        last = t.end;
+    }
+    out.push_str(&sql[last..]);
+    out
+}
+
+fn literal(value: &str, engine: Engine) -> String {
+    let v = value.trim();
+    if v.eq_ignore_ascii_case("null") {
+        "NULL".into()
+    } else if !v.is_empty() && v.parse::<f64>().is_ok() && !v.contains(['x', 'X', 'i', 'I', 'n', 'N']) {
+        v.into()
+    } else if engine == Engine::MySql {
+        format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+    } else {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+}
+
+/// Why running `sql` could lose data: one line per DROP, TRUNCATE, or DELETE/UPDATE
+/// without a WHERE.
+pub fn risky(sql: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for range in statements(sql) {
+        let text = &sql[range];
+        let words: Vec<String> = tokenize(text)
+            .iter()
+            .filter(|t| matches!(t.kind, Kind::Keyword | Kind::Ident | Kind::Quoted))
+            .map(|t| text[t.start..t.end].to_string())
+            .collect();
+        let Some(first) = words.first().map(|w| w.to_ascii_uppercase()) else { continue };
+        let has_where = words.iter().any(|w| w.eq_ignore_ascii_case("WHERE"));
+        let head = words.iter().take(4).cloned().collect::<Vec<_>>().join(" ");
+        match first.as_str() {
+            "DROP" | "TRUNCATE" => out.push(head),
+            "DELETE" | "UPDATE" if !has_where => out.push(format!("{head}… without WHERE: affects every row")),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether `sql` may change tables or columns, so autocomplete should reload.
+pub fn changes_schema(sql: &str) -> bool {
+    statements(sql).into_iter().any(|r| {
+        let first = sql[r].split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+        matches!(first.as_str(), "CREATE" | "ALTER" | "DROP" | "RENAME")
+    })
+}
+
+/// The bracket next to the caret and its partner, as byte offsets. Brackets in strings
+/// and comments don't count.
+pub fn bracket_pair(sql: &str, tokens: &[Token], cursor: usize) -> Option<(usize, usize)> {
+    let is_bracket = |t: &Token| t.kind == Kind::Punct && matches!(&sql[t.start..t.end], "(" | ")" | "[" | "]" | "{" | "}");
+    // Prefer the bracket just before the caret, then the one after it.
+    let at = tokens
+        .iter()
+        .position(|t| t.end == cursor && is_bracket(t))
+        .or_else(|| tokens.iter().position(|t| t.start == cursor && is_bracket(t)))?;
+    let open = &sql[tokens[at].start..tokens[at].end];
+    let (partner, forward) = match open {
+        "(" => (")", true),
+        "[" => ("]", true),
+        "{" => ("}", true),
+        ")" => ("(", false),
+        "]" => ("[", false),
+        _ => ("{", false),
+    };
+    let mut depth = 0;
+    let order: Box<dyn Iterator<Item = usize>> =
+        if forward { Box::new(at + 1..tokens.len()) } else { Box::new((0..at).rev()) };
+    for i in order {
+        let t = &tokens[i];
+        if t.kind != Kind::Punct {
+            continue;
+        }
+        match &sql[t.start..t.end] {
+            s if s == open => depth += 1,
+            s if s == partner && depth == 0 => return Some((tokens[at].start, t.start)),
+            s if s == partner => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Byte ranges of every match of `needle`, optionally ignoring case (ASCII and Unicode
+/// letters whose case forms have the same length).
+pub fn find_all(haystack: &str, needle: &str, match_case: bool) -> Vec<std::ops::Range<usize>> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let (h, n) = if match_case {
+        (haystack.to_string(), needle.to_string())
+    } else {
+        (haystack.to_lowercase(), needle.to_lowercase())
+    };
+    // Lowercasing can change byte lengths; then offsets wouldn't map back, so match exactly.
+    if h.len() != haystack.len() || n.len() != needle.len() {
+        return haystack.match_indices(needle).map(|(i, m)| i..i + m.len()).collect();
+    }
+    h.match_indices(&n).map(|(i, m)| i..i + m.len()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +667,51 @@ mod tests {
     #[test]
     fn formats() {
         assert_eq!(format("select a,b from t where a=1", Engine::Postgres), "SELECT\n  a,\n  b\nFROM\n  t\nWHERE\n  a = 1");
+    }
+
+    #[test]
+    fn splits_statements_and_finds_the_one_at_the_caret() {
+        let sql = "SELECT 1;\n-- note\nSELECT ';' ;\n\n  UPDATE t SET a = 1";
+        let all: Vec<&str> = statements(sql).into_iter().map(|r| &sql[r]).collect();
+        assert_eq!(all, ["SELECT 1;", "SELECT ';' ;", "UPDATE t SET a = 1"]);
+        assert_eq!(&sql[statement_at(sql, 0).unwrap()], "SELECT 1;");
+        assert_eq!(&sql[statement_at(sql, 10).unwrap()], "SELECT 1;", "between statements: the previous one");
+        assert_eq!(&sql[statement_at(sql, sql.len()).unwrap()], "UPDATE t SET a = 1");
+        assert_eq!(statement_at("  ", 1), None);
+    }
+
+    #[test]
+    fn finds_and_binds_parameters() {
+        let sql = "SELECT * FROM t WHERE a = :a AND b = ? AND c::text = :a AND d = $1 AND e = ?";
+        assert_eq!(params(sql, Engine::MySql), [":a", "?1", "$1", "?2"]);
+        assert_eq!(params("SELECT x ? 'k', $1", Engine::Postgres), ["$1"]);
+        let values = [(":a", "it's"), ("?1", "42"), ("$1", "null"), ("?2", "1e3x")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert_eq!(
+            bind_params(sql, Engine::Sqlite, &values),
+            "SELECT * FROM t WHERE a = 'it''s' AND b = 42 AND c::text = 'it''s' AND d = NULL AND e = '1e3x'"
+        );
+    }
+
+    #[test]
+    fn flags_risky_statements() {
+        let found = risky("DELETE FROM a; DELETE FROM b WHERE id = 1; update c set x = 1; DROP TABLE d; SELECT 'drop'");
+        assert_eq!(found.len(), 3);
+        assert!(found[0].starts_with("DELETE FROM a") && found[2].starts_with("DROP TABLE d"));
+        assert!(changes_schema("select 1; alter table x add y int") && !changes_schema("select 1"));
+    }
+
+    #[test]
+    fn matches_brackets_and_finds_text() {
+        let sql = "f(a, (b), ')') + 1";
+        let tokens = tokenize(sql);
+        assert_eq!(bracket_pair(sql, &tokens, 2), Some((1, 13)));
+        assert_eq!(bracket_pair(sql, &tokens, 14), Some((13, 1)));
+        assert_eq!(bracket_pair(sql, &tokens, 6), Some((5, 7)));
+        assert_eq!(bracket_pair(sql, &tokens, 3), None);
+        assert_eq!(find_all("Ab ab AB", "ab", false), [0..2, 3..5, 6..8]);
+        assert_eq!(find_all("Ab ab AB", "ab", true), [3..5]);
     }
 }

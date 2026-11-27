@@ -12,10 +12,12 @@ use dioxus_free_icons::{
 
 use crate::{
     db::{self, ConnConfig, Engine, Pool, TableRef},
+    json::{JsonDoc, JsonModal, JsonTab},
     query::QueryView,
     sidebar::Sidebar,
+    structure::StructureView,
     table::{TabBar, TableView},
-    store::{self, Data},
+    store::{self, Data, SavedQuery},
 };
 
 const APP_CSS: Asset = asset!("/assets/styling/app.css");
@@ -57,6 +59,14 @@ pub(crate) struct AppState {
     pub active_tab: Signal<Option<u64>>,
     /// Whether table tabs show the columns/filters panel (shared by all tabs).
     pub columns_panel_open: Signal<bool>,
+    /// Bumped by Ctrl+S; the active structure tab opens its save preview.
+    pub save_request: Signal<u64>,
+    /// JSON value shown in the modal, if any.
+    pub json_modal: Signal<Option<JsonDoc>>,
+    /// Tabs with unsaved edits; closing one asks first.
+    pub dirty_tabs: Signal<HashSet<u64>>,
+    /// Dirty tab waiting for the user to confirm closing it.
+    pub closing: Signal<Option<u64>>,
 }
 
 /// Label colours for connections and projects, picked in the sidebar.
@@ -80,6 +90,12 @@ pub(crate) struct Tab {
     pub table: TableRef,
     /// Some for a SQL query tab: the text it opened with.
     pub query: Option<String>,
+    /// Shows the table's structure editor instead of its rows.
+    pub structure: bool,
+    /// Some for a JSON value tab; `table.display` is its title.
+    pub json: Option<String>,
+    /// For a query tab: the saved query it edits, if saved.
+    pub saved: Option<u64>,
 }
 
 impl AppState {
@@ -130,12 +146,17 @@ impl AppState {
         }
     }
 
-    /// Show a table in its tab, opening a new tab if it isn't open yet.
-    pub fn open_tab(mut self, conn: u64, table: TableRef) {
-        let existing = self.tabs.peek().iter().find(|t| t.conn == conn && t.table == table).map(|t| t.id);
+    /// Show a table's rows (or its structure) in its tab, opening a new tab if it isn't open yet.
+    pub fn open_tab(mut self, conn: u64, table: TableRef, structure: bool) {
+        let existing = self
+            .tabs
+            .peek()
+            .iter()
+            .find(|t| t.conn == conn && t.table == table && t.structure == structure && t.query.is_none() && t.json.is_none())
+            .map(|t| t.id);
         let id = existing.unwrap_or_else(|| {
             let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
-            self.tabs.write().push(Tab { id, conn, table, query: None });
+            self.tabs.write().push(Tab { id, conn, table, query: None, structure, json: None, saved: None });
             id
         });
         self.active_tab.set(Some(id));
@@ -146,13 +167,72 @@ impl AppState {
     pub fn open_query(mut self, conn: u64, database: String, sql: String) {
         let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
         let table = TableRef { display: format!("Query {id}"), database, schema: None, name: String::new() };
-        self.tabs.write().push(Tab { id, conn, table, query: Some(sql) });
+        self.tabs.write().push(Tab { id, conn, table, query: Some(sql), structure: false, json: None, saved: None });
         self.active_tab.set(Some(id));
         self.form_open.set(false);
     }
 
-    /// Close a tab; the active tab passes to its right-hand neighbour, else its left.
+    /// Open a saved query, or switch to its tab if it is already open.
+    pub fn open_saved(mut self, q: SavedQuery) {
+        let existing = self.tabs.peek().iter().find(|t| t.saved == Some(q.id)).map(|t| t.id);
+        let id = existing.unwrap_or_else(|| {
+            let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
+            let table = TableRef { display: q.name, database: q.database, schema: None, name: String::new() };
+            self.tabs.write().push(Tab { id, conn: q.conn, table, query: Some(q.sql), structure: false, json: None, saved: Some(q.id) });
+            id
+        });
+        self.active_tab.set(Some(id));
+        self.form_open.set(false);
+    }
+
+    /// Rename a query tab, and the saved query behind it.
+    pub fn rename_tab(mut self, id: u64, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let saved = self.tabs.write().iter_mut().find(|t| t.id == id).and_then(|t| {
+            t.table.display = name.to_string();
+            t.saved
+        });
+        if let Some(saved) = saved {
+            self.update(|d| d.rename_query(saved, name));
+        }
+    }
+
+    /// Mark a tab as having unsaved edits or not.
+    pub fn set_dirty(mut self, id: u64, dirty: bool) {
+        if self.dirty_tabs.peek().contains(&id) != dirty {
+            if dirty {
+                self.dirty_tabs.write().insert(id);
+            } else {
+                self.dirty_tabs.write().remove(&id);
+            }
+        }
+    }
+
+    /// Open a JSON value in a new tab.
+    pub fn open_json(mut self, doc: JsonDoc) {
+        let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        let table = TableRef { display: doc.title, database: doc.database, schema: None, name: String::new() };
+        self.tabs.write().push(Tab { id, conn: doc.conn, table, query: None, structure: false, json: Some(doc.text), saved: None });
+        self.active_tab.set(Some(id));
+        self.form_open.set(false);
+    }
+
+    /// Close a tab, asking first if it has unsaved edits.
     pub fn close_tab(mut self, id: u64) {
+        if self.dirty_tabs.peek().contains(&id) {
+            self.closing.set(Some(id));
+        } else {
+            self.discard_tab(id);
+        }
+    }
+
+    /// Close a tab, dropping any unsaved edits. The active tab passes to its
+    /// right-hand neighbour, else its left.
+    pub fn discard_tab(mut self, id: u64) {
+        self.dirty_tabs.write().remove(&id);
         let Some(i) = self.tabs.peek().iter().position(|t| t.id == id) else { return };
         self.tabs.write().remove(i);
         if *self.active_tab.peek() == Some(id) {
@@ -171,7 +251,7 @@ impl AppState {
         }
         let closing: Vec<u64> = self.tabs.peek().iter().filter(|t| t.conn == id).map(|t| t.id).collect();
         for tab in closing {
-            self.close_tab(tab);
+            self.discard_tab(tab);
         }
         if *self.focused.peek() == Some(id) {
             self.focused.set(None);
@@ -184,6 +264,7 @@ impl AppState {
 /// Ctrl/Cmd+F: focus the table search (connection search if no database is picked),
 ///   expanding its pane first if collapsed.
 /// Ctrl/Cmd+W: sent to Rust to close the active tab.
+/// Ctrl/Cmd+S: sent to Rust to save the active structure tab.
 const SHORTCUTS: &str = r#"
 document.addEventListener('keydown', (e) => {
   if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
@@ -201,6 +282,9 @@ document.addEventListener('keydown', (e) => {
   } else if (key === 'w') {
     e.preventDefault();
     dioxus.send('close-tab');
+  } else if (key === 's') {
+    e.preventDefault();
+    dioxus.send('save');
   }
 });
 "#;
@@ -238,6 +322,10 @@ pub fn App() -> Element {
             tabs: Signal::new(Vec::new()),
             active_tab: Signal::new(None),
             columns_panel_open: Signal::new(true),
+            save_request: Signal::new(0),
+            json_modal: Signal::new(None),
+            dirty_tabs: Signal::new(HashSet::new()),
+            closing: Signal::new(None),
         }
     });
     let show_table = !(state.form_open)() && state.active_tab.read().is_some();
@@ -246,6 +334,11 @@ pub fn App() -> Element {
     use_future(move || async move {
         let mut keys = document::eval(SHORTCUTS);
         while let Ok(command) = keys.recv::<String>().await {
+            if command == "save" {
+                let mut request = state.save_request;
+                *request.write() += 1;
+                continue;
+            }
             let tab = *state.active_tab.peek();
             if let ("close-tab", Some(id), false) = (command.as_str(), tab, *state.form_open.peek()) {
                 state.close_tab(id);
@@ -259,6 +352,8 @@ pub fn App() -> Element {
 
     rsx! {
         document::Title { "Nidoran" }
+        JsonModal {}
+        CloseConfirm {}
         document::Stylesheet { href: APP_CSS }
         // Declared here, not in app.css, because only rsx can resolve the bundled asset path.
         document::Style {
@@ -302,7 +397,18 @@ pub fn App() -> Element {
                 } else if show_table {
                     TabBar {}
                     for tab in state.tabs.read().iter().cloned() {
-                        if let Some(initial) = tab.query {
+                        if let Some(text) = tab.json {
+                            JsonTab {
+                                key: "{tab.id}",
+                                doc: JsonDoc {
+                                    conn: tab.conn,
+                                    database: tab.table.database,
+                                    title: tab.table.display,
+                                    text,
+                                },
+                                visible: (state.active_tab)() == Some(tab.id),
+                            }
+                        } else if let Some(initial) = tab.query {
                             QueryView {
                                 key: "{tab.id}",
                                 id: tab.id,
@@ -311,9 +417,18 @@ pub fn App() -> Element {
                                 initial,
                                 visible: (state.active_tab)() == Some(tab.id),
                             }
+                        } else if tab.structure {
+                            StructureView {
+                                key: "{tab.id}",
+                                id: tab.id,
+                                conn: tab.conn,
+                                table: tab.table,
+                                visible: (state.active_tab)() == Some(tab.id),
+                            }
                         } else {
                             TableView {
                                 key: "{tab.id}",
+                                id: tab.id,
                                 conn: tab.conn,
                                 table: tab.table,
                                 visible: (state.active_tab)() == Some(tab.id),
@@ -324,6 +439,48 @@ pub fn App() -> Element {
                     SessionView { id }
                 } else {
                     Welcome {}
+                }
+            }
+        }
+    }
+}
+
+/// Asks before closing a tab with unsaved edits.
+#[component]
+fn CloseConfirm() -> Element {
+    let state = use_context::<AppState>();
+    let mut closing = state.closing;
+    let Some(id) = closing() else { return rsx! {} };
+    let name = state.tabs.read().iter().find(|t| t.id == id).map(|t| t.table.display.clone()).unwrap_or_default();
+    rsx! {
+        div { class: "modal-backdrop", onclick: move |_| closing.set(None) }
+        div {
+            class: "modal confirm",
+            role: "alertdialog",
+            aria_label: "Unsaved changes",
+            tabindex: -1,
+            onmounted: move |e| async move {
+                let _ = e.set_focus(true).await;
+            },
+            onkeydown: move |e| {
+                if e.key() == Key::Escape {
+                    closing.set(None);
+                }
+            },
+            div { class: "guide-head",
+                span { class: "modal-title", "Close \"{name}\"?" }
+            }
+            p { class: "muted", "It has unsaved changes. Closing the tab discards them." }
+            div { class: "actions",
+                button { class: "btn", onclick: move |_| closing.set(None), "Keep open" }
+                button {
+                    class: "btn btn-danger",
+                    onclick: move |_| {
+                        closing.set(None);
+                        state.discard_tab(id);
+                    },
+                    Icon { icon: LdTrash2 }
+                    "Discard and close"
                 }
             }
         }

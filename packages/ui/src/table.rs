@@ -10,20 +10,22 @@ use std::{
 use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
-        LdCircleAlert, LdCircleHelp, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
-        LdPanelLeftClose, LdPanelLeftOpen, LdRefreshCw, LdSquareTerminal, LdTable, LdX,
+        LdBraces, LdArrowDown, LdArrowUp, LdChevronDown, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
+        LdPanelLeftClose, LdPanelLeftOpen, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX,
     },
     Icon,
 };
 
 use crate::{
     app::{AppState, SearchBox, Session},
-    db::{parse_filter, Column, Filter, TableRef, FILTER_HELP},
+    db::{editable, parse_filter, Column, Filter, Sort, TableRef, FILTER_HELP},
+    json::{looks_like_json, JsonCell, JsonDoc},
+    rowedit::{find, record, updates, CellEdit, CellEditor, RowKey, SaveDialog, SaveState},
     sql,
 };
 
 #[component]
-pub fn TableView(conn: u64, table: TableRef, visible: bool) -> Element {
+pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element {
     let state = use_context::<AppState>();
     let columns = use_signal(Vec::<Column>::new);
     let rows = use_signal(Vec::<Vec<Option<String>>>::new);
@@ -36,26 +38,44 @@ pub fn TableView(conn: u64, table: TableRef, visible: bool) -> Element {
     let applied = use_signal(HashMap::<String, String>::new);
     // Bumped per request; a response is applied only if no newer request started.
     let request = use_signal(|| 0u64);
+    // Row order, and the column whose header menu is open.
+    let mut sort = use_signal(|| None::<Sort>);
+    let mut menu = use_signal(|| None::<usize>);
+    // Cell edits not yet saved, the cell being edited (row, column index), and the save dialog.
+    let mut edits = use_signal(Vec::<CellEdit>::new);
+    let mut editing = use_signal(|| None::<(usize, usize)>);
+    let mut saving = use_signal(|| None::<SaveState>);
 
     // Fetch the first page (append = false) or the next one (append = true).
     // Held in a signal so `load` captures only Copy handles and can be reused freely.
     // A tab's table never changes (tabs are keyed by id).
     let source = use_signal(|| table.clone());
+    // Primary key columns: rows can only be edited when they can be told apart.
+    let primary_key = use_resource(move || async move {
+        let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone())?;
+        let table = source.peek().clone();
+        pool.structure(&table).await.ok().map(|s| s.primary_key).filter(|pk| !pk.is_empty())
+    });
     let load = move |append: bool| {
-        let (mut columns, mut rows, mut has_more, mut error, mut loading, mut request) =
-            (columns, rows, has_more, error, loading, request);
+        let (mut columns, mut rows, mut has_more, mut error, mut loading, mut request, mut editing) =
+            (columns, rows, has_more, error, loading, request, editing);
+        // Row indices change on reload; pending edits are keyed by primary key and survive it.
+        if !append {
+            editing.set(None);
+        }
         let table = source.peek().clone();
         let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else {
             return;
         };
         let filters: Vec<Filter> =
             applied.peek().iter().filter_map(|(col, input)| parse_filter(col, input)).collect();
+        let sort = sort.peek().clone();
         let offset = if append { rows.peek().len() } else { 0 };
         let id = *request.peek() + 1;
         request.set(id);
         loading.set(true);
         spawn(async move {
-            let result = pool.page(&table, offset, &filters).await;
+            let result = pool.page(&table, offset, &filters, sort.as_ref()).await;
             if *request.peek() != id {
                 return;
             }
@@ -127,6 +147,118 @@ pub fn TableView(conn: u64, table: TableRef, visible: bool) -> Element {
         (false, false) => "",
     };
     let mut panel_open = state.columns_panel_open;
+    let engine = state.sessions.read().get(&conn).map(|s| s.config.engine);
+    let pk: Option<Vec<String>> = primary_key.read().clone().flatten();
+    // Where each primary key column sits in the grid; None makes the table read-only.
+    let pk_index: Option<Vec<usize>> = pk.as_ref().and_then(|pk| {
+        pk.iter().map(|name| columns.read().iter().position(|c| &c.name == name)).collect()
+    });
+    let keys: Vec<Option<RowKey>> = rows
+        .read()
+        .iter()
+        .map(|r| pk_index.as_ref().map(|idx| idx.iter().map(|&j| r.get(j).cloned().flatten()).collect()))
+        .collect();
+    let pending = edits.read().clone();
+    let read_only = primary_key.read().is_some() && pk_index.is_none();
+
+    let open_save = move || {
+        let mut saving = saving;
+        if !edits.peek().is_empty() {
+            saving.set(Some(SaveState::default()));
+        }
+    };
+    let save = move || {
+        let (mut saving, mut edits) = (saving, edits);
+        let Some(pk) = primary_key.peek().clone().flatten() else { return };
+        let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
+        let ups = updates(&edits.peek(), &pk, &columns.peek());
+        let table = source.peek().clone();
+        saving.set(Some(SaveState { running: true, error: None }));
+        spawn(async move {
+            match pool.update_rows(&table, &ups).await {
+                Ok(()) => {
+                    edits.set(Vec::new());
+                    saving.set(None);
+                    load(false);
+                }
+                Err(e) => saving.set(Some(SaveState { running: false, error: Some(e) })),
+            }
+        });
+    };
+    // Ctrl+S (from the app-wide shortcut script) opens the save preview of the active tab.
+    let mut seen = use_signal(|| *state.save_request.peek());
+    use_effect(move || {
+        let n = (state.save_request)();
+        if n != *seen.peek() {
+            seen.set(n);
+            if *state.active_tab.peek() == Some(id) && !*state.form_open.peek() {
+                open_save();
+            }
+        }
+    });
+
+    // One grid cell: the edited value if any, an input while editing, JSON viewer for JSON.
+    let render_cell = |i: usize, ci: usize, loaded: &Option<String>| -> Element {
+        let key = keys.get(i).cloned().flatten();
+        let Some(column) = columns.read().get(ci).cloned() else { return rsx! {} };
+        let edit = key.as_ref().and_then(|k| find(&pending, k, &column.name));
+        let value = edit.map_or_else(|| loaded.clone(), |e| e.new.clone());
+        let can_edit = key.is_some() && editable(&column.data_type, loaded.as_deref());
+        let class = format!(
+            "{}{}",
+            cell_class(ci, value.is_none()),
+            if edit.is_some() { " edited-cell" } else { "" }
+        );
+        if editing() == Some((i, ci)) && can_edit {
+            let (key, loaded, name) = (key.clone().unwrap_or_default(), loaded.clone(), column.name.clone());
+            return rsx! {
+                td { class: "{class} editing",
+                    CellEditor {
+                        initial: value,
+                        on_commit: move |new: Option<String>| {
+                            record(&mut edits.write(), key.clone(), &name, loaded.clone(), new);
+                            editing.set(None);
+                        },
+                        on_cancel: move |_| editing.set(None),
+                    }
+                }
+            };
+        }
+        let start = move || {
+            let mut editing = editing;
+            if can_edit {
+                editing.set(Some((i, ci)));
+            }
+        };
+        if let Some(text) = value.clone().filter(|v| looks_like_json(v)) {
+            return rsx! {
+                JsonCell {
+                    class,
+                    doc: JsonDoc {
+                        conn,
+                        database: table.database.clone(),
+                        title: format!("{} · {} row {}", table.display, column.name, i + 1),
+                        text,
+                    },
+                    on_edit: can_edit.then(|| EventHandler::new(move |_| start())),
+                }
+            };
+        }
+        rsx! {
+            td {
+                class,
+                title: value.clone().unwrap_or_default(),
+                tabindex: if can_edit { "0" } else { "-1" },
+                ondoubleclick: move |_| start(),
+                onkeydown: move |e: KeyboardEvent| {
+                    if e.key() == Key::Enter {
+                        start();
+                    }
+                },
+                {value.clone().unwrap_or_else(|| "NULL".into())}
+            }
+        }
+    };
     let active_filters = applied.read().iter().filter(|(c, v)| parse_filter(c, v).is_some()).count();
     let row_count = rows.read().len();
     let summary = match (loading(), active_filters) {
@@ -157,6 +289,18 @@ pub fn TableView(conn: u64, table: TableRef, visible: bool) -> Element {
                     }
                 }
                 span { class: "muted num", "{summary}" }
+                if read_only {
+                    span { class: "tag", title: "Rows can only be edited in tables with a primary key", "Read-only" }
+                }
+                if !pending.is_empty() {
+                    button {
+                        class: "btn btn-primary",
+                        title: "Review and save changes (Ctrl+S)",
+                        onclick: move |_| open_save(),
+                        Icon { icon: LdSave }
+                        "Save {pending.len()}"
+                    }
+                }
                 button {
                     class: if panel_open() { "icon-btn on" } else { "icon-btn" },
                     title: if panel_open() { "Hide columns panel" } else { "Show columns panel" },
@@ -223,12 +367,44 @@ pub fn TableView(conn: u64, table: TableRef, visible: bool) -> Element {
                                             th {
                                                 key: "{c.name}",
                                                 id: "g{grid_id}-c{ci}",
-                                                class: cell_class(ci, false),
+                                                class: "{cell_class(ci, false)}",
+                                                class: if menu() == Some(ci) { "menu-open" },
                                                 div {
                                                     class: "col-head",
                                                     title: "{c.name} · {c.data_type}",
                                                     span { class: "col-name", "{c.name}" }
                                                     span { class: "col-type", "{c.data_type}" }
+                                                    match sort.read().as_ref().filter(|s| s.column == c.name) {
+                                                        Some(s) if s.descending => rsx! {
+                                                            span { class: "sort-mark", title: "Sorted descending",
+                                                                Icon { icon: LdArrowDown }
+                                                            }
+                                                        },
+                                                        Some(_) => rsx! {
+                                                            span { class: "sort-mark", title: "Sorted ascending",
+                                                                Icon { icon: LdArrowUp }
+                                                            }
+                                                        },
+                                                        None => rsx! {},
+                                                    }
+                                                    button {
+                                                        class: if menu() == Some(ci) { "icon-btn col-menu-btn on" } else { "icon-btn col-menu-btn" },
+                                                        title: "Column options",
+                                                        onclick: move |_| menu.set(if menu() == Some(ci) { None } else { Some(ci) }),
+                                                        Icon { icon: LdChevronDown }
+                                                    }
+                                                }
+                                                if menu() == Some(ci) {
+                                                    ColumnMenu {
+                                                        column: c.name.clone(),
+                                                        sorted: sort.read().as_ref().filter(|s| s.column == c.name).map(|s| s.descending),
+                                                        on_sort: move |order: Option<Sort>| {
+                                                            sort.set(order);
+                                                            menu.set(None);
+                                                            load(false);
+                                                        },
+                                                        on_close: move |_| menu.set(None),
+                                                    }
                                                 }
                                                 input {
                                                     class: filter_class(&c.name, &filter_text.read(), &applied.read()),
@@ -264,21 +440,13 @@ pub fn TableView(conn: u64, table: TableRef, visible: bool) -> Element {
                             }
                             tbody {
                                 for (i, row) in rows.read().iter().enumerate() {
-                                    tr { key: "{i}",
+                                    tr {
+                                        key: "{i}",
+                                        class: if keys.get(i).cloned().flatten().is_some_and(|k| pending.iter().any(|e| e.key == k)) { "edited" },
                                         td { class: "rownum", "{i + 1}" }
                                         for (ci, cell) in row.iter().enumerate() {
                                             if shown.get(ci).copied().unwrap_or(true) {
-                                                if let Some(value) = cell {
-                                                    td {
-                                                        class: cell_class(ci, false),
-                                                        title: "{value}",
-                                                        "{value}"
-                                                    }
-                                                } else {
-                                                    td { class: cell_class(ci, true),
-                                                        "NULL"
-                                                    }
-                                                }
+                                                {render_cell(i, ci, cell)}
                                             }
                                         }
                                     }
@@ -312,19 +480,90 @@ pub fn TableView(conn: u64, table: TableRef, visible: bool) -> Element {
                     "Loading rows…"
                 }
             }
+            if let (Some(st), Some(engine), Some(pk)) = (saving(), engine, pk.clone()) {
+                SaveDialog {
+                    engine,
+                    table: table.clone(),
+                    updates: updates(&pending, &pk, &columns.read()),
+                    state: st,
+                    on_save: move |_| save(),
+                    on_cancel: move |_| saving.set(None),
+                    on_undo: move |_| {
+                        edits.set(Vec::new());
+                        saving.set(None);
+                    },
+                }
+            }
         }
     }
 }
 
-/// How long a column stays highlighted after jumping to it.
-const FLASH: Duration = Duration::from_secs(1);
+/// Dropdown under a column header: sort, clear sort, copy the name.
+/// `sorted`: Some(descending) when the rows are sorted by this column.
+#[component]
+pub(crate) fn ColumnMenu(column: String, sorted: Option<bool>, on_sort: EventHandler<Option<Sort>>, on_close: EventHandler<()>) -> Element {
+    let by = |descending: bool| Some(Sort { column: column.clone(), descending });
+    let (asc, desc) = (by(false), by(true));
+    let name = serde_json::to_string(&column).unwrap_or_default();
 
-static NEXT_GRID_ID: AtomicU64 = AtomicU64::new(1);
+    rsx! {
+        div {
+            class: "col-menu",
+            role: "menu",
+            onmouseleave: move |_| on_close.call(()),
+            button {
+                class: if sorted == Some(false) { "menu-item on" } else { "menu-item" },
+                onclick: move |_| on_sort.call(asc.clone()),
+                Icon { icon: LdArrowUp }
+                "Sort ascending"
+            }
+            button {
+                class: if sorted == Some(true) { "menu-item on" } else { "menu-item" },
+                onclick: move |_| on_sort.call(desc.clone()),
+                Icon { icon: LdArrowDown }
+                "Sort descending"
+            }
+            if sorted.is_some() {
+                button { class: "menu-item", onclick: move |_| on_sort.call(None),
+                    Icon { icon: LdX }
+                    "Clear sort"
+                }
+            }
+            div { class: "menu-sep" }
+            button {
+                class: "menu-item",
+                onclick: move |_| {
+                    // The async clipboard API may be missing in the webview; fall back to execCommand.
+                    let _ = document::eval(&format!("{COPY_TEXT}({name})"));
+                    on_close.call(());
+                },
+                Icon { icon: LdCopy }
+                "Copy column name"
+            }
+        }
+    }
+}
+
+pub(crate) const COPY_TEXT: &str = r#"((text) => {
+  const fallback = () => {
+    const ta = Object.assign(document.createElement('textarea'), { value: text });
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  };
+  navigator.clipboard ? navigator.clipboard.writeText(text).catch(fallback) : fallback();
+})"#;
+
+/// How long a column stays highlighted after jumping to it.
+pub(crate) const FLASH: Duration = Duration::from_secs(1);
+
+pub(crate) static NEXT_GRID_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Left panel of a table tab: show/hide and jump to columns, and see/add/remove filters.
 /// Filters here edit the same state as the header inputs and apply on Enter.
 #[component]
-fn ColumnsPanel(
+pub(crate) fn ColumnsPanel(
     columns: Vec<Column>,
     hidden: Signal<HashSet<String>>,
     filter_text: Signal<HashMap<String, String>>,
@@ -513,7 +752,7 @@ fn ColumnsPanel(
 }
 
 /// `active`: rows are filtered by this column. `pending`: edited but Enter not pressed yet.
-fn filter_class(column: &str, typed: &HashMap<String, String>, applied: &HashMap<String, String>) -> &'static str {
+pub(crate) fn filter_class(column: &str, typed: &HashMap<String, String>, applied: &HashMap<String, String>) -> &'static str {
     let get = |m: &HashMap<String, String>| m.get(column).map(|v| v.trim().to_string()).unwrap_or_default();
     let is_active = applied.get(column).is_some_and(|v| parse_filter(column, v).is_some());
     match (get(typed) != get(applied), is_active) {
@@ -662,6 +901,14 @@ pub fn TabBar() -> Element {
                         span { class: "object-icon k-routine",
                             Icon { icon: LdSquareTerminal }
                         }
+                    } else if tab.structure {
+                        span { class: "object-icon k-table",
+                            Icon { icon: LdTableProperties }
+                        }
+                    } else if tab.json.is_some() {
+                        span { class: "object-icon k-view",
+                            Icon { icon: LdBraces }
+                        }
                     } else {
                         span { class: "object-icon k-table",
                             Icon { icon: LdTable }
@@ -671,6 +918,9 @@ pub fn TabBar() -> Element {
                         span { class: "color-dot", style: "background: {color}" }
                     }
                     span { class: "tab-name", "{tab.table.display}" }
+                    if state.dirty_tabs.read().contains(&tab.id) {
+                        span { class: "dirty-dot", title: "Unsaved changes" }
+                    }
                     span { class: "tab-db", "{tab.table.database}" }
                     button {
                         class: "icon-btn tab-close",
