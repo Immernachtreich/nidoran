@@ -1,0 +1,1605 @@
+//! Database connections. Each engine uses its typed sqlx driver so passwords
+//! with special characters never pass through a URL we build ourselves.
+
+use std::{collections::HashMap, time::Duration};
+
+use serde::{Deserialize, Serialize};
+use sqlx::{
+    mysql::{MySqlConnectOptions, MySqlConnection, MySqlPool, MySqlPoolOptions},
+    postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions},
+    sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions},
+    Connection,
+};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONNECTIONS: u32 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    Postgres,
+    MySql,
+    Sqlite,
+}
+
+impl Engine {
+    pub const ALL: [Self; 3] = [Self::Postgres, Self::MySql, Self::Sqlite];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Postgres => "PostgreSQL",
+            Self::MySql => "MySQL",
+            Self::Sqlite => "SQLite",
+        }
+    }
+
+    /// Engine named by a connection URL's scheme.
+    pub fn from_url(url: &str) -> Option<Self> {
+        let (scheme, _) = url.trim().split_once(':')?;
+        match scheme.to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" => Some(Self::Postgres),
+            "mysql" | "mariadb" => Some(Self::MySql),
+            "sqlite" => Some(Self::Sqlite),
+            _ => None,
+        }
+    }
+
+    fn default_port(self) -> &'static str {
+        match self {
+            Self::Postgres => "5432",
+            Self::MySql => "3306",
+            Self::Sqlite => "",
+        }
+    }
+
+    fn default_user(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::MySql => "root",
+            Self::Sqlite => "",
+        }
+    }
+}
+
+/// What the user typed into the connection form. `database` is the file path for SQLite.
+/// With `use_url` set, only `name` and `url` matter and `engine` follows the URL's scheme.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnConfig {
+    /// Stable id for the sidebar; 0 until first saved.
+    pub id: u64,
+    /// Id of the project this connection is grouped under.
+    pub project: Option<u64>,
+    pub name: String,
+    pub engine: Engine,
+    pub host: String,
+    pub port: String,
+    pub user: String,
+    pub password: String,
+    pub database: String,
+    pub use_url: bool,
+    pub url: String,
+    /// Label colour (CSS hex), see [`crate::app::COLORS`].
+    pub color: Option<String>,
+}
+
+impl Default for ConnConfig {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            project: None,
+            name: String::new(),
+            engine: Engine::Postgres,
+            host: "localhost".into(),
+            port: Engine::Postgres.default_port().into(),
+            user: Engine::Postgres.default_user().into(),
+            password: String::new(),
+            database: String::new(),
+            use_url: false,
+            url: String::new(),
+            color: None,
+        }
+    }
+}
+
+impl ConnConfig {
+    /// Switch engine, swapping port and user only if they still hold the old engine's defaults.
+    pub fn set_engine(&mut self, engine: Engine) {
+        if self.port == self.engine.default_port() {
+            self.port = engine.default_port().into();
+        }
+        if self.user == self.engine.default_user() {
+            self.user = engine.default_user().into();
+        }
+        self.engine = engine;
+    }
+
+    pub fn set_url(&mut self, url: String) {
+        if let Some(engine) = Engine::from_url(&url) {
+            self.engine = engine;
+        }
+        self.url = url;
+    }
+
+    pub fn display_name(&self) -> String {
+        if !self.name.trim().is_empty() {
+            return self.name.trim().to_string();
+        }
+        if self.use_url && self.engine != Engine::Sqlite {
+            return self.address();
+        }
+        match self.engine {
+            Engine::Sqlite => self
+                .address()
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("SQLite")
+                .to_string(),
+            _ => format!("{}@{}", self.user.trim(), self.host.trim()),
+        }
+    }
+
+    /// Where the connection points, never including the password.
+    pub fn address(&self) -> String {
+        match (self.use_url, self.engine) {
+            (true, _) => url_address(&self.url).to_string(),
+            (false, Engine::Sqlite) => self.database.clone(),
+            (false, _) => format!("{}:{}", self.host.trim(), self.port.trim()),
+        }
+    }
+
+    /// Search over what the sidebar shows plus the database name. Never looks at
+    /// the password or raw URL. `query` must already be lowercase.
+    pub fn matches(&self, query: &str) -> bool {
+        let db = if self.use_url { "" } else { self.database.as_str() };
+        [self.display_name().as_str(), &self.address(), self.engine.label(), db]
+            .iter()
+            .any(|s| s.to_lowercase().contains(query))
+    }
+
+    /// Database to show first after connecting: the one named, or SQLite's `main`.
+    pub fn default_database(&self) -> Option<String> {
+        match self.engine {
+            Engine::Sqlite => Some("main".into()),
+            _ => self.database().map(String::from),
+        }
+    }
+
+    pub fn database(&self) -> Option<&str> {
+        Some(self.database.trim()).filter(|d| !d.is_empty())
+    }
+
+    fn port(&self) -> Result<u16, String> {
+        self.port
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid port \"{}\"", self.port))
+    }
+
+    fn options(&self) -> Result<Options, String> {
+        if self.use_url {
+            return Options::from_url(&self.url);
+        }
+        Ok(match self.engine {
+            Engine::Postgres => {
+                let mut opts = PgConnectOptions::new()
+                    .host(self.host.trim())
+                    .port(self.port()?)
+                    .username(self.user.trim())
+                    .password(&self.password);
+                if let Some(db) = self.database() {
+                    opts = opts.database(db);
+                }
+                Options::Postgres(opts)
+            }
+            Engine::MySql => {
+                let mut opts = MySqlConnectOptions::new()
+                    .host(self.host.trim())
+                    .port(self.port()?)
+                    .username(self.user.trim())
+                    .password(&self.password);
+                if let Some(db) = self.database() {
+                    opts = opts.database(db);
+                }
+                Options::MySql(opts)
+            }
+            Engine::Sqlite => {
+                let path = self.database().ok_or("Database file is required")?;
+                Options::Sqlite(SqliteConnectOptions::new().filename(path))
+            }
+        })
+    }
+}
+
+/// Host (or SQLite path) of a URL with credentials and query stripped:
+/// `postgres://u:p@db.x:5432/app?sslmode=require` gives `db.x:5432`.
+fn url_address(url: &str) -> &str {
+    let url = url.trim();
+    let url = url.split('?').next().unwrap_or(url);
+    if let Some(path) = url.strip_prefix("sqlite:") {
+        return path.strip_prefix("//").unwrap_or(path);
+    }
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    authority.rsplit_once('@').map_or(authority, |(_, host)| host)
+}
+
+enum Options {
+    Postgres(PgConnectOptions),
+    MySql(MySqlConnectOptions),
+    Sqlite(SqliteConnectOptions),
+}
+
+impl Options {
+    fn from_url(url: &str) -> Result<Self, String> {
+        let url = url.trim();
+        if url.is_empty() {
+            return Err("Connection URL is required".into());
+        }
+        let engine = Engine::from_url(url)
+            .ok_or("Unsupported URL. Use postgres://, mysql:// or sqlite:")?;
+        let invalid = |e: sqlx::Error| format!("Invalid URL: {e}");
+        Ok(match engine {
+            Engine::Postgres => Self::Postgres(url.parse().map_err(invalid)?),
+            Engine::MySql => Self::MySql(url.parse().map_err(invalid)?),
+            Engine::Sqlite => Self::Sqlite(url.parse().map_err(invalid)?),
+        })
+    }
+}
+
+/// A live connection pool. Cloning is cheap (shared handle).
+#[derive(Clone)]
+pub enum Pool {
+    Postgres(PgPool),
+    MySql(MySqlPool),
+    Sqlite(SqlitePool),
+}
+
+impl Pool {
+    pub async fn close(&self) {
+        match self {
+            Self::Postgres(p) => p.close().await,
+            Self::MySql(p) => p.close().await,
+            Self::Sqlite(p) => p.close().await,
+        }
+    }
+}
+
+/// Open one real connection to surface the true error (a pool would hide it
+/// behind "pool timed out"), read the server version, then hand back a lazy pool.
+pub async fn connect(c: &ConnConfig) -> Result<(Pool, String), String> {
+    let opts = c.options()?;
+    tokio::time::timeout(CONNECT_TIMEOUT, open(opts))
+        .await
+        .map_err(|_| format!("Timed out after {}s", CONNECT_TIMEOUT.as_secs()))?
+}
+
+async fn open(opts: Options) -> Result<(Pool, String), String> {
+    let err = |e: sqlx::Error| e.to_string();
+    match opts {
+        Options::Postgres(opts) => {
+            let mut conn = PgConnection::connect_with(&opts).await.map_err(err)?;
+            let version: String = sqlx::query_scalar("SELECT version()")
+                .fetch_one(&mut conn)
+                .await
+                .map_err(err)?;
+            let _ = conn.close().await;
+            let pool = PgPoolOptions::new()
+                .max_connections(MAX_CONNECTIONS)
+                .connect_lazy_with(opts);
+            Ok((Pool::Postgres(pool), version))
+        }
+        Options::MySql(opts) => {
+            let mut conn = MySqlConnection::connect_with(&opts).await.map_err(err)?;
+            let version: String = sqlx::query_scalar("SELECT version()")
+                .fetch_one(&mut conn)
+                .await
+                .map_err(err)?;
+            let _ = conn.close().await;
+            let pool = MySqlPoolOptions::new()
+                .max_connections(MAX_CONNECTIONS)
+                .connect_lazy_with(opts);
+            Ok((Pool::MySql(pool), format!("MySQL {version}")))
+        }
+        Options::Sqlite(opts) => {
+            let mut conn = SqliteConnection::connect_with(&opts).await.map_err(err)?;
+            let version: String = sqlx::query_scalar("SELECT sqlite_version()")
+                .fetch_one(&mut conn)
+                .await
+                .map_err(err)?;
+            let _ = conn.close().await;
+            let pool = SqlitePoolOptions::new()
+                .max_connections(MAX_CONNECTIONS)
+                .connect_lazy_with(opts);
+            Ok((Pool::Sqlite(pool), format!("SQLite {version}")))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema browsing
+// ---------------------------------------------------------------------------
+
+const BROWSE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// name, type, rows, bytes, engine
+type MySqlTableRow = (String, String, Option<i64>, Option<i64>, Option<String>);
+
+/// System schemas left out of Postgres listings.
+const PG_SYSTEM: &str = "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%'";
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ObjectKind {
+    Table,
+    View,
+    Procedure,
+    Function,
+    Trigger,
+    Event,
+}
+
+impl ObjectKind {
+    pub const ALL: [Self; 6] = [
+        Self::Table,
+        Self::View,
+        Self::Procedure,
+        Self::Function,
+        Self::Trigger,
+        Self::Event,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Table => "Tables",
+            Self::View => "Views",
+            Self::Procedure => "Procedures",
+            Self::Function => "Functions",
+            Self::Trigger => "Triggers",
+            Self::Event => "Events",
+        }
+    }
+}
+
+/// A table, view, routine, trigger or event. `detail` is a short muted summary
+/// such as "22 rows, 16.4 KB, InnoDB".
+#[derive(Clone, PartialEq, Debug)]
+pub struct DbObject {
+    pub kind: ObjectKind,
+    /// Display name, schema-qualified outside Postgres's `public`.
+    pub name: String,
+    pub detail: String,
+    /// Postgres schema; `None` elsewhere.
+    pub schema: Option<String>,
+    /// Unqualified name, for building queries.
+    pub table: String,
+}
+
+impl DbObject {
+    fn new(kind: ObjectKind, name: String, detail: impl Into<String>) -> Self {
+        Self { kind, table: name.clone(), name, detail: detail.into(), schema: None }
+    }
+
+    fn pg(kind: ObjectKind, schema: String, name: String, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            name: qualify(&schema, name.clone()),
+            detail: detail.into(),
+            schema: Some(schema),
+            table: name,
+        }
+    }
+
+    /// Where to read this object's rows from.
+    pub fn table_ref(&self, database: &str) -> TableRef {
+        TableRef {
+            database: database.to_string(),
+            schema: self.schema.clone(),
+            name: self.table.clone(),
+            display: self.name.clone(),
+        }
+    }
+}
+
+impl Pool {
+    /// Databases on the server (attached databases for SQLite).
+    pub async fn databases(&self) -> Result<Vec<String>, String> {
+        let list = match self {
+            Self::Postgres(p) => {
+                sqlx::query_scalar(
+                    "SELECT datname::text FROM pg_database \
+                     WHERE datallowconn AND NOT datistemplate ORDER BY datname",
+                )
+                .fetch_all(p)
+                .await
+            }
+            // CAST: MySQL 8 reports information_schema names as binary strings.
+            Self::MySql(p) => {
+                sqlx::query_scalar(
+                    "SELECT CAST(SCHEMA_NAME AS CHAR) FROM information_schema.SCHEMATA \
+                     ORDER BY SCHEMA_NAME",
+                )
+                .fetch_all(p)
+                .await
+            }
+            Self::Sqlite(p) => {
+                sqlx::query_scalar("SELECT name FROM pragma_database_list ORDER BY seq")
+                    .fetch_all(p)
+                    .await
+            }
+        };
+        list.map_err(|e| e.to_string())
+    }
+
+    /// Tables, views, routines, triggers and events in `database`.
+    pub async fn objects(&self, database: &str) -> Result<Vec<DbObject>, String> {
+        tokio::time::timeout(BROWSE_TIMEOUT, self.objects_inner(database))
+            .await
+            .map_err(|_| format!("Timed out after {}s", BROWSE_TIMEOUT.as_secs()))?
+            .map_err(|e| e.to_string())
+    }
+
+    async fn objects_inner(&self, db: &str) -> Result<Vec<DbObject>, sqlx::Error> {
+        use ObjectKind::*;
+        let mut out = Vec::new();
+        match self {
+            Self::MySql(p) => {
+                let tables: Vec<MySqlTableRow> =
+                    sqlx::query_as(
+                        "SELECT CAST(TABLE_NAME AS CHAR), CAST(TABLE_TYPE AS CHAR), \
+                         CAST(TABLE_ROWS AS SIGNED), CAST(DATA_LENGTH + INDEX_LENGTH AS SIGNED), \
+                         CAST(ENGINE AS CHAR) \
+                         FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME",
+                    )
+                    .bind(db)
+                    .fetch_all(p)
+                    .await?;
+                for (name, kind, rows, size, engine) in tables {
+                    out.push(if kind.contains("VIEW") {
+                        DbObject::new(View, name, "")
+                    } else {
+                        DbObject::new(Table, name, table_detail(rows, size, engine.as_deref()))
+                    });
+                }
+
+                let routines: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT CAST(ROUTINE_NAME AS CHAR), CAST(ROUTINE_TYPE AS CHAR) \
+                     FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_NAME",
+                )
+                .bind(db)
+                .fetch_all(p)
+                .await?;
+                for (name, kind) in routines {
+                    let kind = if kind == "PROCEDURE" { Procedure } else { Function };
+                    out.push(DbObject::new(kind, name, ""));
+                }
+
+                let triggers: Vec<(String, String, String, String)> = sqlx::query_as(
+                    "SELECT CAST(TRIGGER_NAME AS CHAR), CAST(ACTION_TIMING AS CHAR), \
+                     CAST(EVENT_MANIPULATION AS CHAR), CAST(EVENT_OBJECT_TABLE AS CHAR) \
+                     FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? ORDER BY TRIGGER_NAME",
+                )
+                .bind(db)
+                .fetch_all(p)
+                .await?;
+                for (name, timing, event, table) in triggers {
+                    let detail = format!("{} {} on {table}", timing.to_lowercase(), event.to_lowercase());
+                    out.push(DbObject::new(Trigger, name, detail));
+                }
+
+                let events: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT CAST(EVENT_NAME AS CHAR), CAST(STATUS AS CHAR) \
+                     FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ? ORDER BY EVENT_NAME",
+                )
+                .bind(db)
+                .fetch_all(p)
+                .await?;
+                for (name, status) in events {
+                    out.push(DbObject::new(Event, name, status.to_lowercase()));
+                }
+            }
+
+            // A Postgres connection only sees the database it opened, so browse
+            // `db` over its own short-lived connection.
+            Self::Postgres(p) => {
+                let opts = (*p.connect_options()).clone().database(db);
+                let mut conn = PgConnection::connect_with(&opts).await?;
+
+                let relations: Vec<(String, String, String, i64, i64)> = sqlx::query_as(
+                    sqlx::AssertSqlSafe(format!(
+                        "SELECT n.nspname::text, c.relname::text, c.relkind::text, \
+                         c.reltuples::bigint, pg_total_relation_size(c.oid) \
+                         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE c.relkind IN ('r', 'p', 'v', 'm') AND {PG_SYSTEM} \
+                         ORDER BY n.nspname, c.relname"
+                    )),
+                )
+                .fetch_all(&mut conn)
+                .await?;
+                for (schema, name, kind, rows, size) in relations {
+                    out.push(match kind.as_str() {
+                        "v" => DbObject::pg(View, schema, name, ""),
+                        "m" => DbObject::pg(View, schema, name, "materialized"),
+                        // reltuples is -1 until the table is first analyzed
+                        _ => DbObject::pg(Table, schema, name, table_detail(Some(rows).filter(|r| *r >= 0), Some(size), None)),
+                    });
+                }
+
+                // Extension-owned routines (e.g. PostGIS's thousands) are left out.
+                let routines: Vec<(String, String, String)> = sqlx::query_as(
+                    sqlx::AssertSqlSafe(format!(
+                        "SELECT n.nspname::text, p.proname::text, p.prokind::text \
+                         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                         WHERE p.prokind IN ('f', 'p') AND {PG_SYSTEM} \
+                         AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e') \
+                         ORDER BY n.nspname, p.proname"
+                    )),
+                )
+                .fetch_all(&mut conn)
+                .await?;
+                for (schema, name, kind) in routines {
+                    let kind = if kind == "p" { Procedure } else { Function };
+                    out.push(DbObject::pg(kind, schema, name, ""));
+                }
+
+                let triggers: Vec<(String, String, String)> = sqlx::query_as(
+                    sqlx::AssertSqlSafe(format!(
+                        "SELECT n.nspname::text, t.tgname::text, c.relname::text \
+                         FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+                         JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE NOT t.tgisinternal AND {PG_SYSTEM} \
+                         ORDER BY n.nspname, t.tgname"
+                    )),
+                )
+                .fetch_all(&mut conn)
+                .await?;
+                for (schema, name, table) in triggers {
+                    out.push(DbObject::pg(Trigger, schema, name, format!("on {table}")));
+                }
+
+                let _ = conn.close().await;
+            }
+
+            Self::Sqlite(p) => {
+                let rows: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT type, name, tbl_name FROM {}.sqlite_master \
+                     WHERE type IN ('table', 'view', 'trigger') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+                     ORDER BY name",
+                    quote_ident(db)
+                )))
+                .fetch_all(p)
+                .await?;
+                for (kind, name, table) in rows {
+                    out.push(match kind.as_str() {
+                        "view" => DbObject::new(View, name, ""),
+                        "trigger" => DbObject::new(Trigger, name, format!("on {table}")),
+                        _ => DbObject::new(Table, name, ""),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table data
+// ---------------------------------------------------------------------------
+
+/// Rows fetched per page.
+pub const PAGE_SIZE: usize = 200;
+/// Cells longer than this are cut off in SQL, so one huge value can't stall the grid.
+const CELL_LIMIT: u32 = 500;
+/// Leading bytes of a binary value shown as hex.
+const BINARY_PREVIEW: u32 = 32;
+
+/// A table or view to read rows from.
+#[derive(Clone, PartialEq, Debug)]
+pub struct TableRef {
+    pub database: String,
+    pub schema: Option<String>,
+    pub name: String,
+    /// How the sidebar shows it.
+    pub display: String,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Column {
+    pub name: String,
+    pub data_type: String,
+}
+
+/// One page of rows. Every value arrives as text (`None` is SQL NULL): it is cast in
+/// SQL, so types sqlx can't decode here (numeric, timestamps, uuid…) still display.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Page {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub has_more: bool,
+}
+
+impl Pool {
+    /// Up to [`PAGE_SIZE`] rows of `table` matching every filter, starting at row `offset`.
+    pub async fn page(&self, table: &TableRef, offset: usize, filters: &[Filter]) -> Result<Page, String> {
+        tokio::time::timeout(BROWSE_TIMEOUT, self.page_inner(table, offset, filters))
+            .await
+            .map_err(|_| format!("Timed out after {}s", BROWSE_TIMEOUT.as_secs()))?
+            .map_err(|e| e.to_string())
+    }
+
+    async fn page_inner(&self, t: &TableRef, offset: usize, filters: &[Filter]) -> Result<Page, sqlx::Error> {
+        use sqlx::Row;
+        // shortcut: no ORDER BY, so paging relies on the engine's natural order, which is
+        // stable for an unchanged table in practice. Order by primary key once known.
+        let window = format!("LIMIT {} OFFSET {offset}", PAGE_SIZE + 1);
+        let (columns, rows): (Vec<Column>, Vec<Vec<Option<String>>>) = match self {
+            Self::MySql(p) => {
+                let cols: Vec<(String, String, String)> = sqlx::query_as(
+                    "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), CAST(DATA_TYPE AS CHAR) \
+                     FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                     ORDER BY ORDINAL_POSITION",
+                )
+                .bind(&t.database)
+                .bind(&t.name)
+                .fetch_all(p)
+                .await?;
+                let select: Vec<String> = cols
+                    .iter()
+                    .map(|(name, _, base)| {
+                        let col = quote_mysql(name);
+                        if is_binary(base) {
+                            format!("CONCAT('0x', HEX(LEFT({col}, {BINARY_PREVIEW})))")
+                        } else {
+                            format!("LEFT(CAST({col} AS CHAR), {CELL_LIMIT})")
+                        }
+                    })
+                    .collect();
+                let types = cols.iter().map(|(n, t, _)| (n.as_str(), t.as_str())).collect();
+                let (filter_sql, params) = where_clause(Engine::MySql, filters, &types)?;
+                let rows = if select.is_empty() {
+                    Vec::new()
+                } else {
+                    let sql = format!(
+                        "SELECT {} FROM {}.{}{filter_sql} {window}",
+                        select.join(", "),
+                        quote_mysql(&t.database),
+                        quote_mysql(&t.name)
+                    );
+                    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+                    for param in params {
+                        query = query.bind(param);
+                    }
+                    let rows = query.fetch_all(p).await?;
+                    rows.iter()
+                        .map(|r| (0..cols.len()).map(|i| r.try_get(i)).collect())
+                        .collect::<Result<_, _>>()?
+                };
+                let columns = cols.into_iter().map(|(name, data_type, _)| Column { name, data_type }).collect();
+                (columns, rows)
+            }
+
+            Self::Postgres(p) => {
+                // Like objects(), a Postgres database needs its own connection.
+                let opts = (*p.connect_options()).clone().database(&t.database);
+                let mut conn = PgConnection::connect_with(&opts).await?;
+                let relation = match &t.schema {
+                    Some(schema) => format!("{}.{}", quote_ident(schema), quote_ident(&t.name)),
+                    None => quote_ident(&t.name),
+                };
+                let cols: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) \
+                     FROM pg_attribute a WHERE a.attrelid = $1::regclass \
+                     AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+                )
+                .bind(&relation)
+                .fetch_all(&mut conn)
+                .await?;
+                let select: Vec<String> = cols
+                    .iter()
+                    .map(|(name, _)| format!("left({}::text, {CELL_LIMIT})", quote_ident(name)))
+                    .collect();
+                let rows = if select.is_empty() {
+                    Vec::new()
+                } else {
+                    let types = cols.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+                    let (filter_sql, params) = where_clause(Engine::Postgres, filters, &types)?;
+                    let sql = format!("SELECT {} FROM {relation}{filter_sql} {window}", select.join(", "));
+                    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+                    for param in params {
+                        query = query.bind(param);
+                    }
+                    let rows = query.fetch_all(&mut conn).await?;
+                    rows.iter()
+                        .map(|r| (0..cols.len()).map(|i| r.try_get(i)).collect())
+                        .collect::<Result<_, _>>()?
+                };
+                let _ = conn.close().await;
+                let columns = cols.into_iter().map(|(name, data_type)| Column { name, data_type }).collect();
+                (columns, rows)
+            }
+
+            Self::Sqlite(p) => {
+                let cols: Vec<(String, String)> =
+                    sqlx::query_as("SELECT name, type FROM pragma_table_info(?1, ?2) ORDER BY cid")
+                        .bind(&t.name)
+                        .bind(&t.database)
+                        .fetch_all(p)
+                        .await?;
+                // SQLite types are per value, so pick hex vs text per value.
+                let select: Vec<String> = cols
+                    .iter()
+                    .map(|(name, _)| {
+                        let col = quote_ident(name);
+                        format!(
+                            "CASE typeof({col}) WHEN 'blob' THEN '0x' || hex(substr({col}, 1, {BINARY_PREVIEW})) \
+                             ELSE substr(CAST({col} AS TEXT), 1, {CELL_LIMIT}) END"
+                        )
+                    })
+                    .collect();
+                let rows = if select.is_empty() {
+                    Vec::new()
+                } else {
+                    let types = cols.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+                    let (filter_sql, params) = where_clause(Engine::Sqlite, filters, &types)?;
+                    let sql = format!(
+                        "SELECT {} FROM {}.{}{filter_sql} {window}",
+                        select.join(", "),
+                        quote_ident(&t.database),
+                        quote_ident(&t.name)
+                    );
+                    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+                    for param in params {
+                        query = query.bind(param);
+                    }
+                    let rows = query.fetch_all(p).await?;
+                    rows.iter()
+                        .map(|r| (0..cols.len()).map(|i| r.try_get(i)).collect())
+                        .collect::<Result<_, _>>()?
+                };
+                let columns = cols.into_iter().map(|(name, data_type)| Column { name, data_type }).collect();
+                (columns, rows)
+            }
+        };
+        let mut rows = rows;
+        let has_more = rows.len() > PAGE_SIZE;
+        rows.truncate(PAGE_SIZE);
+        Ok(Page { columns, rows, has_more })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw queries
+// ---------------------------------------------------------------------------
+
+/// Rows kept from a query's result; the rest are not fetched.
+pub const QUERY_ROW_LIMIT: usize = 1000;
+
+/// What a raw query returned. With several statements, `columns`/`rows` are the last
+/// result set that had rows and `affected` sums every statement.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct QueryOutput {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    /// More rows existed past [`QUERY_ROW_LIMIT`].
+    pub truncated: bool,
+    pub affected: u64,
+    pub statements: usize,
+}
+
+/// A table or view with its columns, for autocomplete.
+#[derive(Clone, PartialEq, Debug)]
+pub struct SchemaTable {
+    pub schema: Option<String>,
+    pub name: String,
+    pub columns: Vec<Column>,
+}
+
+/// schema, table, column, type
+type ColumnRow = (Option<String>, String, String, String);
+
+/// Run `sql` through the text protocol and collect the rows as text.
+/// `$cell` reads column `i` of a row as display text.
+// shortcut: stops reading at QUERY_ROW_LIMIT rows, so statements after a huge result set
+// don't run. Drain the stream instead if multi-statement scripts need it.
+macro_rules! collect_raw {
+    ($executor:expr, $sql:expr, $cell:expr) => {{
+        use futures_util::StreamExt;
+        use sqlx::{Column as _, Either, Row as _};
+        let mut out = QueryOutput::default();
+        let mut stream = sqlx::raw_sql(sqlx::AssertSqlSafe($sql.to_string())).fetch_many($executor);
+        let mut new_set = true;
+        while let Some(item) = stream.next().await {
+            match item? {
+                Either::Left(done) => {
+                    out.statements += 1;
+                    out.affected += done.rows_affected();
+                    new_set = true;
+                }
+                Either::Right(row) => {
+                    if new_set {
+                        out.columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+                        out.rows.clear();
+                        new_set = false;
+                    }
+                    if out.rows.len() == QUERY_ROW_LIMIT {
+                        out.truncated = true;
+                        break;
+                    }
+                    out.rows.push((0..row.len()).map(|i| $cell(&row, i)).collect());
+                }
+            }
+        }
+        Ok::<_, sqlx::Error>(out)
+    }};
+}
+
+impl Pool {
+    /// Run `sql` (one or more statements) in `database`.
+    pub async fn run(&self, database: &str, sql: &str) -> Result<QueryOutput, String> {
+        self.run_inner(database, sql).await.map_err(|e| e.to_string())
+    }
+
+    async fn run_inner(&self, database: &str, sql: &str) -> Result<QueryOutput, sqlx::Error> {
+        use sqlx::ValueRef;
+        match self {
+            Self::Postgres(p) => {
+                // shortcut: a fresh connection per run, so session state (SET, temp tables,
+                // open transactions) doesn't carry over between runs. Keep one per tab if needed.
+                let opts = (*p.connect_options()).clone().database(database);
+                let mut conn = PgConnection::connect_with(&opts).await?;
+                // The simple query protocol sends every value as text.
+                let out = collect_raw!(&mut conn, sql, |row: &sqlx::postgres::PgRow, i| {
+                    let value = row.try_get_raw(i).ok()?;
+                    if value.is_null() { None } else { value.as_str().ok().map(clip) }
+                });
+                let _ = conn.close().await;
+                out
+            }
+            Self::MySql(p) => {
+                let mut conn = p.acquire().await?;
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("USE {}", quote_mysql(database))))
+                    .execute(&mut *conn)
+                    .await?;
+                // The text protocol sends every value as text, so raw bytes decode anything.
+                collect_raw!(&mut *conn, sql, |row: &sqlx::mysql::MySqlRow, i| {
+                    let bytes: Vec<u8> = row.try_get_unchecked::<Option<Vec<u8>>, _>(i).ok()??;
+                    Some(match String::from_utf8(bytes) {
+                        Ok(s) => clip(&s),
+                        Err(e) => hex_preview(e.as_bytes()),
+                    })
+                })
+            }
+            Self::Sqlite(p) => collect_raw!(p, sql, |row: &sqlx::sqlite::SqliteRow, i| {
+                use sqlx::TypeInfo;
+                // SQLite types are per value: read each by its storage class.
+                let value = row.try_get_raw(i).ok()?;
+                if value.is_null() {
+                    return None;
+                }
+                let kind = value.type_info().name().to_string();
+                match kind.as_str() {
+                    "INTEGER" => row.try_get_unchecked::<i64, _>(i).ok().map(|v| v.to_string()),
+                    "REAL" => row.try_get_unchecked::<f64, _>(i).ok().map(|v| v.to_string()),
+                    "BLOB" => row.try_get_unchecked::<Vec<u8>, _>(i).ok().map(|b| hex_preview(&b)),
+                    _ => row.try_get_unchecked::<String, _>(i).ok().map(|s| clip(&s)),
+                }
+            }),
+        }
+    }
+
+    /// Every table and view of `database` with its columns, for autocomplete.
+    pub async fn columns(&self, database: &str) -> Result<Vec<SchemaTable>, String> {
+        tokio::time::timeout(BROWSE_TIMEOUT, self.columns_inner(database))
+            .await
+            .map_err(|_| format!("Timed out after {}s", BROWSE_TIMEOUT.as_secs()))?
+            .map_err(|e| e.to_string())
+    }
+
+    async fn columns_inner(&self, db: &str) -> Result<Vec<SchemaTable>, sqlx::Error> {
+        let rows: Vec<ColumnRow> = match self {
+            Self::MySql(p) => {
+                sqlx::query_as(
+                    "SELECT NULL, CAST(TABLE_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR) \
+                     FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME, ORDINAL_POSITION",
+                )
+                .bind(db)
+                .fetch_all(p)
+                .await?
+            }
+            Self::Postgres(p) => {
+                let opts = (*p.connect_options()).clone().database(db);
+                let mut conn = PgConnection::connect_with(&opts).await?;
+                let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT n.nspname::text, c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod) \
+                     FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE c.relkind IN ('r', 'v', 'm', 'p', 'f') AND a.attnum > 0 AND NOT a.attisdropped \
+                     AND {PG_SYSTEM} ORDER BY n.nspname, c.relname, a.attnum"
+                )))
+                .fetch_all(&mut conn)
+                .await;
+                let _ = conn.close().await;
+                rows?
+            }
+            Self::Sqlite(p) => {
+                sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT NULL, m.name, p.name, p.type FROM {}.sqlite_master m, pragma_table_info(m.name, ?1) p \
+                     WHERE m.type IN ('table', 'view') ORDER BY m.name, p.cid",
+                    quote_ident(db)
+                )))
+                .bind(db)
+                .fetch_all(p)
+                .await?
+            }
+        };
+        let mut out: Vec<SchemaTable> = Vec::new();
+        for (schema, table, name, data_type) in rows {
+            if !out.last().is_some_and(|t| t.name == table && t.schema == schema) {
+                out.push(SchemaTable { schema, name: table, columns: Vec::new() });
+            }
+            out.last_mut().expect("pushed above").columns.push(Column { name, data_type });
+        }
+        Ok(out)
+    }
+}
+
+/// Cut a cell to [`CELL_LIMIT`] characters, like table pages do in SQL.
+fn clip(s: &str) -> String {
+    s.chars().take(CELL_LIMIT as usize).collect()
+}
+
+fn hex_preview(bytes: &[u8]) -> String {
+    let head = &bytes[..bytes.len().min(BINARY_PREVIEW as usize)];
+    format!("0x{}", head.iter().map(|b| format!("{b:02X}")).collect::<String>())
+}
+
+// ---------------------------------------------------------------------------
+// Column filters
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FilterOp {
+    /// Plain input: value appears anywhere (LIKE '%v%'); equals on numeric columns.
+    Contains,
+    /// `!v`: value appears nowhere; not equal on numeric columns.
+    NotContains,
+    /// `^v`
+    StartsWith,
+    /// `$v`
+    EndsWith,
+    /// `~pattern`: a raw LIKE pattern with the user's own `%` and `_`.
+    Like,
+    /// `!~pattern`
+    NotLike,
+    /// `=v`
+    Eq,
+    /// `!=v` or `<>v`
+    NotEq,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    /// `NULL`
+    IsNull,
+    /// `!NULL`
+    NotNull,
+}
+
+/// One column's filter, parsed from what was typed under its header.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Filter {
+    pub column: String,
+    pub op: FilterOp,
+    /// Comma-separated input gives several values: matching any of them for
+    /// positive operators, none of them for negative ones.
+    pub values: Vec<String>,
+}
+
+/// Help text for the filter inputs.
+pub const FILTER_HELP: &str = "Press Enter to apply\n\
+    Plain text: contains (LIKE); equals on numeric columns\n\
+    !text: does not contain; not equal on numeric columns\n\
+    ^text: starts with    $text: ends with\n\
+    =v  !=v  >v  >=v  <v  <=v: compare\n\
+    ~pattern  !~pattern: LIKE pattern with % and _\n\
+    NULL  !NULL: is / is not null\n\
+    Commas give several values, e.g. =GET,POST or !=200,204";
+
+/// Parse a filter input. `None` while empty or still incomplete (an operator alone).
+pub fn parse_filter(column: &str, input: &str) -> Option<Filter> {
+    use FilterOp::*;
+    let s = input.trim();
+    match s.to_ascii_uppercase().as_str() {
+        "" => return None,
+        "NULL" => return Some(Filter { column: column.into(), op: IsNull, values: Vec::new() }),
+        "!NULL" | "NOT NULL" => return Some(Filter { column: column.into(), op: NotNull, values: Vec::new() }),
+        _ => {}
+    }
+    // Longest prefixes first, so "!=" isn't read as "!" and ">=" as ">".
+    const PREFIXES: [(&str, FilterOp); 12] = [
+        ("!=", NotEq),
+        ("<>", NotEq),
+        (">=", Ge),
+        ("<=", Le),
+        ("!~", NotLike),
+        ("=", Eq),
+        (">", Gt),
+        ("<", Lt),
+        ("!", NotContains),
+        ("^", StartsWith),
+        ("$", EndsWith),
+        ("~", Like),
+    ];
+    let (op, rest) = PREFIXES
+        .iter()
+        .find_map(|(prefix, op)| s.strip_prefix(prefix).map(|rest| (*op, rest)))
+        .unwrap_or((Contains, s));
+    let values: Vec<String> = match op {
+        // A comparison takes one value; commas may be part of it (e.g. a decimal).
+        Gt | Ge | Lt | Le => vec![rest.trim().to_string()],
+        _ => rest.split(',').map(|v| v.trim().to_string()).collect(),
+    };
+    let values: Vec<String> = values.into_iter().filter(|v| !v.is_empty()).collect();
+    (!values.is_empty()).then(|| Filter { column: column.into(), op, values })
+}
+
+/// SQL ` WHERE …` (or empty) for `filters`, with every value as a bound parameter.
+/// `types` maps column name to its type; filters on unknown columns are skipped.
+/// Numeric columns match exactly: plain input means `=`, `!` means `!=`, and every value
+/// must be a number (MySQL would otherwise quietly compare "abc" as 0).
+fn where_clause(
+    engine: Engine,
+    filters: &[Filter],
+    types: &HashMap<&str, &str>,
+) -> Result<(String, Vec<String>), sqlx::Error> {
+    use FilterOp::*;
+    let mut params: Vec<String> = Vec::new();
+    let mut placeholder = |value: String| {
+        params.push(value);
+        match engine {
+            Engine::Postgres => format!("${}", params.len()),
+            _ => "?".to_string(),
+        }
+    };
+    let mut clauses = Vec::new();
+    for f in filters {
+        let Some(data_type) = types.get(f.column.as_str()) else { continue };
+        let numeric = is_numeric(engine, data_type);
+        let op = match (numeric, f.op) {
+            (true, Contains) => Eq,
+            (true, NotContains) => NotEq,
+            (_, op) => op,
+        };
+        if numeric && matches!(op, Eq | NotEq | Gt | Ge | Lt | Le) {
+            if let Some(bad) = f.values.iter().find(|v| v.parse::<f64>().is_err()) {
+                return Err(sqlx::Error::InvalidArgument(format!(
+                    "\"{}\" is a numeric column; \"{bad}\" is not a number",
+                    f.column
+                )));
+            }
+        }
+        let col = match engine {
+            Engine::MySql => quote_mysql(&f.column),
+            _ => quote_ident(&f.column),
+        };
+        // Text matching works on any type once it is cast to text.
+        let text = match engine {
+            Engine::Postgres => format!("{col}::text"),
+            Engine::MySql => format!("CAST({col} AS CHAR)"),
+            Engine::Sqlite => format!("CAST({col} AS TEXT)"),
+        };
+        // ILIKE: Postgres LIKE is case-sensitive, MySQL's and SQLite's usually aren't.
+        let like = if engine == Engine::Postgres { "ILIKE" } else { "LIKE" };
+        // Backslash is the default LIKE escape in Postgres and MySQL; SQLite has none.
+        let escape = if engine == Engine::Sqlite { " ESCAPE '\\'" } else { "" };
+        // Postgres won't compare a text parameter with e.g. an integer; cast it to the column type.
+        let typed = |p: String| match engine {
+            Engine::Postgres => format!("CAST({p} AS {data_type})"),
+            _ => p,
+        };
+        let values = f.values.iter().cloned();
+        let clause = match op {
+            Contains | StartsWith | EndsWith | Like => values
+                .map(|v| {
+                    let pattern = match op {
+                        Contains => format!("%{}%", like_escape(&v)),
+                        StartsWith => format!("{}%", like_escape(&v)),
+                        EndsWith => format!("%{}", like_escape(&v)),
+                        _ => v,
+                    };
+                    format!("{text} {like} {}{escape}", placeholder(pattern))
+                })
+                .collect::<Vec<_>>()
+                .join(" OR "),
+            // Negative filters keep NULL rows: a NULL doesn't contain or equal the value.
+            NotContains | NotLike => {
+                let tests: Vec<String> = values
+                    .map(|v| {
+                        let pattern = if op == NotContains { format!("%{}%", like_escape(&v)) } else { v };
+                        format!("{text} NOT {like} {}{escape}", placeholder(pattern))
+                    })
+                    .collect();
+                format!("{col} IS NULL OR ({})", tests.join(" AND "))
+            }
+            Eq => {
+                let list: Vec<String> = values.map(|v| typed(placeholder(v))).collect();
+                format!("{col} IN ({})", list.join(", "))
+            }
+            NotEq => {
+                let list: Vec<String> = values.map(|v| typed(placeholder(v))).collect();
+                format!("{col} IS NULL OR {col} NOT IN ({})", list.join(", "))
+            }
+            Gt | Ge | Lt | Le => {
+                let op = match op {
+                    Gt => ">",
+                    Ge => ">=",
+                    Lt => "<",
+                    _ => "<=",
+                };
+                let value = f.values[0].clone();
+                format!("{col} {op} {}", typed(placeholder(value)))
+            }
+            IsNull => format!("{col} IS NULL"),
+            NotNull => format!("{col} IS NOT NULL"),
+        };
+        clauses.push(format!("({clause})"));
+    }
+    let sql = if clauses.is_empty() { String::new() } else { format!(" WHERE {}", clauses.join(" AND ")) };
+    Ok((sql, params))
+}
+
+/// Whether a column holds numbers, judged from its declared type.
+fn is_numeric(engine: Engine, data_type: &str) -> bool {
+    let ty = data_type.to_ascii_lowercase();
+    if engine == Engine::Sqlite {
+        // SQLite's type affinity rules: any type naming INT, REAL, FLOA, DOUB, NUM or DEC.
+        return ["int", "real", "floa", "doub", "num", "dec"].iter().any(|k| ty.contains(k));
+    }
+    let base = ty.split(['(', ' ']).next().unwrap_or("");
+    matches!(
+        base,
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "decimal" | "numeric"
+            | "real" | "float" | "double" | "int2" | "int4" | "int8" | "float4" | "float8" | "serial"
+            | "bigserial" | "smallserial"
+    )
+}
+
+/// Make `%`, `_` and `\` match themselves inside a LIKE pattern.
+fn like_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// MySQL types whose values are bytes, shown as a hex preview instead of text.
+fn is_binary(data_type: &str) -> bool {
+    matches!(
+        data_type.to_ascii_lowercase().as_str(),
+        "binary" | "varbinary" | "blob" | "tinyblob" | "mediumblob" | "longblob" | "bit" | "geometry"
+            | "point" | "linestring" | "polygon" | "multipoint" | "multilinestring" | "multipolygon"
+            | "geometrycollection"
+    )
+}
+
+/// Quote a MySQL identifier with backticks, doubling any inside it.
+fn quote_mysql(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+/// Postgres objects outside `public` are shown schema-qualified.
+fn qualify(schema: &str, name: String) -> String {
+    if schema == "public" {
+        name
+    } else {
+        format!("{schema}.{name}")
+    }
+}
+
+/// Quote an SQL identifier with double quotes, doubling any inside it.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// "10,183 rows, 76.6 MB, InnoDB", skipping parts that are unknown.
+fn table_detail(rows: Option<i64>, bytes: Option<i64>, engine: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(rows) = rows {
+        parts.push(format!("{} {}", group_digits(rows), if rows == 1 { "row" } else { "rows" }));
+    }
+    if let Some(bytes) = bytes {
+        parts.push(format_bytes(bytes));
+    }
+    parts.extend(engine.filter(|e| !e.is_empty()).map(String::from));
+    parts.join(", ")
+}
+
+fn group_digits(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if n < 0 {
+        out.insert(0, '-');
+    }
+    out
+}
+
+/// Decimal units, as DbGate and most database tools show sizes.
+fn format_bytes(bytes: i64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_engine_swaps_only_untouched_defaults() {
+        let mut c = ConnConfig::default();
+        c.set_engine(Engine::MySql);
+        assert_eq!((c.port.as_str(), c.user.as_str()), ("3306", "root"));
+
+        c.port = "3307".into();
+        c.set_engine(Engine::Postgres);
+        assert_eq!((c.port.as_str(), c.user.as_str()), ("3307", "postgres"));
+    }
+
+    #[test]
+    fn parses_urls_and_hides_passwords() {
+        for (url, engine, address) in [
+            ("postgres://u:p%40ss@db.x:5432/app?sslmode=require", Engine::Postgres, "db.x:5432"),
+            ("postgresql://db.x/app", Engine::Postgres, "db.x"),
+            ("mysql://root:secret@127.0.0.1:3306/shop", Engine::MySql, "127.0.0.1:3306"),
+            ("mariadb://root@maria:3306", Engine::MySql, "maria:3306"),
+            ("sqlite:///abs/data.db?mode=ro", Engine::Sqlite, "/abs/data.db"),
+            ("sqlite:rel.db", Engine::Sqlite, "rel.db"),
+        ] {
+            let mut c = ConnConfig { use_url: true, ..Default::default() };
+            c.set_url(url.into());
+            assert_eq!(c.engine, engine, "{url}");
+            assert_eq!(c.address(), address, "{url}");
+            assert!(!c.display_name().contains("p%40ss") && !c.display_name().contains("secret"));
+            assert!(c.options().is_ok(), "{url}");
+        }
+
+        let mut c = ConnConfig { use_url: true, ..Default::default() };
+        c.set_url("mongodb://x".into());
+        assert!(c.options().err().unwrap().starts_with("Unsupported URL"));
+        c.set_url("  ".into());
+        assert_eq!(c.options().err().as_deref(), Some("Connection URL is required"));
+    }
+
+    #[test]
+    fn search_matches_visible_fields_only() {
+        let c = ConnConfig { name: "Prod Orders".into(), host: "db.example.com".into(), database: "shop".into(), password: "hunter2".into(), ..Default::default() };
+        for q in ["prod", "orders", "example", "5432", "postgresql", "shop"] {
+            assert!(c.matches(q), "{q}");
+        }
+        assert!(!c.matches("hunter2"), "password must not be searchable");
+        let u = ConnConfig { use_url: true, url: "postgres://u:hunter2@db.x/app".into(), ..Default::default() };
+        assert!(u.matches("db.x") && !u.matches("hunter2"));
+    }
+
+    #[test]
+    fn formats_table_details() {
+        assert_eq!(table_detail(Some(10_183), Some(76_600_000), Some("InnoDB")), "10,183 rows, 76.6 MB, InnoDB");
+        assert_eq!(table_detail(Some(1), Some(512), None), "1 row, 512 B");
+        assert_eq!(table_detail(None, Some(32_768), Some("")), "32.8 KB");
+        assert_eq!(table_detail(None, None, None), "");
+        assert_eq!(group_digits(1_234_567), "1,234,567");
+        assert_eq!(group_digits(999), "999");
+        assert_eq!(quote_ident(r#"we"ird"#), r#""we""ird""#);
+    }
+
+    #[test]
+    fn parses_filter_syntax() {
+        use FilterOp::*;
+        let f = |s: &str| parse_filter("c", s).map(|f| (f.op, f.values));
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(f("  "), None);
+        assert_eq!(f("abc"), Some((Contains, v(&["abc"]))));
+        assert_eq!(f("a, b ,"), Some((Contains, v(&["a", "b"]))));
+        assert_eq!(f("=GET,POST"), Some((Eq, v(&["GET", "POST"]))));
+        assert_eq!(f("!=200, 204"), Some((NotEq, v(&["200", "204"]))));
+        assert_eq!(f("<>x"), Some((NotEq, v(&["x"]))));
+        assert_eq!(f("!foo"), Some((NotContains, v(&["foo"]))));
+        assert_eq!(f("!~a%b"), Some((NotLike, v(&["a%b"]))));
+        assert_eq!(f("~a_c"), Some((Like, v(&["a_c"]))));
+        assert_eq!(f("^api"), Some((StartsWith, v(&["api"]))));
+        assert_eq!(f("$.woff"), Some((EndsWith, v(&[".woff"]))));
+        assert_eq!(f(">=1,5"), Some((Ge, v(&["1,5"]))), "comparisons keep commas");
+        assert_eq!(f("< 10"), Some((Lt, v(&["10"]))));
+        assert_eq!(f("null"), Some((IsNull, vec![])));
+        assert_eq!(f("!NULL"), Some((NotNull, vec![])));
+        assert_eq!(f("!="), None, "operator alone is incomplete");
+        assert_eq!(f(">"), None);
+    }
+
+    #[test]
+    fn builds_parameterised_where_clauses() {
+        let types = HashMap::from([("ms", "integer"), ("path", "text")]);
+        let filters = [
+            parse_filter("path", "50%_off").unwrap(),
+            parse_filter("ms", ">5").unwrap(),
+            parse_filter("ms", "!=1,2").unwrap(),
+            parse_filter("missing", "x").unwrap(),
+        ];
+        let (sql, params) = where_clause(Engine::Postgres, &filters, &types).unwrap();
+        assert_eq!(
+            sql,
+            r#" WHERE ("path"::text ILIKE $1) AND ("ms" > CAST($2 AS integer)) AND ("ms" IS NULL OR "ms" NOT IN (CAST($3 AS integer), CAST($4 AS integer)))"#
+        );
+        assert_eq!(params, [r"%50\%\_off%", "5", "1", "2"]);
+
+        let (sql, _) = where_clause(Engine::MySql, &filters[..1], &types).unwrap();
+        assert_eq!(sql, " WHERE (CAST(`path` AS CHAR) LIKE ?)");
+        let (sql, _) = where_clause(Engine::Sqlite, &filters[..1], &types).unwrap();
+        assert_eq!(sql, r#" WHERE (CAST("path" AS TEXT) LIKE ? ESCAPE '\')"#);
+        assert_eq!(where_clause(Engine::Sqlite, &[], &types).unwrap().0, "");
+
+        // Numeric columns: plain input is exact, ! is not-equal, LIKE only when asked for.
+        let mysql = HashMap::from([("status", "int unsigned"), ("price", "decimal(10,2)")]);
+        let (sql, params) = where_clause(
+            Engine::MySql,
+            &[parse_filter("status", "404,500").unwrap(), parse_filter("price", "!9.5").unwrap()],
+            &mysql,
+        )
+        .unwrap();
+        assert_eq!(sql, " WHERE (`status` IN (?, ?)) AND (`price` IS NULL OR `price` NOT IN (?))");
+        assert_eq!(params, ["404", "500", "9.5"]);
+        let (sql, _) = where_clause(Engine::MySql, &[parse_filter("status", "^40").unwrap()], &mysql).unwrap();
+        assert_eq!(sql, " WHERE (CAST(`status` AS CHAR) LIKE ?)");
+        let err = where_clause(Engine::MySql, &[parse_filter("status", "abc").unwrap()], &mysql).unwrap_err();
+        assert_eq!(err.to_string(), r#""status" is a numeric column; "abc" is not a number"#);
+
+        assert!(is_numeric(Engine::Postgres, "double precision") && is_numeric(Engine::Postgres, "numeric(12,2)"));
+        assert!(!is_numeric(Engine::Postgres, "character varying(255)") && !is_numeric(Engine::MySql, "datetime(6)"));
+        assert!(is_numeric(Engine::Sqlite, "UNSIGNED BIG INT") && !is_numeric(Engine::Sqlite, "TEXT"));
+    }
+
+    #[tokio::test]
+    async fn pages_sqlite_rows_as_text() {
+        let path = std::env::temp_dir().join(format!("nidoran-page-{}.db", std::process::id()));
+        std::fs::File::create(&path).unwrap();
+        let c = ConnConfig { engine: Engine::Sqlite, database: path.display().to_string(), ..Default::default() };
+        let (pool, _) = connect(&c).await.unwrap();
+        if let Pool::Sqlite(p) = &pool {
+            sqlx::query(r#"CREATE TABLE "odd ""name""" (id INTEGER, price REAL, note TEXT, raw BLOB)"#).execute(p).await.unwrap();
+            sqlx::query(r#"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 250)
+                INSERT INTO "odd ""name""" SELECT i, i * 1.5, NULL, x'00ff' FROM n"#)
+                .execute(p).await.unwrap();
+        }
+        let objects = pool.objects("main").await.unwrap();
+        let table = objects[0].table_ref("main");
+        assert_eq!(table.name, r#"odd "name""#);
+
+        let first = pool.page(&table, 0, &[]).await.unwrap();
+        let names: Vec<&str> = first.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["id", "price", "note", "raw"]);
+        assert_eq!(first.columns[1].data_type, "REAL");
+        assert_eq!((first.rows.len(), first.has_more), (PAGE_SIZE, true));
+        assert_eq!(first.rows[0], [Some("1".into()), Some("1.5".into()), None, Some("0x00FF".into())]);
+
+        let filtered = |input: &str, col: &str| {
+            let filter = parse_filter(col, input).unwrap();
+            let (pool, table) = (pool.clone(), table.clone());
+            async move { pool.page(&table, 0, &[filter]).await.unwrap().rows }
+        };
+        assert_eq!(filtered("=7,9", "id").await.len(), 2);
+        assert_eq!(filtered(">240", "id").await.len(), 10, "numeric compare, not text");
+        assert_eq!(filtered("12", "id").await.len(), 1, "numeric column: exact match, not contains");
+        assert_eq!(filtered("^12", "id").await.len(), 11, "starts-with still uses LIKE: 12, 120-129");
+        assert_eq!(filtered("!=1", "id").await.len(), PAGE_SIZE);
+        assert_eq!(filtered("NULL", "note").await.len(), PAGE_SIZE);
+        assert!(filtered("!NULL", "note").await.is_empty());
+        let not_a_number = pool.page(&table, 0, &[parse_filter("price", "%").unwrap()]).await;
+        assert_eq!(not_a_number.unwrap_err(), r#""price" is a numeric column; "%" is not a number"#);
+
+        let rest = pool.page(&table, PAGE_SIZE, &[]).await.unwrap();
+        assert_eq!((rest.rows.len(), rest.has_more), (50, false));
+        assert_eq!(rest.rows[49][0].as_deref(), Some("250"));
+
+        pool.close().await;
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn runs_raw_sqlite_queries() {
+        let path = std::env::temp_dir().join(format!("nidoran-run-{}.db", std::process::id()));
+        std::fs::File::create(&path).unwrap();
+        let c = ConnConfig { engine: Engine::Sqlite, database: path.display().to_string(), ..Default::default() };
+        let (pool, _) = connect(&c).await.unwrap();
+        let out = pool
+            .run("main", "create table t (id integer, name text, data blob); insert into t values (1, 'a', x'0102'), (2, null, null)")
+            .await
+            .unwrap();
+        assert_eq!((out.statements, out.affected), (2, 2));
+        assert!(out.columns.is_empty());
+        let out = pool.run("main", "select id, name, data, id * 1.5 as f from t order by id").await.unwrap();
+        assert_eq!(out.columns, ["id", "name", "data", "f"]);
+        assert_eq!(
+            out.rows,
+            vec![
+                vec![Some("1".into()), Some("a".into()), Some("0x0102".into()), Some("1.5".into())],
+                vec![Some("2".into()), None, None, Some("3".into())],
+            ]
+        );
+        assert!(pool.run("main", "select * from missing").await.is_err());
+        let tables = pool.columns("main").await.unwrap();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["id", "name", "data"]);
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lists_sqlite_databases_and_objects() {
+        let path = std::env::temp_dir().join(format!("nidoran-browse-{}.db", std::process::id()));
+        std::fs::File::create(&path).unwrap();
+        let c = ConnConfig { engine: Engine::Sqlite, database: path.display().to_string(), ..Default::default() };
+        let (pool, _) = connect(&c).await.unwrap();
+        if let Pool::Sqlite(p) = &pool {
+            for sql in [
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)",
+                "CREATE VIEW names AS SELECT name FROM users",
+                "CREATE TRIGGER touch AFTER INSERT ON users BEGIN SELECT 1; END",
+            ] {
+                sqlx::query(sql).execute(p).await.unwrap();
+            }
+        }
+
+        assert_eq!(pool.databases().await.unwrap(), ["main"]);
+        let objects = pool.objects("main").await.unwrap();
+        let got: Vec<(ObjectKind, &str, &str)> =
+            objects.iter().map(|o| (o.kind, o.name.as_str(), o.detail.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                (ObjectKind::View, "names", ""),
+                (ObjectKind::Trigger, "touch", "on users"),
+                (ObjectKind::Table, "users", ""),
+            ]
+        );
+        assert!(pool.objects("nope").await.is_err(), "unknown database is an error, not empty");
+
+        pool.close().await;
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn connects_to_sqlite_and_reports_errors() {
+        let path = std::env::temp_dir().join(format!("nidoran-test-{}.db", std::process::id()));
+        std::fs::File::create(&path).unwrap();
+        let c = ConnConfig {
+            engine: Engine::Sqlite,
+            database: path.display().to_string(),
+            ..Default::default()
+        };
+        let (pool, version) = connect(&c).await.unwrap();
+        assert!(version.starts_with("SQLite 3"), "{version}");
+        pool.close().await;
+
+        let by_url = ConnConfig {
+            use_url: true,
+            url: format!("sqlite://{}", path.display()),
+            ..Default::default()
+        };
+        let (pool, _) = connect(&by_url).await.unwrap();
+        pool.close().await;
+        std::fs::remove_file(&path).unwrap();
+
+        // Missing file must fail, not silently create one.
+        assert!(connect(&c).await.is_err());
+        assert!(connect(&by_url).await.is_err());
+        let bad_port = ConnConfig { port: "abc".into(), ..Default::default() };
+        assert_eq!(connect(&bad_port).await.err().as_deref(), Some("Invalid port \"abc\""));
+    }
+
+    /// Runs against real servers when NIDORAN_TEST_PG / NIDORAN_TEST_MYSQL hold
+    /// connection URLs to disposable databases seeded like the comments below.
+    #[tokio::test]
+    #[ignore = "needs NIDORAN_TEST_PG / NIDORAN_TEST_MYSQL"]
+    async fn browses_real_servers() {
+        let kinds = |objects: &[DbObject]| {
+            let mut v: Vec<(ObjectKind, String)> = objects.iter().map(|o| (o.kind, o.name.clone())).collect();
+            v.sort_by_key(|(k, n)| (ObjectKind::ALL.iter().position(|x| x == k), n.clone()));
+            v
+        };
+
+        // users (1000 rows, trigger users_touch), view user_names, matview user_count,
+        // function add, procedure noop, trigger fn touch, billing.invoices, database analytics
+        if let Ok(url) = std::env::var("NIDORAN_TEST_PG") {
+            let c = ConnConfig { use_url: true, url, ..Default::default() };
+            let (pool, version) = connect(&c).await.unwrap();
+            assert!(version.starts_with("PostgreSQL"), "{version}");
+            let dbs = pool.databases().await.unwrap();
+            assert!(dbs.contains(&"analytics".to_string()) && !dbs.contains(&"template0".to_string()), "{dbs:?}");
+            let objects = pool.objects("postgres").await.unwrap();
+            use ObjectKind::*;
+            assert_eq!(
+                kinds(&objects),
+                [
+                    (Table, "billing.invoices".into()),
+                    (Table, "users".into()),
+                    (View, "user_count".into()),
+                    (View, "user_names".into()),
+                    (Procedure, "noop".into()),
+                    (Function, "add".into()),
+                    (Function, "touch".into()),
+                    (Trigger, "users_touch".into()),
+                ]
+            );
+            let users = objects.iter().find(|o| o.name == "users").unwrap();
+            assert!(users.detail.starts_with("1,000 rows, "), "{}", users.detail);
+            assert!(pool.objects("analytics").await.unwrap().is_empty(), "other database browses separately");
+            let filters = [parse_filter("id", ">=990").unwrap(), parse_filter("name", "U99").unwrap()];
+            let page = pool.page(&users.table_ref("postgres"), 0, &filters).await.unwrap();
+            assert_eq!(page.rows.len(), 10, "u990..u999, matched case-insensitively: {:?}", page.rows);
+            let out = pool.run("postgres", "select id, now()::date > '2000-01-01' as recent, null as n from users order by id limit 2").await.unwrap();
+            assert_eq!(out.columns, ["id", "recent", "n"]);
+            assert_eq!(out.rows, vec![vec![Some("1".into()), Some("t".into()), None], vec![Some("2".into()), Some("t".into()), None]]);
+            let all = pool.run("postgres", "select g from generate_series(1, 1500) g").await.unwrap();
+            assert!(all.truncated && all.rows.len() == QUERY_ROW_LIMIT);
+            assert!(pool.columns("postgres").await.unwrap().iter().any(|t| t.name == "users" && t.schema.as_deref() == Some("public")));
+            let page = pool.page(&users.table_ref("postgres"), 0, &[]).await.unwrap();
+            assert_eq!(page.columns[0].data_type, "integer");
+            assert_eq!((page.rows.len(), page.has_more), (PAGE_SIZE, true));
+            let invoices = objects.iter().find(|o| o.name == "billing.invoices").unwrap();
+            assert!(pool.page(&invoices.table_ref("postgres"), 0, &[]).await.unwrap().rows.is_empty());
+            pool.close().await;
+        }
+
+        // shop: users (3 rows, trigger users_touch), view user_names, procedure noop,
+        // function add2, event nightly
+        if let Ok(url) = std::env::var("NIDORAN_TEST_MYSQL") {
+            let c = ConnConfig { use_url: true, url, ..Default::default() };
+            let (pool, version) = connect(&c).await.unwrap();
+            assert!(version.starts_with("MySQL"), "{version}");
+            let dbs = pool.databases().await.unwrap();
+            assert!(dbs.contains(&"shop".to_string()) && dbs.contains(&"information_schema".to_string()), "{dbs:?}");
+            let objects = pool.objects("shop").await.unwrap();
+            use ObjectKind::*;
+            assert_eq!(
+                kinds(&objects),
+                [
+                    (Table, "users".into()),
+                    (View, "user_names".into()),
+                    (Procedure, "noop".into()),
+                    (Function, "add2".into()),
+                    (Trigger, "users_touch".into()),
+                    (Event, "nightly".into()),
+                ]
+            );
+            let users = objects.iter().find(|o| o.name == "users").unwrap();
+            assert!(users.detail.starts_with("3 rows, ") && users.detail.ends_with("InnoDB"), "{}", users.detail);
+            let trigger = objects.iter().find(|o| o.kind == Trigger).unwrap();
+            assert_eq!(trigger.detail, "before insert on users");
+            assert!(!pool.objects("information_schema").await.unwrap().is_empty());
+            let filters = [parse_filter("name", "!=a,b").unwrap(), parse_filter("id", "<10").unwrap()];
+            let page = pool.page(&users.table_ref("shop"), 0, &filters).await.unwrap();
+            assert_eq!(page.rows.len(), 1);
+            let out = pool.run("shop", "select id, 1.5 as x, x'00ff' as b from users order by id limit 1").await.unwrap();
+            assert_eq!(out.rows, vec![vec![Some("1".into()), Some("1.5".into()), Some("0x00FF".into())]]);
+            assert!(pool.columns("shop").await.unwrap().iter().any(|t| t.name == "users"));
+            let page = pool.page(&users.table_ref("shop"), 0, &[]).await.unwrap();
+            assert_eq!(page.columns[1].data_type, "varchar(50)");
+            assert_eq!(page.rows.len(), 3);
+            assert!(!page.has_more);
+            pool.close().await;
+        }
+    }
+
+}

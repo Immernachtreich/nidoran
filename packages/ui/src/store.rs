@@ -1,0 +1,363 @@
+//! Saved connections and projects, stored as JSON in the app's config directory.
+
+use std::{
+    fs, io,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::db::ConnConfig;
+
+const FILE: &str = "connections.json";
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Project {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
+    /// Label colour (CSS hex), see [`crate::app::COLORS`].
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+/// Everything saved. Order in each list is the order shown in the sidebar.
+/// Projects and connections share one id space.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Data {
+    pub projects: Vec<Project>,
+    pub connections: Vec<ConnConfig>,
+}
+
+impl Data {
+    fn next_id(&self) -> u64 {
+        let ids = self.projects.iter().map(|p| p.id);
+        ids.chain(self.connections.iter().map(|c| c.id)).max().unwrap_or(0) + 1
+    }
+
+    fn conn_pos(&self, id: u64) -> Option<usize> {
+        self.connections.iter().position(|c| c.id == id)
+    }
+
+    fn project_pos(&self, id: u64) -> Option<usize> {
+        self.projects.iter().position(|p| p.id == id)
+    }
+
+    #[cfg(test)]
+    fn project(&self, id: u64) -> Option<&Project> {
+        self.project_pos(id).map(|i| &self.projects[i])
+    }
+
+    /// Insert a new connection or replace the saved one with the same id. Returns its id.
+    pub fn upsert(&mut self, mut c: ConnConfig) -> u64 {
+        if c.project.is_some_and(|p| self.project_pos(p).is_none()) {
+            c.project = None;
+        }
+        match self.conn_pos(c.id).filter(|_| c.id != 0) {
+            Some(i) => {
+                let id = c.id;
+                self.connections[i] = c;
+                id
+            }
+            None => {
+                let id = self.next_id();
+                c.id = id;
+                self.connections.push(c);
+                id
+            }
+        }
+    }
+
+    pub fn remove_connection(&mut self, id: u64) {
+        self.connections.retain(|c| c.id != id);
+    }
+
+    pub fn add_project(&mut self, name: &str) -> u64 {
+        let id = self.next_id();
+        self.projects.push(Project { id, name: name.into(), collapsed: false, color: None });
+        id
+    }
+
+    pub fn rename_project(&mut self, id: u64, name: &str) {
+        let name = name.trim();
+        if let (Some(i), false) = (self.project_pos(id), name.is_empty()) {
+            self.projects[i].name = name.into();
+        }
+    }
+
+    /// Set or clear the colour of a project or connection (they share one id space).
+    pub fn set_color(&mut self, id: u64, color: Option<String>) {
+        if let Some(i) = self.project_pos(id) {
+            self.projects[i].color = color;
+        } else if let Some(i) = self.conn_pos(id) {
+            self.connections[i].color = color;
+        }
+    }
+
+    /// A connection's own colour, else its project's.
+    pub fn color_of(&self, conn: u64) -> Option<String> {
+        let c = &self.connections[self.conn_pos(conn)?];
+        c.color.clone().or_else(|| c.project.and_then(|p| self.projects[self.project_pos(p)?].color.clone()))
+    }
+
+    pub fn toggle_project(&mut self, id: u64) {
+        if let Some(i) = self.project_pos(id) {
+            self.projects[i].collapsed ^= true;
+        }
+    }
+
+    /// Delete a project. Its connections are kept and become ungrouped.
+    pub fn remove_project(&mut self, id: u64) {
+        self.projects.retain(|p| p.id != id);
+        for c in &mut self.connections {
+            if c.project == Some(id) {
+                c.project = None;
+            }
+        }
+    }
+
+    /// Move a connection into `project`, placed before connection `before` (or at the end).
+    pub fn move_connection(&mut self, id: u64, project: Option<u64>, before: Option<u64>) {
+        if before == Some(id) || project.is_some_and(|p| self.project_pos(p).is_none()) {
+            return;
+        }
+        let Some(from) = self.conn_pos(id) else { return };
+        let mut c = self.connections.remove(from);
+        c.project = project;
+        let to = before.and_then(|b| self.conn_pos(b)).unwrap_or(self.connections.len());
+        self.connections.insert(to, c);
+    }
+
+    /// Move a project before project `before` (or to the end).
+    pub fn move_project(&mut self, id: u64, before: Option<u64>) {
+        if before == Some(id) {
+            return;
+        }
+        let Some(from) = self.project_pos(id) else { return };
+        let p = self.projects.remove(from);
+        let to = before.and_then(|b| self.project_pos(b)).unwrap_or(self.projects.len());
+        self.projects.insert(to, p);
+    }
+
+    /// Give every item a unique id and drop links to missing projects.
+    /// Needed for files written before ids existed.
+    fn repair(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        for p in &mut self.projects {
+            if p.id == 0 || !seen.insert(p.id) {
+                p.id = 0;
+            }
+        }
+        for c in &mut self.connections {
+            if c.id == 0 || !seen.insert(c.id) {
+                c.id = 0;
+            }
+        }
+        let mut next = seen.iter().max().copied().unwrap_or(0) + 1;
+        let ids = self.projects.iter_mut().map(|p| &mut p.id);
+        for id in ids.chain(self.connections.iter_mut().map(|c| &mut c.id)) {
+            if *id == 0 {
+                *id = next;
+                next += 1;
+            }
+        }
+        let projects: Vec<u64> = self.projects.iter().map(|p| p.id).collect();
+        for c in &mut self.connections {
+            if c.project.is_some_and(|p| !projects.contains(&p)) {
+                c.project = None;
+            }
+        }
+    }
+}
+
+/// The file before projects existed was a bare list of connections.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OnDisk {
+    Legacy(Vec<ConnConfig>),
+    Current(Data),
+}
+
+/// `~/.config/nidoran` on Linux, the app's private files dir on Android.
+fn dir() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        // shortcut: Android names an app's process after its package, so we read that instead
+        // of calling Context.getFilesDir() over JNI. Switch to JNI if multi-process is ever used.
+        let cmdline = fs::read_to_string("/proc/self/cmdline").ok()?;
+        let package = cmdline.split(['\0', ':']).next().filter(|p| !p.is_empty())?;
+        Some(PathBuf::from(format!("/data/data/{package}/files")))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        Some(base.join("nidoran"))
+    }
+}
+
+fn path() -> io::Result<PathBuf> {
+    dir()
+        .map(|d| d.join(FILE))
+        .ok_or_else(|| io::Error::other("no config directory found"))
+}
+
+pub fn load() -> Data {
+    path().map(|p| load_from(&p)).unwrap_or_default()
+}
+
+pub fn save(data: &Data) -> Result<(), String> {
+    path()
+        .and_then(|p| save_to(&p, data))
+        .map_err(|e| format!("Could not save: {e}"))
+}
+
+fn load_from(path: &Path) -> Data {
+    let Ok(bytes) = fs::read(path) else {
+        return Data::default();
+    };
+    let mut data = match serde_json::from_slice(&bytes) {
+        Ok(OnDisk::Current(data)) => data,
+        Ok(OnDisk::Legacy(connections)) => Data { projects: Vec::new(), connections },
+        Err(e) => {
+            // Move the unreadable file aside so the next save doesn't destroy it.
+            let backup = path.with_extension("json.bak");
+            eprintln!("{} is invalid ({e}), moved to {}", path.display(), backup.display());
+            let _ = fs::rename(path, backup);
+            return Data::default();
+        }
+    };
+    data.repair();
+    data
+}
+
+/// Write to a temp file and rename, so a crash mid-write never leaves a half-written file.
+/// The file holds passwords, so it is created readable by the owner only.
+fn save_to(path: &Path, data: &Data) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(&serde_json::to_vec_pretty(data)?)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Engine;
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("nidoran-store-{tag}-{}", std::process::id()))
+            .join(FILE)
+    }
+
+    #[test]
+    fn round_trips_and_keeps_corrupt_files() {
+        let path = temp_path("rt");
+        assert_eq!(load_from(&path), Data::default(), "missing file loads as empty");
+
+        let mut data = Data::default();
+        let p = data.add_project("Work");
+        data.upsert(ConnConfig { name: "prod".into(), project: Some(p), password: "p@ss/:#".into(), ..Default::default() });
+        data.upsert(ConnConfig { engine: Engine::Sqlite, database: "/tmp/a.db".into(), ..Default::default() });
+        save_to(&path, &data).unwrap();
+        assert_eq!(load_from(&path), data);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        fs::write(&path, "{not json").unwrap();
+        assert_eq!(load_from(&path), Data::default());
+        assert_eq!(fs::read_to_string(path.with_extension("json.bak")).unwrap(), "{not json");
+
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn connections_inherit_project_color() {
+        let mut data = Data::default();
+        let p = data.add_project("Work");
+        let a = data.upsert(ConnConfig { project: Some(p), ..Default::default() });
+        let b = data.upsert(ConnConfig::default());
+        assert_eq!(data.color_of(a), None);
+        data.set_color(p, Some("#e5484d".into()));
+        assert_eq!(data.color_of(a).as_deref(), Some("#e5484d"));
+        data.set_color(a, Some("#6fbf73".into()));
+        assert_eq!(data.color_of(a).as_deref(), Some("#6fbf73"), "own colour wins");
+        assert_eq!(data.color_of(b), None);
+        // Older files without colours still load.
+        let old: Project = serde_json::from_str(r#"{"id":1,"name":"x"}"#).unwrap();
+        assert_eq!(old.color, None);
+    }
+
+    #[test]
+    fn loads_legacy_list_and_assigns_ids() {
+        let path = temp_path("legacy");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"[{"name":"a","engine":"mysql"},{"name":"b"}]"#).unwrap();
+        let data = load_from(&path);
+        let ids: Vec<u64> = data.connections.iter().map(|c| c.id).collect();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(data.connections[0].engine, Engine::MySql);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn groups_moves_and_ungroups() {
+        let mut d = Data::default();
+        let work = d.add_project("Work");
+        let home = d.add_project("Home");
+        let a = d.upsert(ConnConfig { name: "a".into(), project: Some(work), ..Default::default() });
+        let b = d.upsert(ConnConfig { name: "b".into(), project: Some(work), ..Default::default() });
+        let c = d.upsert(ConnConfig { name: "c".into(), ..Default::default() });
+        let names = |d: &Data| d.connections.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+
+        // Updating keeps the id and position.
+        assert_eq!(d.upsert(ConnConfig { id: a, name: "a2".into(), project: Some(work), ..Default::default() }), a);
+        assert_eq!(names(&d), ["a2", "b", "c"]);
+
+        // Drop c onto a: c joins Work, placed before a.
+        d.move_connection(c, Some(work), Some(a));
+        assert_eq!(names(&d), ["c", "a2", "b"]);
+        assert_eq!(d.connections[0].project, Some(work));
+
+        // Drop b onto the Home header: joins Home at the end.
+        d.move_connection(b, Some(home), None);
+        assert_eq!(d.connections[2].project, Some(home));
+
+        // Reorder projects, then delete Work: its connections survive ungrouped.
+        d.move_project(home, Some(work));
+        assert_eq!(d.projects[0].id, home);
+        d.remove_project(work);
+        assert!(d.connections.iter().filter(|c| c.name != "b").all(|c| c.project.is_none()));
+        assert_eq!(d.connections.len(), 3);
+
+        // Unknown project ids are ignored.
+        d.move_connection(c, Some(999), None);
+        assert_eq!(d.connections.iter().find(|x| x.id == c).unwrap().project, None);
+
+        d.rename_project(home, "  ");
+        assert_eq!(d.project(home).unwrap().name, "Home", "blank rename is ignored");
+        d.toggle_project(home);
+        assert!(d.project(home).unwrap().collapsed);
+    }
+}

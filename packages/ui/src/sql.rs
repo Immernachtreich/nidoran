@@ -1,0 +1,481 @@
+//! SQL text helpers for the query editor: a tokenizer for highlighting,
+//! context-aware autocomplete, and formatting.
+
+use crate::db::{Engine, SchemaTable, TableRef};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Keyword,
+    Type,
+    Function,
+    Ident,
+    /// `"name"` or `` `name` ``
+    Quoted,
+    Str,
+    Number,
+    Comment,
+    /// `$1`, `?`, `:name`
+    Param,
+    Punct,
+    Space,
+}
+
+impl Kind {
+    /// CSS class for highlighting.
+    pub fn class(self) -> &'static str {
+        match self {
+            Kind::Keyword => "sx-kw",
+            Kind::Type => "sx-type",
+            Kind::Function => "sx-fn",
+            Kind::Ident | Kind::Quoted => "sx-id",
+            Kind::Str => "sx-str",
+            Kind::Number => "sx-num",
+            Kind::Comment => "sx-cmt",
+            Kind::Param => "sx-param",
+            Kind::Punct => "sx-punct",
+            Kind::Space => "",
+        }
+    }
+}
+
+/// A token as a byte range of the source.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Token {
+    pub kind: Kind,
+    pub start: usize,
+    pub end: usize,
+}
+
+const KEYWORDS: &[&str] = &[
+    "ADD", "ALL", "ALTER", "ANALYZE", "AND", "ANY", "AS", "ASC", "BEGIN", "BETWEEN", "BY", "CASCADE", "CASE",
+    "CHECK", "COLUMN", "COMMIT", "CONSTRAINT", "CREATE", "CROSS", "CURRENT_DATE", "CURRENT_TIMESTAMP", "DATABASE",
+    "DEFAULT", "DELETE", "DESC", "DESCRIBE", "DISTINCT", "DO", "DROP", "ELSE", "END", "EXCEPT", "EXISTS", "EXPLAIN",
+    "FALSE", "FETCH", "FOREIGN", "FROM", "FULL", "GRANT", "GROUP", "HAVING", "IF", "ILIKE", "IN", "INDEX", "INNER",
+    "INSERT", "INTERSECT", "INTO", "IS", "JOIN", "KEY", "LATERAL", "LEFT", "LIKE", "LIMIT", "NATURAL", "NOT",
+    "NOTHING", "NULL", "NULLS", "OFFSET", "ON", "OR", "ORDER", "OUTER", "OVER", "PARTITION", "PRIMARY",
+    "PROCEDURE", "REFERENCES", "RETURNING", "REVOKE", "RIGHT", "ROLLBACK", "SCHEMA", "SELECT", "SET", "SHOW",
+    "TABLE", "THEN", "TO", "TRANSACTION", "TRIGGER", "TRUE", "TRUNCATE", "UNION", "UNIQUE", "UPDATE", "USE",
+    "USING", "VALUES", "VIEW", "WHEN", "WHERE", "WINDOW", "WITH",
+];
+
+const TYPES: &[&str] = &[
+    "BIGINT", "BIGSERIAL", "BINARY", "BLOB", "BOOL", "BOOLEAN", "BYTEA", "CHAR", "DATE", "DATETIME", "DECIMAL",
+    "DOUBLE", "ENUM", "FLOAT", "INT", "INTEGER", "INTERVAL", "JSON", "JSONB", "NUMERIC", "REAL", "SERIAL",
+    "SMALLINT", "TEXT", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "TINYINT", "UUID", "VARBINARY", "VARCHAR",
+];
+
+/// Keywords after which a table name is expected.
+const TABLE_CONTEXT: &[&str] = &["FROM", "JOIN", "INTO", "UPDATE", "TABLE", "DESCRIBE"];
+
+fn is_ident_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_'
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+fn is_keyword(word: &str) -> bool {
+    KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(word))
+}
+
+/// Split `sql` into tokens covering every byte. Unterminated strings and comments
+/// run to the end, which is what the user sees while typing them.
+pub fn tokenize(sql: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut chars = sql.char_indices().peekable();
+    // Byte offset just past the char at `i`, or the end.
+    let next_at = |chars: &mut std::iter::Peekable<std::str::CharIndices>| chars.peek().map_or(sql.len(), |&(i, _)| i);
+    while let Some((start, c)) = chars.next() {
+        let rest = &sql[start..];
+        let kind = if c.is_whitespace() {
+            while chars.next_if(|&(_, c)| c.is_whitespace()).is_some() {}
+            Kind::Space
+        } else if rest.starts_with("--") || c == '#' {
+            while chars.next_if(|&(_, c)| c != '\n').is_some() {}
+            Kind::Comment
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            let end = body.find("*/").map_or(sql.len(), |i| start + 2 + i + 2);
+            while chars.next_if(|&(i, _)| i < end).is_some() {}
+            Kind::Comment
+        } else if matches!(c, '\'' | '"' | '`') {
+            // A doubled quote is an escaped quote, so keep going past it.
+            loop {
+                match chars.next() {
+                    Some((_, q)) if q == c => {
+                        if chars.next_if(|&(_, n)| n == c).is_none() {
+                            break;
+                        }
+                    }
+                    Some((_, '\\')) if c == '\'' => {
+                        chars.next();
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            if c == '\'' { Kind::Str } else { Kind::Quoted }
+        } else if c.is_ascii_digit() || (c == '.' && rest[1..].starts_with(|n: char| n.is_ascii_digit())) {
+            while chars.next_if(|&(_, c)| c.is_ascii_alphanumeric() || c == '.').is_some() {}
+            Kind::Number
+        } else if (c == '$' || c == ':') && rest[1..].starts_with(|n: char| is_ident_char(n)) {
+            while chars.next_if(|&(_, c)| is_ident_char(c)).is_some() {}
+            Kind::Param
+        } else if c == '?' {
+            Kind::Param
+        } else if is_ident_start(c) {
+            while chars.next_if(|&(_, c)| is_ident_char(c)).is_some() {}
+            let word = &sql[start..next_at(&mut chars)];
+            if is_keyword(word) {
+                Kind::Keyword
+            } else if TYPES.iter().any(|t| t.eq_ignore_ascii_case(word)) {
+                Kind::Type
+            } else {
+                Kind::Ident
+            }
+        } else {
+            Kind::Punct
+        };
+        tokens.push(Token { kind, start, end: next_at(&mut chars) });
+    }
+    // A name directly followed by `(` is a function call.
+    for i in 0..tokens.len() {
+        if tokens[i].kind == Kind::Ident && tokens.get(i + 1).is_some_and(|t| &sql[t.start..t.end] == "(") {
+            tokens[i].kind = Kind::Function;
+        }
+    }
+    tokens
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ItemKind {
+    Table,
+    Column,
+    Keyword,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Item {
+    pub label: String,
+    /// Text that replaces the typed prefix.
+    pub insert: String,
+    /// Column type, or the table a column belongs to.
+    pub detail: String,
+    pub kind: ItemKind,
+}
+
+/// Suggestions for the word ending at the cursor; it spans `start..cursor`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Completion {
+    pub start: usize,
+    pub items: Vec<Item>,
+}
+
+const MAX_ITEMS: usize = 60;
+
+/// Suggest tables, columns and keywords for the word being typed at byte `cursor`.
+/// After `alias.` or `table.` only that table's columns are offered. `force`
+/// (Ctrl+Space) also suggests with nothing typed yet.
+pub fn complete(sql: &str, cursor: usize, tables: &[SchemaTable], engine: Engine, force: bool) -> Option<Completion> {
+    let tokens = tokenize(sql);
+    // No suggestions inside strings or comments.
+    let inside = tokens.iter().any(|t| {
+        matches!(t.kind, Kind::Str | Kind::Comment | Kind::Quoted)
+            && t.start < cursor
+            && (cursor < t.end || (cursor == t.end && !is_closed(&sql[t.start..t.end])))
+    });
+    if inside {
+        return None;
+    }
+    let start = sql[..cursor].char_indices().rev().take_while(|&(_, c)| is_ident_char(c)).last().map_or(cursor, |(i, _)| i);
+    let prefix = &sql[start..cursor];
+    if prefix.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let lower = prefix.to_lowercase();
+    let matches = |label: &str| label.to_lowercase().starts_with(&lower);
+    // Significant tokens before the word being typed.
+    let before: Vec<&Token> =
+        tokens.iter().filter(|t| t.end <= start && !matches!(t.kind, Kind::Space | Kind::Comment)).collect();
+    let text = |t: &Token| unquote(&sql[t.start..t.end]);
+
+    let mut items = Vec::new();
+    if before.last().is_some_and(|t| &sql[t.start..t.end] == ".") {
+        // `qualifier.` : columns of that table or alias, or tables of that schema.
+        let qualifier = before.iter().rev().nth(1).filter(|t| matches!(t.kind, Kind::Ident | Kind::Quoted))?;
+        let qualifier = text(qualifier).to_lowercase();
+        let aliases = aliases(sql, &tokens, tables);
+        if let Some(&t) = aliases.iter().find(|(a, _)| *a == qualifier).map(|(_, t)| t) {
+            for c in tables[t].columns.iter().filter(|c| matches(&c.name)) {
+                items.push(Item {
+                    label: c.name.clone(),
+                    insert: quote(&c.name, engine),
+                    detail: c.data_type.clone(),
+                    kind: ItemKind::Column,
+                });
+            }
+        } else {
+            for t in tables.iter().filter(|t| t.schema.as_deref().is_some_and(|s| s.to_lowercase() == qualifier)) {
+                if matches(&t.name) {
+                    items.push(table_item(t, engine, false));
+                }
+            }
+        }
+    } else {
+        if prefix.is_empty() && !force {
+            return None;
+        }
+        let wants_table = before
+            .last()
+            .is_some_and(|t| t.kind == Kind::Keyword && TABLE_CONTEXT.iter().any(|k| k.eq_ignore_ascii_case(&sql[t.start..t.end])));
+        let qualify = tables.iter().filter_map(|t| t.schema.as_deref()).any(|s| s != "public");
+        let table_items = tables.iter().filter(|t| matches(&t.name)).map(|t| table_item(t, engine, qualify));
+        if wants_table {
+            items.extend(table_items);
+        } else {
+            // Columns of the tables this query names, or of every table if it names none.
+            let named: Vec<usize> = aliases(sql, &tokens, tables).into_iter().map(|(_, t)| t).collect();
+            let sources: Vec<usize> = if named.is_empty() { (0..tables.len()).collect() } else { named };
+            let mut seen = std::collections::HashSet::new();
+            for &t in &sources {
+                for c in tables[t].columns.iter().filter(|c| matches(&c.name)) {
+                    if seen.insert(c.name.to_lowercase()) {
+                        items.push(Item {
+                            label: c.name.clone(),
+                            insert: quote(&c.name, engine),
+                            detail: tables[t].name.clone(),
+                            kind: ItemKind::Column,
+                        });
+                    }
+                }
+            }
+            items.extend(table_items);
+            // Match the case the user is typing in.
+            let lowercase = !prefix.is_empty() && prefix.chars().all(|c| !c.is_uppercase());
+            for k in KEYWORDS.iter().filter(|k| matches(k)) {
+                let insert = if lowercase { k.to_lowercase() } else { k.to_string() };
+                items.push(Item { label: k.to_string(), insert, detail: String::new(), kind: ItemKind::Keyword });
+            }
+        }
+    }
+    items.truncate(MAX_ITEMS);
+    // Nothing to offer once the word is already complete.
+    if items.is_empty() || (items.len() == 1 && items[0].insert == prefix) {
+        return None;
+    }
+    Some(Completion { start, items })
+}
+
+fn table_item(t: &SchemaTable, engine: Engine, qualify: bool) -> Item {
+    let name = quote(&t.name, engine);
+    let insert = match (&t.schema, qualify) {
+        (Some(schema), true) if schema != "public" => format!("{}.{name}", quote(schema, engine)),
+        _ => name,
+    };
+    let detail = t.schema.clone().unwrap_or_else(|| "table".into());
+    Item { label: t.name.clone(), insert, detail, kind: ItemKind::Table }
+}
+
+/// Names that refer to a table in this query: table names themselves and their aliases
+/// (`FROM users u`, `JOIN orders AS o`), lowercased, with the index into `tables`.
+fn aliases(sql: &str, tokens: &[Token], tables: &[SchemaTable]) -> Vec<(String, usize)> {
+    let words: Vec<&Token> = tokens.iter().filter(|t| !matches!(t.kind, Kind::Space | Kind::Comment)).collect();
+    let mut out = Vec::new();
+    for (i, t) in words.iter().enumerate() {
+        if !matches!(t.kind, Kind::Ident | Kind::Quoted | Kind::Type) {
+            continue;
+        }
+        let name = unquote(&sql[t.start..t.end]).to_lowercase();
+        // `schema.table`: the schema part isn't a table.
+        if words.get(i + 1).is_some_and(|n| &sql[n.start..n.end] == ".") {
+            continue;
+        }
+        let schema = (i >= 2 && &sql[words[i - 1].start..words[i - 1].end] == ".")
+            .then(|| unquote(&sql[words[i - 2].start..words[i - 2].end]).to_lowercase());
+        let Some(index) = tables.iter().position(|tb| {
+            tb.name.to_lowercase() == name
+                && schema.as_ref().is_none_or(|s| tb.schema.as_ref().is_some_and(|ts| ts.to_lowercase() == *s))
+        }) else {
+            continue;
+        };
+        out.push((name, index));
+        let mut next = words.get(i + 1);
+        if next.is_some_and(|n| sql[n.start..n.end].eq_ignore_ascii_case("AS")) {
+            next = words.get(i + 2);
+        }
+        if let Some(n) = next.filter(|n| matches!(n.kind, Kind::Ident | Kind::Quoted)) {
+            out.push((unquote(&sql[n.start..n.end]).to_lowercase(), index));
+        }
+    }
+    out
+}
+
+fn is_closed(token: &str) -> bool {
+    match token.chars().next() {
+        Some(q @ ('\'' | '"' | '`')) => token.len() >= 2 && token.ends_with(q),
+        _ => token.starts_with("--") || token.starts_with('#') || (token.starts_with("/*") && token.len() >= 4 && token.ends_with("*/")),
+    }
+}
+
+fn unquote(name: &str) -> String {
+    match name.chars().next() {
+        Some(q @ ('"' | '`')) => name.trim_matches(q).replace(&format!("{q}{q}"), &q.to_string()),
+        _ => name.to_string(),
+    }
+}
+
+/// Quote a name only when the engine needs it to keep its spelling.
+fn quote(name: &str, engine: Engine) -> String {
+    let plain = name.starts_with(is_ident_start)
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        // Postgres folds unquoted names to lowercase.
+        && (engine != Engine::Postgres || !name.chars().any(|c| c.is_uppercase()))
+        && !is_keyword(name);
+    match (plain, engine) {
+        (true, _) => name.to_string(),
+        (false, Engine::MySql) => format!("`{}`", name.replace('`', "``")),
+        (false, _) => format!("\"{}\"", name.replace('"', "\"\"")),
+    }
+}
+
+/// A starter query for a table: its first 100 rows.
+pub fn select_from(table: &TableRef, engine: Engine) -> String {
+    let name = quote(&table.name, engine);
+    let relation = match (&table.schema, engine) {
+        (Some(schema), _) => format!("{}.{name}", quote(schema, engine)),
+        // Attached SQLite databases need the prefix; MySQL runs in the tab's database.
+        (None, Engine::Sqlite) if table.database != "main" => format!("{}.{name}", quote(&table.database, engine)),
+        _ => name,
+    };
+    format!("SELECT *\nFROM {relation}\nLIMIT 100;")
+}
+
+/// Pretty-print `sql`: one clause per line, uppercase keywords.
+pub fn format(sql: &str, engine: Engine) -> String {
+    let options = sqlformat::FormatOptions {
+        uppercase: Some(true),
+        lines_between_queries: 2,
+        dialect: if engine == Engine::Postgres { sqlformat::Dialect::PostgreSql } else { sqlformat::Dialect::Generic },
+        ..Default::default()
+    };
+    sqlformat::format(sql, &sqlformat::QueryParams::None, &options)
+}
+
+/// Byte offset in `s` of UTF-16 offset `n` (what the browser reports for the caret).
+pub fn utf16_to_byte(s: &str, n: usize) -> usize {
+    let mut units = 0;
+    for (i, c) in s.char_indices() {
+        if units >= n {
+            return i;
+        }
+        units += c.len_utf16();
+    }
+    s.len()
+}
+
+/// UTF-16 offset of byte offset `b` in `s`.
+pub fn byte_to_utf16(s: &str, b: usize) -> usize {
+    s[..b.min(s.len())].chars().map(char::len_utf16).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Column;
+
+    fn schema() -> Vec<SchemaTable> {
+        let col = |name: &str, data_type: &str| Column { name: name.into(), data_type: data_type.into() };
+        vec![
+            SchemaTable {
+                schema: Some("public".into()),
+                name: "orders".into(),
+                columns: vec![col("id", "integer"), col("user_id", "integer"), col("total", "numeric")],
+            },
+            SchemaTable {
+                schema: Some("public".into()),
+                name: "users".into(),
+                columns: vec![col("id", "integer"), col("email", "text"), col("CreatedAt", "timestamp")],
+            },
+        ]
+    }
+
+    fn labels(sql: &str, force: bool) -> Vec<String> {
+        let cursor = sql.find('|').expect("cursor marker");
+        let sql = sql.replace('|', "");
+        complete(&sql, cursor, &schema(), Engine::Postgres, force)
+            .map(|c| c.items.into_iter().map(|i| i.insert).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn tokenizes() {
+        let sql = "SELECT count(*), 'it''s' FROM \"T\" -- note\nWHERE x = $1";
+        let kinds: Vec<(Kind, &str)> =
+            tokenize(sql).into_iter().filter(|t| t.kind != Kind::Space).map(|t| (t.kind, &sql[t.start..t.end])).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (Kind::Keyword, "SELECT"),
+                (Kind::Function, "count"),
+                (Kind::Punct, "("),
+                (Kind::Punct, "*"),
+                (Kind::Punct, ")"),
+                (Kind::Punct, ","),
+                (Kind::Str, "'it''s'"),
+                (Kind::Keyword, "FROM"),
+                (Kind::Quoted, "\"T\""),
+                (Kind::Comment, "-- note"),
+                (Kind::Keyword, "WHERE"),
+                (Kind::Ident, "x"),
+                (Kind::Punct, "="),
+                (Kind::Param, "$1"),
+            ]
+        );
+        // Every byte is covered, even with multibyte text and an open string.
+        let sql = "select 'héllo";
+        let tokens = tokenize(sql);
+        assert_eq!(tokens.last().map(|t| t.end), Some(sql.len()));
+    }
+
+    #[test]
+    fn completes_by_context() {
+        assert_eq!(labels("select * from o|", false), vec!["orders"]);
+        // Alias resolves to its table's columns.
+        assert_eq!(labels("select u.| from users u", false), vec!["id", "email", "\"CreatedAt\""]);
+        assert_eq!(labels("select o.t| from orders as o", false), vec!["total"]);
+        // Columns of the named tables come first, then tables, then keywords.
+        assert_eq!(labels("select e| from users", false), vec!["email", "else", "end", "except", "exists", "explain"]);
+        // Nothing typed: only on Ctrl+Space.
+        assert!(labels("select |", false).is_empty());
+        assert!(!labels("select |", true).is_empty());
+        // Not inside strings, and not once the word is complete.
+        assert!(labels("select 'us|", false).is_empty());
+        assert!(labels("select * from orders|", false).is_empty());
+    }
+
+    #[test]
+    fn starter_query() {
+        let t = |schema: Option<&str>, database: &str, name: &str| TableRef {
+            database: database.into(),
+            schema: schema.map(Into::into),
+            name: name.into(),
+            display: name.into(),
+        };
+        assert_eq!(select_from(&t(Some("public"), "app", "Users"), Engine::Postgres), "SELECT *\nFROM public.\"Users\"\nLIMIT 100;");
+        assert_eq!(select_from(&t(None, "app", "order"), Engine::MySql), "SELECT *\nFROM `order`\nLIMIT 100;");
+        assert_eq!(select_from(&t(None, "aux", "logs"), Engine::Sqlite), "SELECT *\nFROM aux.logs\nLIMIT 100;");
+    }
+
+    #[test]
+    fn utf16_offsets() {
+        let s = "a😀b";
+        assert_eq!(utf16_to_byte(s, 3), 5);
+        assert_eq!(byte_to_utf16(s, 5), 3);
+        assert_eq!(utf16_to_byte(s, 99), s.len());
+    }
+
+    #[test]
+    fn formats() {
+        assert_eq!(format("select a,b from t where a=1", Engine::Postgres), "SELECT\n  a,\n  b\nFROM\n  t\nWHERE\n  a = 1");
+    }
+}
