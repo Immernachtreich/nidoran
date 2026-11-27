@@ -8,7 +8,7 @@ use dioxus_free_icons::{
 };
 
 use crate::{
-    db::{CellValue, Column, Engine, RowUpdate, TableRef},
+    db::{save_preview, CellValue, Column, Engine, InsertValue, NewValue, RowInsert, RowUpdate, TableRef},
     sql,
 };
 
@@ -62,10 +62,75 @@ pub fn updates(edits: &[CellEdit], pk: &[String], columns: &[Column]) -> Vec<Row
     out.into_iter().map(|(_, u)| u).collect()
 }
 
+/// A row added in the grid (blank, or a copy of `copy_of`), not yet in the database.
+#[derive(Clone, PartialEq, Debug)]
+pub struct NewRow {
+    /// Local id, for keys and editing.
+    pub id: u64,
+    /// Shown right below this row; at the top when None or not on screen.
+    pub anchor: Option<RowKey>,
+    pub copy_of: Option<RowKey>,
+    /// Per grid column.
+    pub values: Vec<NewValue>,
+    /// What the copied row showed per column, for `NewValue::Copy` cells.
+    pub copied: Vec<Option<String>>,
+}
+
+impl NewRow {
+    /// Text a cell shows: None for NULL, `DEFAULT` marked separately by the caller.
+    pub fn text(&self, ci: usize) -> Option<String> {
+        match self.values.get(ci) {
+            Some(NewValue::Value(v)) => v.clone(),
+            Some(NewValue::Copy) => self.copied.get(ci).cloned().flatten(),
+            _ => None,
+        }
+    }
+}
+
+/// A copy of a loaded row: primary key columns get their default (a copied key would
+/// clash), edited cells take the edited value, the rest copy from the row in SQL.
+pub fn copy_row(id: u64, key: RowKey, row: &[Option<String>], edits: &[CellEdit], pk: &[String], columns: &[Column]) -> NewRow {
+    let values = columns
+        .iter()
+        .map(|c| match find(edits, &key, &c.name) {
+            _ if pk.contains(&c.name) => NewValue::Default,
+            Some(e) => NewValue::Value(e.new.clone()),
+            None => NewValue::Copy,
+        })
+        .collect();
+    NewRow { id, anchor: Some(key.clone()), copy_of: Some(key), values, copied: row.to_vec() }
+}
+
+/// One INSERT per new row.
+pub fn inserts(rows: &[NewRow], pk: Option<&[String]>, columns: &[Column]) -> Vec<RowInsert> {
+    let type_of = |name: &str| columns.iter().find(|c| c.name == name).map(|c| c.data_type.clone()).unwrap_or_default();
+    rows.iter()
+        .map(|r| RowInsert {
+            values: columns
+                .iter()
+                .zip(&r.values)
+                .map(|(c, v)| InsertValue { column: c.name.clone(), data_type: c.data_type.clone(), value: v.clone() })
+                .collect(),
+            copy_of: r.copy_of.as_ref().zip(pk).map(|(key, pk)| {
+                pk.iter()
+                    .zip(key)
+                    .map(|(c, v)| CellValue { column: c.clone(), data_type: type_of(c), value: v.clone() })
+                    .collect()
+            }),
+        })
+        .collect()
+}
+
 /// Text input shown in a cell while editing it. Enter or leaving the cell keeps the
 /// value; Escape drops it.
 #[component]
-pub fn CellEditor(initial: Option<String>, on_commit: EventHandler<Option<String>>, on_cancel: EventHandler<()>) -> Element {
+pub fn CellEditor(
+    initial: Option<String>,
+    on_commit: EventHandler<Option<String>>,
+    on_cancel: EventHandler<()>,
+    /// New rows only: leave the column to its default.
+    on_default: Option<EventHandler<()>>,
+) -> Element {
     let mut text = use_signal(|| initial.clone().unwrap_or_default());
     let mut typed = use_signal(|| false);
     // Set once the edit ends, so the blur that follows doesn't commit again.
@@ -123,6 +188,20 @@ pub fn CellEditor(initial: Option<String>, on_commit: EventHandler<Option<String
                 },
                 "NULL"
             }
+            if let Some(on_default) = on_default {
+                button {
+                    class: "null-btn",
+                    title: "Use the column default",
+                    onmousedown: move |e| {
+                        e.prevent_default();
+                        if !done() {
+                            done.set(true);
+                            on_default.call(());
+                        }
+                    },
+                    "DEFAULT"
+                }
+            }
         }
     }
 }
@@ -140,13 +219,22 @@ pub fn SaveDialog(
     engine: Engine,
     table: TableRef,
     updates: Vec<RowUpdate>,
+    inserts: Vec<RowInsert>,
     state: SaveState,
     on_save: EventHandler<()>,
     on_cancel: EventHandler<()>,
     on_undo: EventHandler<()>,
 ) -> Element {
-    let text = updates.iter().map(|u| u.preview(engine, &table)).collect::<Vec<_>>().join("\n\n");
+    let text = save_preview(engine, &table, &updates, &inserts);
     let cells: usize = updates.iter().map(|u| u.set.len()).sum();
+    let mut parts = Vec::new();
+    if cells > 0 {
+        parts.push(format!("{cells} change{} in {} row{}", plural(cells), updates.len(), plural(updates.len())));
+    }
+    if !inserts.is_empty() {
+        parts.push(format!("{} new row{}", inserts.len(), plural(inserts.len())));
+    }
+    let title = format!("Save {}", parts.join(" and "));
     let running = state.running;
 
     rsx! {
@@ -172,9 +260,7 @@ pub fn SaveDialog(
                 }
             },
             div { class: "guide-head",
-                span { class: "modal-title",
-                    "Save {cells} change{plural(cells)} in {updates.len()} row{plural(updates.len())}"
-                }
+                span { class: "modal-title", "{title}" }
                 button {
                     class: "icon-btn",
                     title: "Close",
@@ -189,7 +275,7 @@ pub fn SaveDialog(
                 }
             }
             p { class: "hint modal-hint",
-                "Runs in one transaction. If any row no longer matches, nothing is saved."
+                "Runs in one transaction. If any statement fails or a row no longer matches, nothing is saved."
             }
             if let Some(e) = &state.error {
                 div { class: "alert err",
@@ -201,7 +287,7 @@ pub fn SaveDialog(
                 button {
                     class: "btn btn-danger",
                     disabled: running,
-                    title: "Discard every pending edit",
+                    title: "Discard every pending edit and new row",
                     onclick: move |_| on_undo.call(()),
                     Icon { icon: LdUndo2 }
                     "Undo changes"
@@ -260,6 +346,13 @@ mod tests {
             Column { name: "name".into(), data_type: "text".into() },
             Column { name: "note".into(), data_type: "text".into() },
         ];
+        // A copy: key left to its default, edited cell carried over, the rest copied in SQL.
+        let copy = copy_row(7, key("1"), &[Some("1".into()), Some("a".into()), Some("x".into())], &edits, &["id".into()], &columns);
+        assert_eq!(copy.values, [NewValue::Default, NewValue::Value(Some("z".into())), NewValue::Value(None)]);
+        assert_eq!((copy.text(1), copy.text(2)), (Some("z".into()), None));
+        let ins = inserts(&[copy], Some(&["id".into()]), &columns);
+        assert_eq!(ins[0].copy_of.as_ref().map(|k| k[0].data_type.as_str()), Some("integer"));
+
         let ups = updates(&edits, &["id".into()], &columns);
         assert_eq!(ups.len(), 1);
         assert_eq!(ups[0].key[0].data_type, "integer");

@@ -6,6 +6,8 @@ mod db;
 mod hero;
 mod json;
 mod query;
+mod results;
+mod saved;
 mod rowedit;
 mod sidebar;
 mod sql;

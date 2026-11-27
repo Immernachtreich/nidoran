@@ -1027,7 +1027,18 @@ fn error_line(e: &sqlx::Error, sql: &str) -> Option<usize> {
         .or_else(|| msg.split_once("near \"").and_then(|(_, rest)| rest.split_once('"').map(|(near, _)| near)));
     match near {
         Some("") => Some(line_at(sql.trim_end().len())),
-        Some(near) => sql.find(near).map(line_at),
+        // The quoted text starts at a token, so skip matches inside a longer word
+        // (`SELEC` in an earlier `SELECT`).
+        Some(near) => {
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            sql.match_indices(near)
+                .find(|(at, _)| {
+                    let before = sql[..*at].chars().next_back();
+                    let after = sql[at + near.len()..].chars().next();
+                    !(before.is_some_and(word) && near.starts_with(word)) && !(after.is_some_and(word) && near.ends_with(word))
+                })
+                .map(|(at, _)| line_at(at))
+        }
         None => None,
     }
 }
@@ -1068,6 +1079,31 @@ pub struct RowUpdate {
     pub set: Vec<CellValue>,
 }
 
+/// What a new row puts in one column.
+#[derive(Clone, PartialEq, Debug)]
+pub enum NewValue {
+    /// Left out of the INSERT, so the column default applies.
+    Default,
+    /// Taken from the copied row, in SQL, so long and binary values copy exactly.
+    Copy,
+    /// Typed by the user (None = NULL).
+    Value(Option<String>),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct InsertValue {
+    pub column: String,
+    pub data_type: String,
+    pub value: NewValue,
+}
+
+/// A new row. With `copy_of` (the source row's primary key), `Copy` columns read from it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct RowInsert {
+    pub values: Vec<InsertValue>,
+    pub copy_of: Option<Vec<CellValue>>,
+}
+
 /// Whether a grid cell holds the full value, so editing it can't save a cut-off copy.
 pub fn editable(data_type: &str, value: Option<&str>) -> bool {
     let base = data_type.split('(').next().unwrap_or_default().trim();
@@ -1075,58 +1111,90 @@ pub fn editable(data_type: &str, value: Option<&str>) -> bool {
     !is_binary(base) && complete
 }
 
-impl RowUpdate {
-    /// The statement with a placeholder per value (`$n` or `?`); returns it and the bound values.
-    fn sql(&self, engine: Engine, table: &TableRef, first: usize) -> (String, Vec<String>) {
-        let mut params = Vec::new();
-        let mut value = |c: &CellValue| match &c.value {
-            None => "NULL".to_string(),
-            Some(v) => {
-                params.push(v.clone());
-                match engine {
-                    // Postgres won't turn a text parameter into e.g. an integer by itself.
-                    Engine::Postgres => format!("CAST(${} AS {})", first + params.len(), c.data_type),
-                    _ => "?".into(),
-                }
-            }
-        };
-        let set: Vec<String> = self.set.iter().map(|c| format!("{} = {}", quote_for(engine, &c.column), value(c))).collect();
-        let key: Vec<String> = self
-            .key
-            .iter()
-            .map(|c| match c.value {
-                None => format!("{} IS NULL", quote_for(engine, &c.column)),
-                Some(_) => format!("{} = {}", quote_for(engine, &c.column), value(c)),
-            })
-            .collect();
-        let sql = format!("UPDATE {} SET {} WHERE {}", relation(engine, table), set.join(", "), key.join(" AND "));
-        (sql, params)
+/// Writes values into a statement: as placeholders collecting `params`, or as literals for a preview.
+struct Binder {
+    engine: Engine,
+    literal: bool,
+    params: Vec<String>,
+}
+
+impl Binder {
+    fn value(&mut self, data_type: &str, value: &Option<String>) -> String {
+        let Some(v) = value else { return "NULL".into() };
+        if self.literal {
+            return match self.engine {
+                // MySQL also treats backslash as an escape inside strings.
+                Engine::MySql => format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''")),
+                _ => format!("'{}'", v.replace('\'', "''")),
+            };
+        }
+        self.params.push(v.clone());
+        match self.engine {
+            // Postgres won't turn a text parameter into e.g. an integer by itself.
+            Engine::Postgres => format!("CAST(${} AS {data_type})", self.params.len()),
+            _ => "?".into(),
+        }
     }
 
-    /// The statement with values written in, for showing before it runs.
-    pub fn preview(&self, engine: Engine, table: &TableRef) -> String {
-        let literal = |v: &Option<String>| match v {
-            None => "NULL".to_string(),
-            // MySQL also treats backslash as an escape inside strings.
-            Some(v) if engine == Engine::MySql => format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''")),
-            Some(v) => format!("'{}'", v.replace('\'', "''")),
-        };
-        let set: Vec<String> =
-            self.set.iter().map(|c| format!("{} = {}", quote_for(engine, &c.column), literal(&c.value))).collect();
-        let key: Vec<String> = self
-            .key
-            .iter()
+    fn name(&self, column: &str) -> String {
+        if self.engine == Engine::MySql { quote_mysql(column) } else { quote_ident(column) }
+    }
+
+    /// `pk = value AND …`
+    fn key(&mut self, key: &[CellValue]) -> String {
+        key.iter()
             .map(|c| match c.value {
-                None => format!("{} IS NULL", quote_for(engine, &c.column)),
-                Some(_) => format!("{} = {}", quote_for(engine, &c.column), literal(&c.value)),
+                None => format!("{} IS NULL", self.name(&c.column)),
+                Some(_) => format!("{} = {}", self.name(&c.column), self.value(&c.data_type, &c.value)),
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    }
+
+    fn update(&mut self, table: &TableRef, u: &RowUpdate) -> String {
+        let set: Vec<String> =
+            u.set.iter().map(|c| format!("{} = {}", self.name(&c.column), self.value(&c.data_type, &c.value))).collect();
+        let sep = if self.literal { ",\n    " } else { ", " };
+        let nl = if self.literal { "\n" } else { " " };
+        format!("UPDATE {}{nl}SET {}{nl}WHERE {}", relation(self.engine, table), set.join(sep), self.key(&u.key))
+    }
+
+    fn insert(&mut self, table: &TableRef, row: &RowInsert) -> String {
+        let rel = relation(self.engine, table);
+        let nl = if self.literal { "\n" } else { " " };
+        let chosen: Vec<&InsertValue> = row.values.iter().filter(|v| v.value != NewValue::Default).collect();
+        if chosen.is_empty() {
+            return match self.engine {
+                Engine::MySql => format!("INSERT INTO {rel} () VALUES ()"),
+                _ => format!("INSERT INTO {rel} DEFAULT VALUES"),
+            };
+        }
+        let columns: Vec<String> = chosen.iter().map(|v| self.name(&v.column)).collect();
+        let values: Vec<String> = chosen
+            .iter()
+            .map(|v| match &v.value {
+                NewValue::Value(x) => self.value(&v.data_type, x),
+                _ => self.name(&v.column),
             })
             .collect();
-        format!("UPDATE {}\nSET {}\nWHERE {};", relation(engine, table), set.join(",\n    "), key.join(" AND "))
+        match &row.copy_of {
+            Some(key) => format!(
+                "INSERT INTO {rel} ({}){nl}SELECT {}{nl}FROM {rel}{nl}WHERE {}",
+                columns.join(", "),
+                values.join(", "),
+                self.key(key)
+            ),
+            None => format!("INSERT INTO {rel} ({}){nl}VALUES ({})", columns.join(", "), values.join(", ")),
+        }
     }
 }
 
-fn quote_for(engine: Engine, name: &str) -> String {
-    if engine == Engine::MySql { quote_mysql(name) } else { quote_ident(name) }
+/// The statements a save will run, with values written in, for showing first.
+pub fn save_preview(engine: Engine, table: &TableRef, updates: &[RowUpdate], inserts: &[RowInsert]) -> String {
+    let mut b = Binder { engine, literal: true, params: Vec::new() };
+    let mut out: Vec<String> = updates.iter().map(|u| b.update(table, u) + ";").collect();
+    out.extend(inserts.iter().map(|r| b.insert(table, r) + ";"));
+    out.join("\n\n")
 }
 
 /// `table` as table pages read it.
@@ -1139,12 +1207,11 @@ fn relation(engine: Engine, t: &TableRef) -> String {
     }
 }
 
-/// Run every update in one transaction. Each must hit exactly one row, else nothing is saved.
-macro_rules! apply_updates {
-    ($conn:expr, $engine:expr, $table:expr, $updates:expr) => {{
+/// Run every statement in one transaction. Each must hit exactly one row, else nothing is saved.
+macro_rules! apply_statements {
+    ($conn:expr, $statements:expr) => {{
         let mut tx = $conn.begin().await?;
-        for u in $updates {
-            let (sql, params) = u.sql($engine, $table, 0);
+        for (sql, params, what) in $statements {
             let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
             for p in params {
                 query = query.bind(p);
@@ -1152,11 +1219,8 @@ macro_rules! apply_updates {
             let hit = query.execute(&mut *tx).await?.rows_affected();
             // sqlx asks MySQL for matched rows (CLIENT_FOUND_ROWS), so an unchanged value still counts.
             if hit != 1 {
-                let key: Vec<String> =
-                    u.key.iter().map(|k| format!("{} = {}", k.column, k.value.as_deref().unwrap_or("NULL"))).collect();
                 return Err(sqlx::Error::Protocol(format!(
-                    "Expected to update 1 row where {}, but {hit} matched. Nothing was saved.",
-                    key.join(", ")
+                    "Expected to {what}, but {hit} rows matched. Nothing was saved."
                 )));
             }
         }
@@ -1167,22 +1231,53 @@ macro_rules! apply_updates {
 
 impl Pool {
     /// Save row edits to `table` in one transaction.
+    #[cfg(test)]
     pub async fn update_rows(&self, table: &TableRef, updates: &[RowUpdate]) -> Result<(), String> {
-        self.update_inner(table, updates).await.map_err(|e| e.to_string())
+        self.save_rows(table, updates, &[]).await
     }
 
-    async fn update_inner(&self, table: &TableRef, updates: &[RowUpdate]) -> Result<(), sqlx::Error> {
-        match self {
+    /// Run `updates` then `inserts` against `table` in one transaction.
+    pub async fn save_rows(&self, table: &TableRef, updates: &[RowUpdate], inserts: &[RowInsert]) -> Result<(), String> {
+        let engine = match self {
+            Self::Postgres(_) => Engine::Postgres,
+            Self::MySql(_) => Engine::MySql,
+            Self::Sqlite(_) => Engine::Sqlite,
+        };
+        let describe = |key: &[CellValue]| {
+            key.iter().map(|k| format!("{} = {}", k.column, k.value.as_deref().unwrap_or("NULL"))).collect::<Vec<_>>().join(", ")
+        };
+        // (sql, params, what it should do) per statement.
+        let mut statements: Vec<(String, Vec<String>, String)> = Vec::new();
+        for u in updates {
+            let mut b = Binder { engine, literal: false, params: Vec::new() };
+            let sql = b.update(table, u);
+            statements.push((sql, b.params, format!("update 1 row where {}", describe(&u.key))));
+        }
+        for r in inserts {
+            let mut b = Binder { engine, literal: false, params: Vec::new() };
+            let sql = b.insert(table, r);
+            let what = match &r.copy_of {
+                Some(key) => format!("copy 1 row where {}", describe(key)),
+                None => "insert 1 row".into(),
+            };
+            statements.push((sql, b.params, what));
+        }
+        let result = match self {
             Self::Postgres(p) => {
                 let opts = (*p.connect_options()).clone().database(&table.database);
-                let mut conn = PgConnection::connect_with(&opts).await?;
-                let result = apply_updates!(conn, Engine::Postgres, table, updates);
-                let _ = conn.close().await;
-                result
+                match PgConnection::connect_with(&opts).await {
+                    Ok(mut conn) => {
+                        let result = async { apply_statements!(conn, statements) }.await;
+                        let _ = conn.close().await;
+                        result
+                    }
+                    Err(e) => Err(e),
+                }
             }
-            Self::MySql(p) => apply_updates!(p, Engine::MySql, table, updates),
-            Self::Sqlite(p) => apply_updates!(p, Engine::Sqlite, table, updates),
-        }
+            Self::MySql(p) => async { apply_statements!(p, statements) }.await,
+            Self::Sqlite(p) => async { apply_statements!(p, statements) }.await,
+        };
+        result.map_err(|e| e.to_string())
     }
 }
 
@@ -1676,7 +1771,7 @@ mod tests {
             update("2", vec![cell("note", Some("new"))]),
         ];
         assert_eq!(
-            edits[0].preview(Engine::Sqlite, &table),
+            save_preview(Engine::Sqlite, &table, &edits[..1], &[]),
             "UPDATE \"main\".\"t\"\nSET \"name\" = 'it''s',\n    \"note\" = NULL\nWHERE \"id\" = '1';"
         );
         pool.update_rows(&table, &edits).await.unwrap();
@@ -1689,6 +1784,40 @@ mod tests {
         assert!(err.contains("Nothing was saved"), "{err}");
         let rows = pool.run("main", "select name from t where id = 1").await.unwrap().rows;
         assert_eq!(rows[0][0].as_deref(), Some("it's"));
+
+        // New rows: one blank (all defaults), one typed, one copied with an override.
+        let ins = |values: Vec<(&str, NewValue)>, copy_of: Option<&str>| RowInsert {
+            values: values
+                .into_iter()
+                .map(|(c, v)| InsertValue { column: c.into(), data_type: "TEXT".into(), value: v })
+                .collect(),
+            copy_of: copy_of.map(|id| vec![cell("id", Some(id))]),
+        };
+        let rows = [
+            ins(vec![("id", NewValue::Default), ("name", NewValue::Default), ("note", NewValue::Default)], None),
+            ins(vec![("id", NewValue::Value(Some("10".into()))), ("name", NewValue::Value(Some("ten".into()))), ("note", NewValue::Default)], None),
+            ins(vec![("id", NewValue::Default), ("name", NewValue::Copy), ("note", NewValue::Value(Some("copied".into())))], Some("1")),
+        ];
+        assert_eq!(
+            save_preview(Engine::Sqlite, &table, &[], &rows[2..]),
+            "INSERT INTO \"main\".\"t\" (\"name\", \"note\")\nSELECT \"name\", 'copied'\nFROM \"main\".\"t\"\nWHERE \"id\" = '1';"
+        );
+        pool.save_rows(&table, &[], &rows).await.unwrap();
+        let out = pool.run("main", "select id, name, note from t where id > 2 order by id").await.unwrap().rows;
+        assert_eq!(
+            out,
+            vec![
+                vec![Some("3".into()), None, None],
+                vec![Some("10".into()), Some("ten".into()), None],
+                vec![Some("11".into()), Some("it's".into()), Some("copied".into())],
+            ]
+        );
+        // Copying a row that's gone saves nothing, updates included.
+        let gone = [ins(vec![("name", NewValue::Copy)], Some("99"))];
+        let upd = [update("2", vec![cell("name", Some("never"))])];
+        assert!(pool.save_rows(&table, &upd, &gone).await.is_err());
+        let out = pool.run("main", "select name from t where id = 2").await.unwrap().rows;
+        assert_eq!(out[0][0].as_deref(), Some("b"));
 
         assert!(editable("text", Some("short")));
         assert!(!editable("text", Some(&"x".repeat(CELL_LIMIT as usize))), "may be cut off");
@@ -1854,6 +1983,19 @@ mod tests {
             assert_eq!(out.rows[0][0].as_deref(), Some("seven"));
             let bad = RowUpdate { key: vec![cell("id", "integer", "7")], set: vec![cell("id", "integer", "x")] };
             assert!(pool.update_rows(&users_ref, &[bad]).await.is_err());
+            // Copy row 7 (key from its serial default), plus a blank row of defaults.
+            let copy = RowInsert {
+                values: vec![
+                    InsertValue { column: "id".into(), data_type: "integer".into(), value: NewValue::Default },
+                    InsertValue { column: "name".into(), data_type: "text".into(), value: NewValue::Copy },
+                ],
+                copy_of: Some(vec![cell("id", "integer", "7")]),
+            };
+            let blank = RowInsert { values: vec![], copy_of: None };
+            pool.save_rows(&users_ref, &[], &[copy, blank]).await.unwrap();
+            let out = pool.run("postgres", "select name from users order by id desc limit 2").await.unwrap();
+            assert_eq!(out.rows, vec![vec![None], vec![Some("seven".into())]]);
+            pool.run("postgres", "delete from users where id > 1000").await.unwrap();
             let desc = Sort { column: "id".into(), descending: true };
             let sorted = pool.page(&users.table_ref("postgres"), 0, &[], Some(&desc)).await.unwrap();
             assert_eq!(sorted.rows[0][0].as_deref(), Some("1000"));
@@ -1907,6 +2049,18 @@ mod tests {
             pool.update_rows(&users.table_ref("shop"), &[edit]).await.unwrap();
             let gone = RowUpdate { key: vec![cell("id", "99")], set: vec![cell("name", "x")] };
             assert!(pool.update_rows(&users.table_ref("shop"), &[gone]).await.is_err());
+            let copy = RowInsert {
+                values: vec![
+                    InsertValue { column: "id".into(), data_type: String::new(), value: NewValue::Default },
+                    InsertValue { column: "name".into(), data_type: String::new(), value: NewValue::Copy },
+                ],
+                copy_of: Some(vec![cell("id", "1")]),
+            };
+            let blank = RowInsert { values: vec![], copy_of: None };
+            pool.save_rows(&users.table_ref("shop"), &[], &[copy, blank]).await.unwrap();
+            let out = pool.run("shop", "select name from users order by id desc limit 2").await.unwrap();
+            assert_eq!(out.rows, vec![vec![None], vec![Some("a".into())]]);
+            pool.run("shop", "delete from users where id > 3").await.unwrap();
             let desc = Sort { column: "name".into(), descending: true };
             let sorted = pool.page(&users.table_ref("shop"), 0, &[], Some(&desc)).await.unwrap();
             assert_eq!(sorted.rows[0][1].as_deref(), Some("c"));

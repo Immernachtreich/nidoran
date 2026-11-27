@@ -16,6 +16,7 @@ use dioxus_free_icons::{
 use crate::{
     app::{AppState, Collapse, SearchBox},
     db::{DbObject, ObjectKind, TableRef},
+    saved::SavedQueries,
     sql,
     store::Pin,
 };
@@ -180,6 +181,7 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                         value: query,
                         placeholder: "Search tables, views…  (Ctrl+F)",
                     }
+                    SavedQueries { conn, database: db.clone(), filter: q.clone() }
                     match groups {
                         None => rsx! {
                             Loading { text: "Loading objects…" }

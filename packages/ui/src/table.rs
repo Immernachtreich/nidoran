@@ -11,7 +11,7 @@ use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
         LdBraces, LdArrowDown, LdArrowUp, LdChevronDown, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
-        LdPanelLeftClose, LdPanelLeftOpen, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX,
+        LdPanelLeftClose, LdPanelLeftOpen, LdCopyPlus, LdPlus, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX,
     },
     Icon,
 };
@@ -20,7 +20,8 @@ use crate::{
     app::{AppState, SearchBox, Session},
     db::{editable, parse_filter, Column, Filter, Sort, TableRef, FILTER_HELP},
     json::{looks_like_json, JsonCell, JsonDoc},
-    rowedit::{find, record, updates, CellEdit, CellEditor, RowKey, SaveDialog, SaveState},
+    db::NewValue,
+    rowedit::{copy_row, find, inserts, record, updates, CellEdit, CellEditor, NewRow, RowKey, SaveDialog, SaveState},
     sql,
 };
 
@@ -45,6 +46,10 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
     let mut edits = use_signal(Vec::<CellEdit>::new);
     let mut editing = use_signal(|| None::<(usize, usize)>);
     let mut saving = use_signal(|| None::<SaveState>);
+    // Rows added or copied in the grid, not yet inserted; the new-row cell being edited (row id, column).
+    let mut new_rows = use_signal(Vec::<NewRow>::new);
+    let mut editing_new = use_signal(|| None::<(u64, usize)>);
+    let next_new = use_signal(|| 1u64);
 
     // Fetch the first page (append = false) or the next one (append = true).
     // Held in a signal so `load` captures only Copy handles and can be reused freely.
@@ -159,25 +164,73 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
         .map(|r| pk_index.as_ref().map(|idx| idx.iter().map(|&j| r.get(j).cloned().flatten()).collect()))
         .collect();
     let pending = edits.read().clone();
+    let added = new_rows.read().clone();
+    let change_count = pending.len() + added.len();
     let read_only = primary_key.read().is_some() && pk_index.is_none();
+
+    // Grid order: new rows without a visible anchor on top, copies right below their source.
+    enum Line {
+        Loaded(usize),
+        New(usize),
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    let on_screen = |anchor: &Option<RowKey>| anchor.as_ref().is_some_and(|a| keys.iter().any(|k| k.as_ref() == Some(a)));
+    lines.extend(added.iter().enumerate().filter(|(_, r)| !on_screen(&r.anchor)).map(|(n, _)| Line::New(n)));
+    for (i, key) in keys.iter().enumerate() {
+        lines.push(Line::Loaded(i));
+        if let Some(key) = key {
+            lines.extend(
+                added.iter().enumerate().filter(|(_, r)| r.anchor.as_ref() == Some(key)).map(|(n, _)| Line::New(n)),
+            );
+        }
+    }
+
+    // Primary key of loaded row `i`, read fresh so `copy` stays Copy.
+    let keys_of = move |i: usize| -> Option<Option<RowKey>> {
+        let pk = primary_key.peek().clone().flatten()?;
+        let cols = columns.peek();
+        let idx: Option<Vec<usize>> = pk.iter().map(|n| cols.iter().position(|c| &c.name == n)).collect();
+        let row = rows.peek().get(i).cloned()?;
+        Some(idx.map(|idx| idx.iter().map(|&j| row.get(j).cloned().flatten()).collect()))
+    };
+    let add_row = move || {
+        let (mut new_rows, mut next_new) = (new_rows, next_new);
+        let id = next_new();
+        next_new += 1;
+        let values = vec![NewValue::Default; columns.peek().len()];
+        new_rows.write().push(NewRow { id, anchor: None, copy_of: None, values, copied: Vec::new() });
+        let _ = document::eval(&format!(
+            "document.getElementById('grid-{grid_id}')?.closest('.grid-wrap')?.scrollTo({{top: 0}})"
+        ));
+    };
+    let copy = move |i: usize| {
+        let (mut new_rows, mut next_new) = (new_rows, next_new);
+        let (Some(Some(key)), Some(pk)) = (keys_of(i), primary_key.peek().clone().flatten()) else { return };
+        let Some(row) = rows.peek().get(i).cloned() else { return };
+        let id = next_new();
+        next_new += 1;
+        new_rows.write().push(copy_row(id, key, &row, &edits.peek(), &pk, &columns.peek()));
+    };
 
     let open_save = move || {
         let mut saving = saving;
-        if !edits.peek().is_empty() {
+        if !edits.peek().is_empty() || !new_rows.peek().is_empty() {
             saving.set(Some(SaveState::default()));
         }
     };
     let save = move || {
-        let (mut saving, mut edits) = (saving, edits);
-        let Some(pk) = primary_key.peek().clone().flatten() else { return };
+        let (mut saving, mut edits, mut new_rows) = (saving, edits, new_rows);
+        let pk = primary_key.peek().clone().flatten();
         let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
-        let ups = updates(&edits.peek(), &pk, &columns.peek());
+        let ups = updates(&edits.peek(), pk.as_deref().unwrap_or_default(), &columns.peek());
+        let ins = inserts(&new_rows.peek(), pk.as_deref(), &columns.peek());
         let table = source.peek().clone();
         saving.set(Some(SaveState { running: true, error: None }));
         spawn(async move {
-            match pool.update_rows(&table, &ups).await {
+            match pool.save_rows(&table, &ups, &ins).await {
                 Ok(()) => {
                     edits.set(Vec::new());
+                    new_rows.set(Vec::new());
                     saving.set(None);
                     load(false);
                 }
@@ -197,6 +250,76 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
         }
     });
 
+    // Unsaved edits mark the tab, so closing it asks first.
+    use_effect(move || state.set_dirty(id, !edits.read().is_empty() || !new_rows.read().is_empty()));
+
+    // A row added in the grid: every cell editable, DEFAULT until given a value.
+    let render_new = |n: usize| -> Element {
+        let Some(row) = added.get(n).cloned() else { return rsx! {} };
+        let rid = row.id;
+        let cols = columns.read().clone();
+        rsx! {
+            tr { key: "n{rid}", class: "new-row",
+                td {
+                    class: "rownum new-mark",
+                    title: if row.copy_of.is_some() { "Copied row, not saved yet" } else { "New row, not saved yet" },
+                    button {
+                        class: "icon-btn",
+                        title: "Remove this new row",
+                        onclick: move |_| new_rows.write().retain(|r| r.id != rid),
+                        Icon { icon: LdX }
+                    }
+                }
+                for (ci , col) in cols.iter().enumerate() {
+                    if shown.get(ci).copied().unwrap_or(true) {
+                        if editing_new() == Some((rid, ci)) {
+                            td { class: "editing",
+                                CellEditor {
+                                    initial: row.text(ci),
+                                    on_commit: move |v: Option<String>| {
+                                        if let Some(r) = new_rows.write().iter_mut().find(|r| r.id == rid) {
+                                            r.values[ci] = NewValue::Value(v);
+                                        }
+                                        editing_new.set(None);
+                                    },
+                                    on_cancel: move |_| editing_new.set(None),
+                                    on_default: move |_| {
+                                        if let Some(r) = new_rows.write().iter_mut().find(|r| r.id == rid) {
+                                            r.values[ci] = NewValue::Default;
+                                        }
+                                        editing_new.set(None);
+                                    },
+                                }
+                            }
+                        } else {
+                            td {
+                                class: match row.values.get(ci) {
+                                    Some(NewValue::Default) | None => "default-cell",
+                                    Some(NewValue::Value(None)) => "null edited-cell",
+                                    Some(NewValue::Value(Some(_))) => "edited-cell",
+                                    Some(NewValue::Copy) if row.text(ci).is_none() => "null",
+                                    Some(NewValue::Copy) => "",
+                                },
+                                title: "{col.name}",
+                                tabindex: "0",
+                                ondoubleclick: move |_| editing_new.set(Some((rid, ci))),
+                                onkeydown: move |e: KeyboardEvent| {
+                                    if e.key() == Key::Enter {
+                                        editing_new.set(Some((rid, ci)));
+                                    }
+                                },
+                                match row.values.get(ci) {
+                                    Some(NewValue::Default) | None => "DEFAULT".to_string(),
+                                    _ => row.text(ci).unwrap_or_else(|| "NULL".into()),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
     // One grid cell: the edited value if any, an input while editing, JSON viewer for JSON.
     let render_cell = |i: usize, ci: usize, loaded: &Option<String>| -> Element {
         let key = keys.get(i).cloned().flatten();
@@ -211,6 +334,15 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
         );
         if editing() == Some((i, ci)) && can_edit {
             let (key, loaded, name) = (key.clone().unwrap_or_default(), loaded.clone(), column.name.clone());
+            // Put focus back on the cell afterwards, so arrow keys carry on from it.
+            // nth-child counts the row-number cell and skips hidden columns.
+            let place = shown[..ci].iter().filter(|s| **s).count() + 2;
+            let refocus = move || {
+                let _ = document::eval(&format!(
+                    "setTimeout(() => document.querySelector('#grid-{grid_id} tbody tr:nth-child({}) > td:nth-child({place})')?.focus(), 0)",
+                    i + 1
+                ));
+            };
             return rsx! {
                 td { class: "{class} editing",
                     CellEditor {
@@ -218,8 +350,12 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                         on_commit: move |new: Option<String>| {
                             record(&mut edits.write(), key.clone(), &name, loaded.clone(), new);
                             editing.set(None);
+                            refocus();
                         },
-                        on_cancel: move |_| editing.set(None),
+                        on_cancel: move |_| {
+                            editing.set(None);
+                            refocus();
+                        },
                     }
                 }
             };
@@ -290,15 +426,27 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                 }
                 span { class: "muted num", "{summary}" }
                 if read_only {
-                    span { class: "tag", title: "Rows can only be edited in tables with a primary key", "Read-only" }
+                    span {
+                        class: "tag",
+                        title: "Existing rows can only be edited or copied in tables with a primary key",
+                        "Read-only rows"
+                    }
                 }
-                if !pending.is_empty() {
+                button {
+                    class: "btn",
+                    title: "Add a new row (saved only when you save)",
+                    disabled: columns.read().is_empty(),
+                    onclick: move |_| add_row(),
+                    Icon { icon: LdPlus }
+                    "Add row"
+                }
+                if change_count > 0 {
                     button {
                         class: "btn btn-primary",
                         title: "Review and save changes (Ctrl+S)",
                         onclick: move |_| open_save(),
                         Icon { icon: LdSave }
-                        "Save {pending.len()}"
+                        "Save {change_count}"
                     }
                 }
                 button {
@@ -344,7 +492,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                         on_focus: focus_column,
                     }
                     div { class: "grid-wrap",
-                        table { class: "grid",
+                        table { class: "grid", id: "grid-{grid_id}",
                             thead {
                                 tr {
                                     th { class: "rownum",
@@ -439,16 +587,31 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                                 }
                             }
                             tbody {
-                                for (i, row) in rows.read().iter().enumerate() {
-                                    tr {
-                                        key: "{i}",
-                                        class: if keys.get(i).cloned().flatten().is_some_and(|k| pending.iter().any(|e| e.key == k)) { "edited" },
-                                        td { class: "rownum", "{i + 1}" }
-                                        for (ci, cell) in row.iter().enumerate() {
-                                            if shown.get(ci).copied().unwrap_or(true) {
-                                                {render_cell(i, ci, cell)}
+                                for line in lines {
+                                    match line {
+                                        Line::New(n) => render_new(n),
+                                        Line::Loaded(i) => rsx! {
+                                            tr {
+                                                key: "{i}",
+                                                class: if keys.get(i).cloned().flatten().is_some_and(|k| pending.iter().any(|e| e.key == k)) { "edited" },
+                                                td { class: "rownum",
+                                                    span { class: "rownum-n", "{i + 1}" }
+                                                    if keys.get(i).cloned().flatten().is_some() {
+                                                        button {
+                                                            class: "icon-btn copy-row",
+                                                            title: "Copy this row below (saved only when you save)",
+                                                            onclick: move |_| copy(i),
+                                                            Icon { icon: LdCopyPlus }
+                                                        }
+                                                    }
+                                                }
+                                                for (ci , cell) in rows.read().get(i).cloned().unwrap_or_default().iter().enumerate() {
+                                                    if shown.get(ci).copied().unwrap_or(true) {
+                                                        {render_cell(i, ci, cell)}
+                                                    }
+                                                }
                                             }
-                                        }
+                                        },
                                     }
                                 }
                             }
@@ -480,16 +643,18 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                     "Loading rows…"
                 }
             }
-            if let (Some(st), Some(engine), Some(pk)) = (saving(), engine, pk.clone()) {
+            if let (Some(st), Some(engine)) = (saving(), engine) {
                 SaveDialog {
                     engine,
                     table: table.clone(),
-                    updates: updates(&pending, &pk, &columns.read()),
+                    updates: updates(&pending, pk.as_deref().unwrap_or_default(), &columns.read()),
+                    inserts: inserts(&added, pk.as_deref(), &columns.read()),
                     state: st,
                     on_save: move |_| save(),
                     on_cancel: move |_| saving.set(None),
                     on_undo: move |_| {
                         edits.set(Vec::new());
+                        new_rows.set(Vec::new());
                         saving.set(None);
                     },
                 }
@@ -854,6 +1019,35 @@ fn Guide() -> Element {
 
 /// Copying from the grid: selecting a cell's text in WebKit runs the selection to the end
 /// of the cell, so the clipboard got trailing newlines. Trim trailing whitespace instead.
+/// Arrow keys move focus between grid cells (installed once for every grid).
+/// Only acts on a focused cell, so arrows inside an editor still move the caret.
+const GRID_NAV: &str = r#"
+if (!window.__nidoranGridNav) {
+  window.__nidoranGridNav = true;
+  document.addEventListener('keydown', (e) => {
+    const td = e.target;
+    if (!(td instanceof HTMLTableCellElement) || !td.closest('.grid tbody')) return;
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const step = { ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [-1, 0], ArrowDown: [1, 0] }[e.key];
+    if (!step) return;
+    const row = td.parentElement;
+    const col = Array.prototype.indexOf.call(row.children, td);
+    let next;
+    if (step[0]) {
+      const r = step[0] < 0 ? row.previousElementSibling : row.nextElementSibling;
+      next = r && r.children[col];
+    } else {
+      next = row.children[col + step[1]];
+      if (next && next.classList.contains('rownum')) next = null;
+    }
+    e.preventDefault();
+    if (!next) return;
+    next.focus({ preventScroll: true });
+    next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
+}
+"#;
+
 const TRIM_GRID_COPY: &str = r#"
 if (!window.__nidoranGridCopy) {
   window.__nidoranGridCopy = true;
@@ -878,6 +1072,7 @@ pub fn TabBar() -> Element {
     let state = use_context::<AppState>();
     use_effect(|| {
         let _ = document::eval(TRIM_GRID_COPY);
+        let _ = document::eval(GRID_NAV);
     });
     let mut active_tab = state.active_tab;
     let sessions = state.sessions.read();

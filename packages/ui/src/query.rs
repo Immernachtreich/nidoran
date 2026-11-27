@@ -1,24 +1,38 @@
-//! SQL query tab: an editor with highlighting, autocomplete and formatting, and a
-//! grid for what the query returns.
+//! SQL query tab: an editor with highlighting, autocomplete, formatting, find/replace and
+//! line numbers, and a grid for what the query returns.
 //!
 //! The editor is a transparent `<textarea>` laid over a highlighted `<pre>` of the same
-//! text. The textarea is owned by the browser (undo, IME, selection keep working); a small
+//! text, plus a second `<pre>` underneath for marks (search matches, brackets, the error
+//! line). The textarea is owned by the browser (undo, IME, selection keep working); a small
 //! script reports its text and caret to Rust and edits it on request.
+//!
+//! Running: Ctrl+Enter runs the selection, else the statement at the caret; Ctrl+Shift+Enter
+//! runs everything. Parameters are asked for, and statements that can lose data are
+//! confirmed, before anything is sent.
 
-use std::time::Instant;
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::atomic::Ordering,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
-use dioxus::prelude::*;
+use dioxus::{core::Task, prelude::*};
 use dioxus_free_icons::{
-    icons::ld_icons::{LdCircleAlert, LdColumns3, LdLoaderCircle, LdPlay, LdSquareTerminal, LdTable, LdWandSparkles},
+    icons::ld_icons::{
+        LdArrowDown, LdArrowUp, LdCaseSensitive, LdCircleAlert, LdColumns3, LdHistory, LdLoaderCircle, LdPlay,
+        LdRefreshCw, LdReplace, LdSave, LdSquare, LdSquareTerminal, LdTable, LdTriangleAlert, LdWandSparkles, LdX,
+    },
     Icon,
 };
 use serde::Deserialize;
 
 use crate::{
     app::AppState,
-    json::{looks_like_json, JsonCell, JsonDoc},
-    db::{QueryOutput, QUERY_ROW_LIMIT},
+    db::{Engine, Pool, QueryOutput, RunError, RunId, QUERY_ROW_LIMIT},
+    results::ResultGrid,
     sql::{self, Completion, ItemKind},
+    store::HistoryEntry,
 };
 
 /// Messages from the editor script.
@@ -29,14 +43,26 @@ enum Msg {
     State { v: String, s: usize, e: usize, edit: bool },
     /// A key pressed while the suggestion list is open.
     Key { k: String },
+    /// Ctrl+Enter: the selection, else the statement at the caret.
     Run,
+    /// Ctrl+Shift+Enter
+    Runall,
     Format,
     /// Ctrl+Space
     Complete,
+    /// Ctrl+F
+    Find,
+    /// Ctrl+H
+    Replace,
+    /// Ctrl+G
+    Goto,
 }
 
-/// Installs `nidoranInsert` (replace a range, keeping undo) once, then wires one editor.
-/// `ID` is replaced with the textarea's id.
+/// Installs the shared helpers once, then wires one editor. `ID` is replaced with the
+/// textarea's id.
+/// - `nidoranInsert`: replace a range, keeping undo.
+/// - `nidoranSelect`: focus, select a range and scroll it into view.
+/// - `nidoranReveal`: scroll an offset's line into view without moving focus.
 const EDITOR_JS: &str = r#"
 window.nidoranInsert ??= (id, from, to, text) => {
   const ta = document.getElementById(id);
@@ -49,24 +75,70 @@ window.nidoranInsert ??= (id, from, to, text) => {
     ta.dispatchEvent(new Event('input'));
   }
 };
+window.nidoranReveal ??= (id, at) => {
+  const ta = document.getElementById(id);
+  if (!ta) return;
+  const editor = ta.closest('.sql-editor');
+  const line = ta.value.slice(0, at).split('\n').length - 1;
+  const lh = parseFloat(getComputedStyle(ta).lineHeight) || 20;
+  const y = 10 + line * lh;
+  if (y < editor.scrollTop || y + lh > editor.scrollTop + editor.clientHeight) {
+    editor.scrollTop = Math.max(0, y - editor.clientHeight / 2);
+  }
+};
+window.nidoranSelect ??= (id, from, to) => {
+  const ta = document.getElementById(id);
+  if (!ta) return;
+  ta.focus();
+  ta.setSelectionRange(from, to);
+  window.nidoranReveal(id, from);
+  // Reported like a caret move.
+  ta.dispatchEvent(new KeyboardEvent('keyup'));
+};
 let ta;
 while (!(ta = document.getElementById(ID))) await new Promise((r) => setTimeout(r, 20));
 const editor = ta.closest('.sql-editor');
 const state = (edit) =>
   dioxus.send({ t: 'state', v: ta.value, s: ta.selectionStart, e: ta.selectionEnd, edit });
+// Ctrl+/: comment out the selected lines with `-- `, or uncomment them if all are.
+const toggleComment = () => {
+  const v = ta.value, s = ta.selectionStart, e = ta.selectionEnd;
+  const from = v.lastIndexOf('\n', s - 1) + 1;
+  let to = v.indexOf('\n', e > s && v[e - 1] === '\n' ? e - 1 : e);
+  if (to < 0) to = v.length;
+  const lines = v.slice(from, to).split('\n');
+  const code = lines.filter((l) => l.trim());
+  const commented = code.length > 0 && code.every((l) => /^\s*--/.test(l));
+  const out = lines
+    .map((l) => (!l.trim() ? l : commented ? l.replace(/^(\s*)-- ?/, '$1') : l.replace(/^(\s*)/, '$1-- ')))
+    .join('\n');
+  window.nidoranInsert(ID, from, to, out);
+  ta.setSelectionRange(from, from + out.length);
+  state(false);
+};
 ta.addEventListener('input', () => state(true));
 ta.addEventListener('mouseup', () => state(false));
 ta.addEventListener('keyup', () => state(false));
 ta.addEventListener('blur', () => dioxus.send({ t: 'key', k: 'Escape' }));
 ta.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
+  const key = e.key.toLowerCase();
   if (mod && e.key === 'Enter') {
     e.preventDefault();
     state(false);
-    dioxus.send({ t: 'run' });
-  } else if (mod && e.shiftKey && e.key.toLowerCase() === 'f') {
+    dioxus.send({ t: e.shiftKey ? 'runall' : 'run' });
+  } else if (mod && e.shiftKey && key === 'f') {
     e.preventDefault();
     dioxus.send({ t: 'format' });
+  } else if (mod && !e.shiftKey && (key === 'f' || key === 'h' || key === 'g')) {
+    // Not the app-wide Ctrl+F (table search): the editor has its own.
+    e.preventDefault();
+    e.stopPropagation();
+    state(false);
+    dioxus.send({ t: key === 'f' ? 'find' : key === 'h' ? 'replace' : 'goto' });
+  } else if (mod && e.key === '/') {
+    e.preventDefault();
+    toggleComment();
   } else if (mod && e.key === ' ') {
     e.preventDefault();
     state(false);
@@ -83,10 +155,99 @@ ta.addEventListener('keydown', (e) => {
 state(false);
 "#;
 
+/// Choices for how long a query may run, in seconds (0: no limit).
+const TIMEOUTS: [(u64, &str); 5] = [(0, "No time limit"), (30, "30 s limit"), (60, "1 min limit"), (300, "5 min limit"), (900, "15 min limit")];
+const DEFAULT_TIMEOUT: u64 = 300;
+/// Search matches marked at most; more are counted but not drawn.
+const MAX_MARKS: usize = 2000;
+
+/// A run waiting on the user.
+#[derive(Clone, PartialEq)]
+enum Pending {
+    /// Values for these parameters are needed first.
+    Params { sql: String, offset: usize, names: Vec<String> },
+    /// These statements can lose data.
+    Confirm { sql: String, offset: usize, reasons: Vec<String> },
+}
+
+fn editor_id(id: u64) -> String {
+    format!("sql-{id}")
+}
+
+fn eval(js: String) {
+    let _ = document::eval(&js);
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Run `sql`, giving up after `limit` seconds (0: never). On timeout the server is asked to
+/// stop the query; waiting for the call to wind down then releases its connection cleanly.
+async fn run_limited(pool: &Pool, database: &str, sql: &str, id: &RunId, limit: u64) -> Result<QueryOutput, RunError> {
+    use futures_util::future::{select, Either};
+    let run = std::pin::pin!(pool.run_query(database, sql, id));
+    if limit == 0 {
+        return run.await;
+    }
+    let timer = std::pin::pin!(tokio::time::sleep(Duration::from_secs(limit)));
+    match select(run, timer).await {
+        Either::Left((out, _)) => out,
+        Either::Right(((), run)) => {
+            let pid = id.load(Ordering::Relaxed);
+            // shortcut: SQLite can't be stopped from outside; the query finishes in the background.
+            if pid != 0 && pool.cancel(pid).await.is_ok() {
+                let _ = run.await;
+            }
+            Err(RunError { message: format!("Timed out after {}", duration_label(limit)), line: None })
+        }
+    }
+}
+
+fn duration_label(secs: u64) -> String {
+    if secs >= 60 && secs.is_multiple_of(60) { format!("{} min", secs / 60) } else { format!("{secs} s") }
+}
+
+/// "3 min ago" for a Unix time.
+fn ago(at: u64) -> String {
+    let secs = now().saturating_sub(at);
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86400 => format!("{} h ago", secs / 3600),
+        _ => format!("{} d ago", secs / 86400),
+    }
+}
+
+/// Split `0..len` at every mark boundary; each piece lists the classes covering it.
+fn mark_segments(len: usize, marks: &[(Range<usize>, &'static str)]) -> Vec<(Range<usize>, String)> {
+    let mut cuts: Vec<usize> = vec![0, len];
+    for (r, _) in marks {
+        cuts.push(r.start.min(len));
+        cuts.push(r.end.min(len));
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.windows(2)
+        .map(|w| {
+            let classes: Vec<&str> =
+                marks.iter().filter(|(r, _)| r.start <= w[0] && w[1] <= r.end && r.start < r.end).map(|(_, c)| *c).collect();
+            (w[0]..w[1], classes.join(" "))
+        })
+        .collect()
+}
+
+/// Byte range of line `line` (0-based) of `text`, without its newline.
+fn line_range(text: &str, line: usize) -> Option<Range<usize>> {
+    let start = if line == 0 { 0 } else { text.match_indices('\n').nth(line - 1)?.0 + 1 };
+    let end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+    Some(start..end)
+}
+
 #[component]
 pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible: bool) -> Element {
     let state = use_context::<AppState>();
-    let editor_id = format!("sql-{id}");
+    let editor = editor_id(id);
     let mut sql = use_signal(|| initial.clone());
     // Selection as byte offsets into `sql`.
     let mut selection = use_signal(|| (initial.len(), initial.len()));
@@ -95,22 +256,57 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     let mut ac_index = use_signal(|| 0usize);
     // Set after inserting a suggestion so the edit it causes doesn't reopen the list.
     let mut ac_suppress = use_signal(|| false);
-    let mut result = use_signal(|| None::<Result<QueryOutput, String>>);
-    let mut elapsed = use_signal(|| 0u128);
-    let running = use_signal(|| false);
-    let db = use_signal(|| database.clone());
 
-    let session = state.sessions.read().get(&conn).map(|s| (s.pool.clone(), s.config.engine, s.config.display_name()));
-    let Some((_, engine, conn_name)) = session.clone() else {
+    let result = use_signal(|| None::<Result<QueryOutput, RunError>>);
+    // Bumped per finished run, so each result gets a fresh grid (sort, filters…).
+    let run_seq = use_signal(|| 0u64);
+    let elapsed = use_signal(|| 0u64);
+    let running = use_signal(|| false);
+    let cancelling = use_signal(|| false);
+    let task = use_signal(|| None::<Task>);
+    let run_id = use_signal(RunId::default);
+    let mut timeout_secs = use_signal(|| DEFAULT_TIMEOUT);
+    // Editor line (0-based) the last error points at; cleared on the next edit.
+    let mut err_line = use_signal(|| None::<usize>);
+    let mut pending = use_signal(|| None::<Pending>);
+    // Parameter values, remembered for the next run of this tab.
+    let mut param_values = use_signal(HashMap::<String, String>::new);
+
+    // The text as last saved (or as opened), to tell whether there are unsaved edits.
+    let baseline = use_signal(|| initial.clone());
+    let mut db = use_signal(|| database.clone());
+    let mut editing_title = use_signal(|| None::<String>);
+    let mut history_open = use_signal(|| false);
+
+    // Find bar: Some(show replace) while open.
+    let mut find = use_signal(|| None::<bool>);
+    let mut find_text = use_signal(String::new);
+    let mut replace_text = use_signal(String::new);
+    let mut match_case = use_signal(|| false);
+    let mut find_index = use_signal(|| 0usize);
+    let mut goto = use_signal(|| None::<String>);
+
+    let session = state.sessions.read().get(&conn).map(|s| (s.config.engine, s.config.display_name()));
+    let Some((engine, conn_name)) = session else {
         return rsx! {};
     };
-    let schema = use_resource(move || async move {
+    let pool = move || state.sessions.peek().get(&conn).map(|s| s.pool.clone());
+    let mut schema = use_resource(move || async move {
         let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone());
         match pool {
             Some(pool) => pool.columns(&db()).await.unwrap_or_default(),
             None => Vec::new(),
         }
     });
+    let databases = use_resource(move || async move {
+        let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone());
+        match pool {
+            Some(pool) => pool.databases().await.unwrap_or_default(),
+            None => Vec::new(),
+        }
+    });
+
+    use_effect(move || state.set_dirty(id, *sql.read() != *baseline.read()));
 
     let completion: Option<Completion> = if ac_open() {
         let (start, end) = selection();
@@ -122,130 +318,245 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
         None
     };
 
-    let run = move || {
-        // Rebound so the closure stays Fn (and Copy).
-        let mut running = running;
+    // Replace a byte range of the editor text (undoable).
+    let insert = move |from: usize, to: usize, text: String| {
+        let current = sql.peek().clone();
+        let (from, to) = (sql::byte_to_utf16(&current, from), sql::byte_to_utf16(&current, to));
+        eval(format!(
+            "window.nidoranInsert({:?}, {from}, {to}, {})",
+            editor_id(id),
+            serde_json::to_string(&text).unwrap_or_default()
+        ));
+    };
+    // Focus the editor and select a byte range.
+    let select = move |from: usize, to: usize| {
+        let current = sql.peek().clone();
+        let (from, to) = (sql::byte_to_utf16(&current, from), sql::byte_to_utf16(&current, to));
+        eval(format!("window.nidoranSelect({:?}, {from}, {to})", editor_id(id)));
+    };
+    let reveal = move |at: usize| {
+        let at = sql::byte_to_utf16(&sql.peek(), at);
+        eval(format!("window.nidoranReveal({:?}, {at})", editor_id(id)));
+    };
+    let goto_line = move |line: usize| {
+        let text = sql.peek().clone();
+        if let Some(r) = line_range(&text, line) {
+            select(r.start, r.start);
+        }
+    };
+
+    // Send `text` (found at byte `offset` of the editor) to the server.
+    let execute = move |text: String, offset: usize| {
+        let (mut running, mut cancelling, mut result, mut elapsed, mut err_line, mut task, mut run_id, mut run_seq) =
+            (running, cancelling, result, elapsed, err_line, task, run_id, run_seq);
+        let Some(pool) = pool() else { return };
+        let database = db.peek().clone();
+        let cell = RunId::default();
+        run_id.set(cell.clone());
+        running.set(true);
+        cancelling.set(false);
+        err_line.set(None);
+        let limit = *timeout_secs.peek();
+        let line_base = sql.peek().get(..offset).map_or(0, |s| s.matches('\n').count());
+        let handle = spawn(async move {
+            let started = Instant::now();
+            let out = run_limited(&pool, &database, &text, &cell, limit).await;
+            let millis = started.elapsed().as_millis() as u64;
+            elapsed.set(millis);
+            running.set(false);
+            cancelling.set(false);
+            task.set(None);
+            match &out {
+                Err(e) => err_line.set(e.line.map(|l| l + line_base)),
+                Ok(_) if sql::changes_schema(&text) => schema.restart(),
+                Ok(_) => {}
+            }
+            let error = out.as_ref().err().map(|e| e.message.clone());
+            state.update(|d| d.push_history(HistoryEntry { conn, database, sql: text, at: now(), millis, error }));
+            *run_seq.write() += 1;
+            result.set(Some(out));
+        });
+        task.set(Some(handle));
+    };
+    // Ask before statements that can lose data.
+    let check = move |text: String, offset: usize| {
+        let reasons = sql::risky(&text);
+        if reasons.is_empty() {
+            execute(text, offset);
+        } else {
+            let mut pending = pending;
+            pending.set(Some(Pending::Confirm { sql: text, offset, reasons }));
+        }
+    };
+    // Pick what to run: the selection, the statement at the caret, or (`all`) everything.
+    let run = move |all: bool| {
         if running() {
             return;
         }
-        let (start, end) = selection();
-        let text = sql.read().clone();
-        // Run just the selection when there is one.
-        let chosen = if start < end { text[start..end].to_string() } else { text };
+        let text = sql.peek().clone();
+        let (start, end) = *selection.peek();
+        let (chosen, offset) = if start < end {
+            (text[start..end].to_string(), start)
+        } else if all {
+            (text.clone(), 0)
+        } else {
+            match sql::statement_at(&text, end) {
+                Some(r) => (text[r.clone()].to_string(), r.start),
+                None => return,
+            }
+        };
         if chosen.trim().is_empty() {
             return;
         }
-        let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
-        running.set(true);
-        let db = db();
-        spawn(async move {
-            let started = Instant::now();
-            let out = pool.run(&db, &chosen).await;
-            elapsed.set(started.elapsed().as_millis());
-            result.set(Some(out));
-            running.set(false);
-        });
+        let names = sql::params(&chosen, engine);
+        if names.is_empty() {
+            check(chosen, offset);
+        } else {
+            let mut pending = pending;
+            pending.set(Some(Pending::Params { sql: chosen, offset, names }));
+        }
     };
-
-    let insert = {
-        let editor_id = editor_id.clone();
-        move |from: usize, to: usize, text: String| {
-            let current = sql.peek().clone();
-            let (from, to) = (sql::byte_to_utf16(&current, from), sql::byte_to_utf16(&current, to));
-            let call = format!(
-                "window.nidoranInsert({editor_id:?}, {from}, {to}, {})",
-                serde_json::to_string(&text).unwrap_or_default()
-            );
-            let _ = document::eval(&call);
+    let cancel = move || {
+        let mut cancelling = cancelling;
+        let Some(pool) = pool() else { return };
+        let pid = run_id.peek().load(Ordering::Relaxed);
+        let stop_waiting = move |message: String| {
+            let (mut running, mut cancelling, mut task, mut result) = (running, cancelling, task, result);
+            if let Some(t) = task.write().take() {
+                t.cancel();
+            }
+            running.set(false);
+            cancelling.set(false);
+            result.set(Some(Err(RunError { message, line: None })));
+        };
+        if engine != Engine::Sqlite && pid != 0 {
+            // The run then ends with the server's "cancelled" error.
+            cancelling.set(true);
+            spawn(async move {
+                if let Err(e) = pool.cancel(pid).await {
+                    stop_waiting(format!("Couldn't cancel on the server ({e}); stopped waiting for it"));
+                }
+            });
+        } else {
+            stop_waiting("Cancelled. SQLite may still finish the query in the background.".into());
         }
     };
 
-    // Accept suggestion `index` of the list computed from the current text.
-    // Suggestions for the current text and caret, as the list shows them.
+    let title = state.tabs.read().iter().find(|t| t.id == id).map(|t| t.table.display.clone()).unwrap_or_default();
+    let save = move || {
+        let mut baseline = baseline;
+        let text = sql.peek().clone();
+        let mut tabs = state.tabs;
+        let (saved, name) = tabs.peek().iter().find(|t| t.id == id).map(|t| (t.saved, t.table.display.clone())).unwrap_or_default();
+        let mut new_id = 0;
+        state.update(|d| new_id = d.save_query(saved, conn, &db.peek(), &name, &text));
+        if let Some(t) = tabs.write().iter_mut().find(|t| t.id == id) {
+            t.saved = Some(new_id);
+        }
+        baseline.set(text);
+    };
+
+    // Ctrl+S (sent by the app-wide shortcut script) saves the active query tab.
+    let mut seen = use_signal(|| *state.save_request.peek());
+    use_effect(move || {
+        let n = (state.save_request)();
+        if n != *seen.peek() {
+            seen.set(n);
+            if *state.active_tab.peek() == Some(id) && !*state.form_open.peek() {
+                save();
+            }
+        }
+    });
+
     let suggestions = move || {
         let (_, cursor) = *selection.peek();
         let tables = schema.peek();
         sql::complete(&sql.peek(), cursor, tables.as_deref().unwrap_or_default(), engine, *ac_force.peek())
     };
-
-    let accept = {
-        let insert = insert.clone();
-        move |index: usize| {
-            let (mut ac_suppress, mut ac_open, mut ac_force) = (ac_suppress, ac_open, ac_force);
-            let cursor = selection.peek().1;
-            let found = suggestions();
-            if let Some(item) = found.as_ref().and_then(|c| c.items.get(index)) {
-                ac_suppress.set(true);
-                insert(found.as_ref().map_or(cursor, |c| c.start), cursor, item.insert.clone());
-            }
-            ac_open.set(false);
-            ac_force.set(false);
+    // Accept suggestion `index` of the list computed from the current text.
+    let accept = move |index: usize| {
+        let (mut ac_suppress, mut ac_open, mut ac_force) = (ac_suppress, ac_open, ac_force);
+        let cursor = selection.peek().1;
+        let found = suggestions();
+        if let Some(item) = found.as_ref().and_then(|c| c.items.get(index)) {
+            ac_suppress.set(true);
+            insert(found.as_ref().map_or(cursor, |c| c.start), cursor, item.insert.clone());
+        }
+        ac_open.set(false);
+        ac_force.set(false);
+    };
+    let format_all = move || {
+        let current = sql.peek().clone();
+        let formatted = sql::format(&current, engine);
+        if formatted != current {
+            insert(0, current.len(), formatted);
         }
     };
-
-    let format_all = {
-        let insert = insert.clone();
-        move || {
-            let current = sql.peek().clone();
-            let formatted = sql::format(&current, engine);
-            if formatted != current {
-                insert(0, current.len(), formatted);
-            }
+    // Open the find bar with the selection (if one line) as the search text.
+    let open_find = move |replace: bool| {
+        let (mut find, mut find_text, mut goto) = (find, find_text, goto);
+        let (s, e) = *selection.peek();
+        let picked = sql.peek().get(s..e).filter(|t| !t.is_empty() && !t.contains('\n')).map(String::from);
+        if let Some(t) = picked {
+            find_text.set(t);
         }
+        goto.set(None);
+        find.set(Some(replace));
+        eval(format!("setTimeout(() => {{ const f = document.getElementById('find-{id}'); f?.focus(); f?.select(); }}, 30)"));
     };
 
-    use_future({
-        let editor_id = editor_id.clone();
-        let accept = accept.clone();
-        let format_all = format_all.clone();
-        move || {
-            let script = EDITOR_JS.replace("ID", &format!("{editor_id:?}"));
-            let accept = accept.clone();
-            let format_all = format_all.clone();
-            async move {
-                let mut eval = document::eval(&script);
-                while let Ok(msg) = eval.recv::<Msg>().await {
-                    match msg {
-                        Msg::State { v, s, e, edit } => {
-                            let range = (sql::utf16_to_byte(&v, s), sql::utf16_to_byte(&v, e));
-                            let changed = *sql.peek() != v;
-                            if !changed && *selection.peek() == range {
-                                continue;
-                            }
-                            if changed {
-                                sql.set(v);
-                            }
-                            selection.set(range);
-                            if edit && !ac_suppress() {
-                                ac_open.set(true);
-                            } else if !edit {
-                                // The caret moved without typing.
-                                ac_open.set(false);
-                                ac_force.set(false);
-                            }
-                            ac_suppress.set(false);
-                            ac_index.set(0);
-                        }
-                        Msg::Key { k } => match k.as_str() {
-                            "ArrowDown" => {
-                                let count = suggestions().map_or(0, |c| c.items.len());
-                                ac_index.set((ac_index() + 1).min(count.saturating_sub(1)));
-                            }
-                            "ArrowUp" => ac_index.set(ac_index().saturating_sub(1)),
-                            "Enter" | "Tab" => accept(ac_index()),
-                            _ => {
-                                ac_open.set(false);
-                                ac_force.set(false);
-                            }
-                        },
-                        Msg::Run => run(),
-                        Msg::Format => format_all(),
-                        Msg::Complete => {
-                            ac_force.set(true);
-                            ac_open.set(true);
-                            ac_index.set(0);
-                        }
+    use_future(move || async move {
+        let script = EDITOR_JS.replace("ID", &format!("{:?}", editor_id(id)));
+        let mut channel = document::eval(&script);
+        while let Ok(msg) = channel.recv::<Msg>().await {
+            match msg {
+                Msg::State { v, s, e, edit } => {
+                    let range = (sql::utf16_to_byte(&v, s), sql::utf16_to_byte(&v, e));
+                    let changed = *sql.peek() != v;
+                    if !changed && *selection.peek() == range {
+                        continue;
                     }
+                    if changed {
+                        sql.set(v);
+                        err_line.set(None);
+                    }
+                    selection.set(range);
+                    if edit && !ac_suppress() {
+                        ac_open.set(true);
+                    } else if !edit {
+                        // The caret moved without typing.
+                        ac_open.set(false);
+                        ac_force.set(false);
+                    }
+                    ac_suppress.set(false);
+                    ac_index.set(0);
+                }
+                Msg::Key { k } => match k.as_str() {
+                    "ArrowDown" => {
+                        let count = suggestions().map_or(0, |c| c.items.len());
+                        ac_index.set((ac_index() + 1).min(count.saturating_sub(1)));
+                    }
+                    "ArrowUp" => ac_index.set(ac_index().saturating_sub(1)),
+                    "Enter" | "Tab" => accept(ac_index()),
+                    _ => {
+                        ac_open.set(false);
+                        ac_force.set(false);
+                    }
+                },
+                Msg::Run => run(false),
+                Msg::Runall => run(true),
+                Msg::Format => format_all(),
+                Msg::Complete => {
+                    ac_force.set(true);
+                    ac_open.set(true);
+                    ac_index.set(0);
+                }
+                Msg::Find => open_find(false),
+                Msg::Replace => open_find(true),
+                Msg::Goto => {
+                    find.set(None);
+                    goto.set(Some(String::new()));
+                    eval(format!("setTimeout(() => document.getElementById('goto-{id}')?.focus(), 30)"));
                 }
             }
         }
@@ -257,7 +568,66 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     let tokens = sql::tokenize(&text);
     // The suggestion list hangs off the start of the word being completed.
     let split = completion.as_ref().map_or(tokens.len(), |c| tokens.partition_point(|t| t.start < c.start));
-    let has_selection = selection().0 < selection().1;
+    let (sel_start, sel_end) = selection();
+    let has_selection = sel_start < sel_end;
+    let statement_count = sql::statements(&text).len();
+
+    // Search matches, and which one is current.
+    let found: Vec<Range<usize>> =
+        if find().is_some() { sql::find_all(&text, &find_text.read(), match_case()) } else { Vec::new() };
+    let current = if found.is_empty() { None } else { Some(find_index().min(found.len() - 1)) };
+    let step = move |forward: bool| {
+        let mut find_index = find_index;
+        let found = sql::find_all(&sql.peek(), &find_text.peek(), *match_case.peek());
+        if found.is_empty() {
+            return;
+        }
+        let i = (*find_index.peek()).min(found.len() - 1);
+        let next = if forward { (i + 1) % found.len() } else { (i + found.len() - 1) % found.len() };
+        find_index.set(next);
+        reveal(found[next].start);
+    };
+    let close_find = move || {
+        let mut find = find;
+        let found = sql::find_all(&sql.peek(), &find_text.peek(), *match_case.peek());
+        find.set(None);
+        match found.get(*find_index.peek()) {
+            Some(m) => select(m.start, m.end),
+            None => eval(format!("document.getElementById({:?})?.focus()", editor_id(id))),
+        }
+    };
+
+    // Marks drawn under the text.
+    let mut marks: Vec<(Range<usize>, &'static str)> = Vec::new();
+    if !has_selection && statement_count > 1 {
+        if let Some(r) = sql::statement_at(&text, sel_end) {
+            marks.push((r, "mk-stmt"));
+        }
+    }
+    for (i, m) in found.iter().enumerate().take(MAX_MARKS) {
+        marks.push((m.clone(), if Some(i) == current { "mk-find cur" } else { "mk-find" }));
+    }
+    if !has_selection {
+        if let Some((a, b)) = sql::bracket_pair(&text, &tokens, sel_end) {
+            marks.push((a..a + 1, "mk-bracket"));
+            marks.push((b..b + 1, "mk-bracket"));
+        }
+    }
+    if let Some(r) = err_line().and_then(|l| line_range(&text, l)) {
+        marks.push((r.start..r.end.max(r.start), "mk-err"));
+    }
+    let segments = mark_segments(text.len(), &marks);
+    let line_count = text.matches('\n').count() + 1;
+
+    let run_label = if has_selection {
+        "Run selection"
+    } else if statement_count > 1 {
+        "Run statement"
+    } else {
+        "Run"
+    };
+    let history: Vec<HistoryEntry> =
+        state.data.read().history.iter().filter(|h| h.conn == conn).take(60).cloned().collect();
 
     rsx! {
         div { class: "table-view query-view", hidden: !visible,
@@ -266,42 +636,333 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                     Icon { icon: LdSquareTerminal }
                 }
                 div { class: "table-title",
-                    h2 { "Query" }
-                    span { class: "muted", "{conn_name} / {database}" }
+                    if let Some(name) = editing_title() {
+                        input {
+                            class: "title-edit",
+                            value: "{name}",
+                            onmounted: move |e| async move {
+                                let _ = e.set_focus(true).await;
+                            },
+                            oninput: move |e| editing_title.set(Some(e.value())),
+                            onkeydown: move |e| match e.key() {
+                                Key::Enter => {
+                                    if let Some(name) = editing_title() {
+                                        state.rename_tab(id, &name);
+                                    }
+                                    editing_title.set(None);
+                                }
+                                Key::Escape => editing_title.set(None),
+                                _ => {}
+                            },
+                            onblur: move |_| {
+                                if let Some(name) = editing_title() {
+                                    state.rename_tab(id, &name);
+                                }
+                                editing_title.set(None);
+                            },
+                        }
+                    } else {
+                        h2 {
+                            class: "renamable",
+                            title: "Click to rename",
+                            onclick: {
+                                let title = title.clone();
+                                move |_| editing_title.set(Some(title.clone()))
+                            },
+                            "{title}"
+                        }
+                    }
+                    span { class: "muted", "{conn_name} /" }
+                    select {
+                        class: "db-picker",
+                        title: "Database the query runs in",
+                        onchange: move |e| {
+                            let value = e.value();
+                            db.set(value.clone());
+                            let mut tabs = state.tabs;
+                            if let Some(t) = tabs.write().iter_mut().find(|t| t.id == id) {
+                                t.table.database = value;
+                            };
+                        },
+                        // The current database first, in case the list is still loading.
+                        option { value: "{db}", selected: true, "{db}" }
+                        for name in databases.read().iter().flatten().filter(|n| **n != db()) {
+                            option { key: "{name}", value: "{name}", "{name}" }
+                        }
+                    }
+                    button {
+                        class: "icon-btn",
+                        title: "Reload tables and columns for autocomplete",
+                        onclick: move |_| schema.restart(),
+                        Icon { icon: LdRefreshCw }
+                    }
                 }
                 span { class: "spacer" }
-                span { class: "muted hint",
-                    "Ctrl+Enter run · Ctrl+Space suggest · Ctrl+Shift+F format"
+                select {
+                    class: "timeout-picker",
+                    title: "Stop a query that runs longer than this",
+                    onchange: move |e| timeout_secs.set(e.value().parse().unwrap_or(DEFAULT_TIMEOUT)),
+                    for (secs, label) in TIMEOUTS {
+                        option { value: "{secs}", selected: timeout_secs() == secs, "{label}" }
+                    }
+                }
+                div { class: "guide",
+                    button {
+                        class: if history_open() { "btn on" } else { "btn" },
+                        title: "Queries run on this connection",
+                        onclick: move |_| history_open.toggle(),
+                        Icon { icon: LdHistory }
+                        "History"
+                    }
+                    if history_open() {
+                        div { class: "guide-backdrop", onclick: move |_| history_open.set(false) }
+                        div {
+                            class: "guide-pop history-pop",
+                            role: "dialog",
+                            aria_label: "Query history",
+                            tabindex: -1,
+                            onmounted: move |e| async move {
+                                let _ = e.set_focus(true).await;
+                            },
+                            onkeydown: move |e| {
+                                if e.key() == Key::Escape {
+                                    history_open.set(false);
+                                }
+                            },
+                            div { class: "guide-head",
+                                span { class: "section-label", "History · click to load into the editor" }
+                            }
+                            if history.is_empty() {
+                                p { class: "empty", "Nothing run on this connection yet" }
+                            }
+                            for (i, h) in history.into_iter().enumerate() {
+                                button {
+                                    key: "{i}",
+                                    class: if h.error.is_some() { "history-item failed" } else { "history-item" },
+                                    title: "{h.sql}",
+                                    onclick: {
+                                        let text = h.sql.clone();
+                                        move |_| {
+                                            history_open.set(false);
+                                            insert(0, sql.peek().len(), text.clone());
+                                        }
+                                    },
+                                    div { class: "history-meta muted num",
+                                        span { "{ago(h.at)}" }
+                                        span { "{h.database}" }
+                                        span { "{h.millis} ms" }
+                                        if let Some(e) = &h.error {
+                                            span { class: "history-err", title: "{e}", "failed" }
+                                        }
+                                    }
+                                    code { "{h.sql.trim()}" }
+                                }
+                            }
+                        }
+                    }
                 }
                 button {
                     class: "btn",
                     title: "Format (Ctrl+Shift+F)",
-                    onclick: {
-                        let format_all = format_all.clone();
-                        move |_| format_all()
-                    },
+                    onclick: move |_| format_all(),
                     Icon { icon: LdWandSparkles }
                     "Format"
                 }
                 button {
-                    class: "btn btn-primary",
-                    title: "Run (Ctrl+Enter)",
-                    disabled: running(),
-                    onclick: move |_| run(),
-                    if running() {
-                        Icon { icon: LdLoaderCircle, class: "spin" }
-                    } else {
-                        Icon { icon: LdPlay }
+                    class: "btn",
+                    title: "Save this query (Ctrl+S)",
+                    disabled: text == *baseline.read() && state.tabs.read().iter().any(|t| t.id == id && t.saved.is_some()),
+                    onclick: move |_| save(),
+                    Icon { icon: LdSave }
+                    "Save"
+                }
+                if running() {
+                    button {
+                        class: "btn btn-danger",
+                        title: "Stop the running query",
+                        disabled: cancelling(),
+                        onclick: move |_| cancel(),
+                        if cancelling() {
+                            Icon { icon: LdLoaderCircle, class: "spin" }
+                            "Cancelling…"
+                        } else {
+                            Icon { icon: LdSquare }
+                            "Cancel"
+                        }
                     }
-                    if has_selection {
-                        "Run selection"
-                    } else {
-                        "Run"
+                } else {
+                    if statement_count > 1 && !has_selection {
+                        button {
+                            class: "btn",
+                            title: "Run every statement (Ctrl+Shift+Enter)",
+                            onclick: move |_| run(true),
+                            Icon { icon: LdPlay }
+                            "Run all"
+                        }
+                    }
+                    button {
+                        class: "btn btn-primary",
+                        title: "Run the selection, else the statement at the caret (Ctrl+Enter)",
+                        onclick: move |_| run(false),
+                        Icon { icon: LdPlay }
+                        "{run_label}"
+                    }
+                }
+            }
+            if let Some(replace) = find() {
+                div { class: "find-bar",
+                    input {
+                        id: "find-{id}",
+                        class: "find-input",
+                        placeholder: "Find",
+                        spellcheck: false,
+                        value: "{find_text}",
+                        oninput: move |e| {
+                            let value = e.value();
+                            // Jump to the first match at or after the caret.
+                            let all = sql::find_all(&sql.peek(), &value, *match_case.peek());
+                            let caret = selection.peek().0;
+                            let first = all.iter().position(|m| m.start >= caret).unwrap_or(0);
+                            find_index.set(first);
+                            if let Some(m) = all.get(first) {
+                                reveal(m.start);
+                            }
+                            find_text.set(value);
+                        },
+                        onkeydown: move |e| match e.key() {
+                            Key::Enter => step(!e.modifiers().shift()),
+                            Key::Escape => close_find(),
+                            _ => {}
+                        },
+                    }
+                    span { class: "muted num find-count",
+                        match current {
+                            Some(i) => format!("{} of {}", i + 1, found.len()),
+                            None if find_text.read().is_empty() => String::new(),
+                            None => "No matches".into(),
+                        }
+                    }
+                    button {
+                        class: if match_case() { "icon-btn on" } else { "icon-btn" },
+                        title: "Match case",
+                        onclick: move |_| match_case.toggle(),
+                        Icon { icon: LdCaseSensitive }
+                    }
+                    button { class: "icon-btn", title: "Previous (Shift+Enter)", onclick: move |_| step(false),
+                        Icon { icon: LdArrowUp }
+                    }
+                    button { class: "icon-btn", title: "Next (Enter)", onclick: move |_| step(true),
+                        Icon { icon: LdArrowDown }
+                    }
+                    button {
+                        class: if replace { "icon-btn on" } else { "icon-btn" },
+                        title: "Replace (Ctrl+H)",
+                        onclick: move |_| find.set(Some(!replace)),
+                        Icon { icon: LdReplace }
+                    }
+                    if replace {
+                        input {
+                            class: "find-input",
+                            placeholder: "Replace with",
+                            spellcheck: false,
+                            value: "{replace_text}",
+                            oninput: move |e| replace_text.set(e.value()),
+                            onkeydown: move |e| {
+                                if e.key() == Key::Escape {
+                                    close_find();
+                                }
+                            },
+                        }
+                        button {
+                            class: "btn btn-small",
+                            disabled: current.is_none(),
+                            onclick: move |_| {
+                                let found = sql::find_all(&sql.peek(), &find_text.peek(), *match_case.peek());
+                                if let Some(m) = found.get(*find_index.peek()) {
+                                    insert(m.start, m.end, replace_text.peek().clone());
+                                    eval(format!("setTimeout(() => document.getElementById('find-{id}')?.focus(), 0)"));
+                                }
+                            },
+                            "Replace"
+                        }
+                        button {
+                            class: "btn btn-small",
+                            disabled: current.is_none(),
+                            onclick: move |_| {
+                                let text = sql.peek().clone();
+                                let found = sql::find_all(&text, &find_text.peek(), *match_case.peek());
+                                let with = replace_text.peek().clone();
+                                let mut out = String::with_capacity(text.len());
+                                let mut last = 0;
+                                for m in &found {
+                                    out.push_str(&text[last..m.start]);
+                                    out.push_str(&with);
+                                    last = m.end;
+                                }
+                                out.push_str(&text[last..]);
+                                insert(0, text.len(), out);
+                            },
+                            "Replace all"
+                        }
+                    }
+                    span { class: "spacer" }
+                    button { class: "icon-btn", title: "Close (Esc)", onclick: move |_| close_find(),
+                        Icon { icon: LdX }
+                    }
+                }
+            }
+            if let Some(line) = goto() {
+                div { class: "find-bar",
+                    span { class: "muted", "Go to line" }
+                    input {
+                        id: "goto-{id}",
+                        class: "find-input goto-input",
+                        r#type: "number",
+                        min: "1",
+                        max: "{line_count}",
+                        value: "{line}",
+                        oninput: move |e| goto.set(Some(e.value())),
+                        onkeydown: move |e| match e.key() {
+                            Key::Enter => {
+                                let n = goto().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1);
+                                goto.set(None);
+                                goto_line(n.clamp(1, line_count) - 1);
+                            }
+                            Key::Escape => {
+                                goto.set(None);
+                                eval(format!("document.getElementById({:?})?.focus()", editor_id(id)));
+                            }
+                            _ => {}
+                        },
+                    }
+                    span { class: "muted", "of {line_count}" }
+                    span { class: "spacer" }
+                    button { class: "icon-btn", title: "Close (Esc)", onclick: move |_| goto.set(None),
+                        Icon { icon: LdX }
                     }
                 }
             }
             div { class: "sql-editor",
                 div { class: "sql-stack",
+                    div { class: "sql-gutter", aria_hidden: "true",
+                        for n in 0..line_count {
+                            div {
+                                key: "{n}",
+                                class: if err_line() == Some(n) { "gl err" } else { "gl" },
+                                "{n + 1}"
+                            }
+                        }
+                    }
+                    pre { class: "sql-marks", aria_hidden: "true",
+                        for (r , class) in segments {
+                            if class.is_empty() {
+                                "{&text[r.start..r.end]}"
+                            } else {
+                                span { class, "{&text[r.start..r.end]}" }
+                            }
+                        }
+                        "\n "
+                    }
                     pre { class: "sql-highlight", aria_hidden: "true",
                         for t in tokens[..split].iter() {
                             span { class: t.kind.class(), "{&text[t.start..t.end]}" }
@@ -311,10 +972,7 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                                 Popup {
                                     completion: completion.clone(),
                                     selected,
-                                    on_pick: {
-                                        let accept = accept.clone();
-                                        move |i| accept(i)
-                                    },
+                                    on_pick: accept,
                                 }
                             }
                         }
@@ -325,13 +983,13 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                         "\n "
                     }
                     textarea {
-                        id: "{editor_id}",
+                        id: "{editor}",
                         class: "sql-input",
                         spellcheck: false,
                         autocomplete: "off",
                         autocapitalize: "off",
                         wrap: "off",
-                        placeholder: "SELECT * FROM …",
+                        placeholder: "SELECT * FROM …   (Ctrl+Enter runs the statement at the caret)",
                         // Set once; the browser owns the text from here on.
                         initial_value: "{initial}",
                     }
@@ -339,12 +997,182 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
             }
             Results {
                 result: result(),
+                seq: run_seq(),
                 elapsed: elapsed(),
                 running: running(),
+                err_line: err_line(),
+                on_goto: goto_line,
                 conn,
-                database: database.clone(),
+                database: db(),
+            }
+            match pending() {
+                Some(Pending::Params { sql: text, offset, names }) => rsx! {
+                    div { class: "modal-backdrop", onclick: move |_| pending.set(None) }
+                    div {
+                        class: "modal params",
+                        role: "dialog",
+                        aria_label: "Query parameters",
+                        onkeydown: move |e| {
+                            if e.key() == Key::Escape {
+                                pending.set(None);
+                            }
+                        },
+                        div { class: "guide-head",
+                            span { class: "modal-title", "Parameters" }
+                        }
+                        p { class: "hint modal-hint",
+                            "Numbers and NULL are used as typed; anything else is sent as quoted text."
+                        }
+                        for (i , name) in names.iter().cloned().enumerate() {
+                            label { key: "{name}", class: "field param-field",
+                                span { class: "field-label", "{name}" }
+                                input {
+                                    value: param_values.read().get(&name).cloned().unwrap_or_default(),
+                                    spellcheck: false,
+                                    onmounted: move |e| async move {
+                                        if i == 0 {
+                                            let _ = e.set_focus(true).await;
+                                        }
+                                    },
+                                    oninput: {
+                                        let name = name.clone();
+                                        move |e: FormEvent| {
+                                            param_values.write().insert(name.clone(), e.value());
+                                        }
+                                    },
+                                    onkeydown: {
+                                        let text = text.clone();
+                                        move |e: KeyboardEvent| {
+                                            if e.key() == Key::Enter {
+                                                pending.set(None);
+                                                check(sql::bind_params(&text, engine, &param_values.peek()), offset);
+                                            }
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                        div { class: "actions",
+                            button { class: "btn", onclick: move |_| pending.set(None), "Cancel" }
+                            button {
+                                class: "btn btn-primary",
+                                onclick: move |_| {
+                                    pending.set(None);
+                                    check(sql::bind_params(&text, engine, &param_values.peek()), offset);
+                                },
+                                Icon { icon: LdPlay }
+                                "Run"
+                            }
+                        }
+                    }
+                },
+                Some(Pending::Confirm { sql: text, offset, reasons }) => rsx! {
+                    div { class: "modal-backdrop", onclick: move |_| pending.set(None) }
+                    div {
+                        class: "modal confirm",
+                        role: "alertdialog",
+                        aria_label: "Confirm run",
+                        tabindex: -1,
+                        onmounted: move |e| async move {
+                            let _ = e.set_focus(true).await;
+                        },
+                        onkeydown: move |e| {
+                            if e.key() == Key::Escape {
+                                pending.set(None);
+                            }
+                        },
+                        div { class: "guide-head",
+                            span { class: "modal-title warn-title",
+                                Icon { icon: LdTriangleAlert }
+                                "This can delete data"
+                            }
+                        }
+                        ul { class: "risk-list",
+                            for r in reasons {
+                                li {
+                                    code { "{r}" }
+                                }
+                            }
+                        }
+                        div { class: "actions",
+                            button { class: "btn", onclick: move |_| pending.set(None), "Cancel" }
+                            button {
+                                class: "btn btn-danger-solid",
+                                onclick: move |_| {
+                                    pending.set(None);
+                                    execute(text.clone(), offset);
+                                },
+                                "Run anyway"
+                            }
+                        }
+                    }
+                },
+                None => rsx! {},
             }
         }
+    }
+}
+
+
+/// Below the editor: what the last run returned.
+#[component]
+fn Results(
+    result: Option<Result<QueryOutput, RunError>>,
+    seq: u64,
+    elapsed: u64,
+    running: bool,
+    err_line: Option<usize>,
+    on_goto: EventHandler<usize>,
+    conn: u64,
+    database: String,
+) -> Element {
+    let out = match result {
+        None if running => {
+            return rsx! {
+                div { class: "table-note",
+                    Icon { icon: LdLoaderCircle, class: "spin" }
+                    "Running…"
+                }
+            }
+        }
+        None => {
+            return rsx! {
+                p { class: "empty table-empty", "Run a query to see its results" }
+            }
+        }
+        Some(Err(e)) => {
+            return rsx! {
+                div { class: "alert err table-note",
+                    Icon { icon: LdCircleAlert }
+                    span { class: "pre-wrap", "{e.message}" }
+                    if let Some(line) = err_line {
+                        button {
+                            class: "link-btn",
+                            onclick: move |_| on_goto.call(line),
+                            "Go to line {line + 1}"
+                        }
+                    }
+                }
+            }
+        }
+        Some(Ok(out)) => out,
+    };
+    let statements = if out.statements > 1 { format!(" · {} statements", out.statements) } else { String::new() };
+    let rerun = if running { " · running again…" } else { "" };
+    let summary = if out.columns.is_empty() {
+        format!("{} rows affected{statements} · {elapsed} ms{rerun}", out.affected)
+    } else if out.truncated {
+        format!("First {QUERY_ROW_LIMIT} rows{statements} · {elapsed} ms{rerun}")
+    } else {
+        format!("{} rows{statements} · {elapsed} ms{rerun}", out.rows.len())
+    };
+    if out.columns.is_empty() {
+        return rsx! {
+            div { class: "result-bar muted num", "{summary}" }
+        };
+    }
+    rsx! {
+        ResultGrid { key: "{seq}", out, summary, conn, database }
     }
 }
 
@@ -388,93 +1216,35 @@ fn Popup(completion: Option<Completion>, selected: usize, on_pick: EventHandler<
     }
 }
 
-#[component]
-fn Results(
-    result: Option<Result<QueryOutput, String>>,
-    elapsed: u128,
-    running: bool,
-    conn: u64,
-    database: String,
-) -> Element {
-    let out = match result {
-        None if running => {
-            return rsx! {
-                div { class: "table-note",
-                    Icon { icon: LdLoaderCircle, class: "spin" }
-                    "Running…"
-                }
-            }
-        }
-        None => {
-            return rsx! {
-                p { class: "empty table-empty", "Run a query to see its results" }
-            }
-        }
-        Some(Err(e)) => {
-            return rsx! {
-                div { class: "alert err table-note",
-                    Icon { icon: LdCircleAlert }
-                    span { class: "pre-wrap", "{e}" }
-                }
-            }
-        }
-        Some(Ok(out)) => out,
-    };
-    let statements = if out.statements > 1 { format!(" · {} statements", out.statements) } else { String::new() };
-    let summary = if out.columns.is_empty() {
-        format!("{} rows affected{statements} · {elapsed} ms", out.affected)
-    } else if out.truncated {
-        format!("First {QUERY_ROW_LIMIT} rows{statements} · {elapsed} ms")
-    } else {
-        format!("{} rows{statements} · {elapsed} ms", out.rows.len())
-    };
 
-    rsx! {
-        div { class: "result-bar muted num", "{summary}" }
-        if !out.columns.is_empty() {
-            div { class: "grid-wrap",
-                table { class: "grid",
-                    thead {
-                        tr {
-                            th { class: "rownum", "#" }
-                            for name in out.columns.iter() {
-                                th {
-                                    div { class: "col-head",
-                                        span { class: "col-name", "{name}" }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    tbody {
-                        for (i, row) in out.rows.iter().enumerate() {
-                            tr { key: "{i}",
-                                td { class: "rownum", "{i + 1}" }
-                                for (ci , cell) in row.iter().enumerate() {
-                                    if let Some(value) = cell.as_ref().filter(|v| looks_like_json(v)) {
-                                        JsonCell {
-                                            doc: JsonDoc {
-                                                conn,
-                                                database: database.clone(),
-                                                title: format!(
-                                                    "{} · row {}",
-                                                    out.columns.get(ci).cloned().unwrap_or_default(),
-                                                    i + 1,
-                                                ),
-                                                text: value.clone(),
-                                            },
-                                        }
-                                    } else if let Some(value) = cell {
-                                        td { title: "{value}", "{value}" }
-                                    } else {
-                                        td { class: "null", "NULL" }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_marks_into_segments() {
+        let segs = mark_segments(10, &[(2..6, "a"), (4..8, "b")]);
+        let shown: Vec<(Range<usize>, &str)> = segs.iter().map(|(r, c)| (r.clone(), c.as_str())).collect();
+        assert_eq!(shown, [(0..2, ""), (2..4, "a"), (4..6, "a b"), (6..8, "b"), (8..10, "")]);
+        assert_eq!(line_range("a\nbc\n", 1), Some(2..4));
+        assert_eq!(line_range("a", 3), None);
+    }
+
+    #[tokio::test]
+    async fn runs_reports_error_lines_and_times_out() {
+        let opts: sqlx::sqlite::SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
+        let pool = Pool::Sqlite(sqlx::sqlite::SqlitePoolOptions::new().max_connections(2).connect_with(opts).await.unwrap());
+        let id = RunId::default();
+
+        let out = run_limited(&pool, "main", "SELECT 1 AS n, 'x' AS s", &id, 0).await.unwrap();
+        assert_eq!(out.columns, ["n", "s"]);
+        assert_eq!(out.types.len(), 2);
+
+        let err = run_limited(&pool, "main", "SELECT 1;\n\nSELEC 2", &id, 0).await.unwrap_err();
+        assert_eq!(err.line, Some(2), "{}", err.message);
+
+        let slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000000) SELECT count(*) FROM c";
+        let err = run_limited(&pool, "main", slow, &id, 1).await.unwrap_err();
+        assert_eq!(err.message, "Timed out after 1 s");
     }
 }

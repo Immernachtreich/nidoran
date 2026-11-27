@@ -712,6 +712,6 @@ mod tests {
         assert_eq!(bracket_pair(sql, &tokens, 6), Some((5, 7)));
         assert_eq!(bracket_pair(sql, &tokens, 3), None);
         assert_eq!(find_all("Ab ab AB", "ab", false), [0..2, 3..5, 6..8]);
-        assert_eq!(find_all("Ab ab AB", "ab", true), [3..5]);
+        assert_eq!(find_all("Ab ab AB", "ab", true), vec![3..5]);
     }
 }

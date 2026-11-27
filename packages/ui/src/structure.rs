@@ -713,6 +713,8 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
     use_effect(load);
 
     let dirty = original.read().as_ref().is_some_and(|o| *o != *edited.read());
+    // Closing the tab with unsaved structure edits asks first.
+    use_effect(move || state.set_dirty(id, original.read().as_ref().is_some_and(|o| *o != *edited.read())));
     let mut open_preview = move || {
         let Some(old) = original.peek().clone() else { return };
         if old == *edited.peek() {

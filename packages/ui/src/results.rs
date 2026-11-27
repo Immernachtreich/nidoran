@@ -1,0 +1,396 @@
+//! Grid for a raw query's result. The rows are already in memory, so sorting and
+//! filtering happen here rather than in SQL. Filters use the table grid's syntax.
+
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+    sync::atomic::Ordering as AtomicOrdering,
+};
+
+use dioxus::prelude::*;
+use dioxus_free_icons::{
+    icons::ld_icons::{LdArrowDown, LdArrowUp, LdChevronDown, LdColumns3, LdFilterX},
+    Icon,
+};
+
+use crate::{
+    app::AppState,
+    db::{parse_filter, Column, Filter, FilterOp, QueryOutput, Sort, FILTER_HELP, QUERY_ROW_LIMIT},
+    json::{looks_like_json, JsonCell, JsonDoc},
+    table::{filter_class, ColumnMenu, ColumnsPanel, FLASH, NEXT_GRID_ID},
+};
+
+/// Result rows with the header tools of a table tab. Mount it afresh per run (key it):
+/// sort, filters and hidden columns belong to one result.
+// shortcut: hidden columns and filters are keyed by column name, so two result columns
+// with the same name (e.g. `id` from a join) share them. Key by index if that bites.
+#[component]
+pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String) -> Element {
+    let state = use_context::<AppState>();
+    let mut sort = use_signal(|| None::<Sort>);
+    let mut menu = use_signal(|| None::<usize>);
+    let hidden = use_signal(HashSet::<String>::new);
+    let mut filter_text = use_signal(HashMap::<String, String>::new);
+    let applied = use_signal(HashMap::<String, String>::new);
+    let flash = use_signal(|| None::<String>);
+    let grid_id = use_hook(|| NEXT_GRID_ID.fetch_add(1, AtomicOrdering::Relaxed));
+    let mut panel_open = state.columns_panel_open;
+
+    let columns: Vec<Column> = out
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, name)| Column { name: name.clone(), data_type: out.types.get(i).cloned().unwrap_or_default().to_lowercase() })
+        .collect();
+    let numeric: Vec<bool> = (0..columns.len()).map(|ci| is_numeric_column(&out.rows, ci)).collect();
+
+    // Rows that pass every filter, in display order.
+    let filters: Vec<(usize, Filter)> = applied
+        .read()
+        .iter()
+        .filter_map(|(name, input)| Some((columns.iter().position(|c| &c.name == name)?, parse_filter(name, input)?)))
+        .collect();
+    let mut order: Vec<usize> = (0..out.rows.len())
+        .filter(|&r| filters.iter().all(|(ci, f)| matches(f, out.rows[r][*ci].as_deref(), numeric[*ci])))
+        .collect();
+    if let Some(s) = sort.read().as_ref() {
+        if let Some(ci) = columns.iter().position(|c| c.name == s.column) {
+            order.sort_by(|&a, &b| {
+                let ord = compare(out.rows[a][ci].as_deref(), out.rows[b][ci].as_deref(), numeric[ci]);
+                // NULLs stay last either way.
+                match (out.rows[a][ci].is_none(), out.rows[b][ci].is_none(), s.descending) {
+                    (false, false, true) => ord.reverse(),
+                    _ => ord,
+                }
+            });
+        }
+    }
+
+    let apply = move || {
+        let mut applied = applied;
+        applied.set(filter_text.peek().clone());
+    };
+    let focus_column = move |name: String| {
+        let (mut hidden, mut flash) = (hidden, flash);
+        hidden.write().remove(&name);
+        flash.set(Some(name.clone()));
+        let index = js_string(&name);
+        spawn(async move {
+            let _ = document::eval(&format!(
+                "setTimeout(() => document.querySelector('[data-grid=\"{grid_id}\"] [data-col=\"' + CSS.escape({index}) + '\"]')?.scrollIntoView({{block: 'nearest', inline: 'center', behavior: 'smooth'}}), 30)"
+            ));
+            tokio::time::sleep(FLASH).await;
+            if flash.peek().as_deref() == Some(name.as_str()) {
+                flash.set(None);
+            }
+        });
+    };
+
+    let active_filters = filters.len();
+    let shown: Vec<bool> = columns.iter().map(|c| !hidden.read().contains(&c.name)).collect();
+    let flashing = flash.read().clone();
+    let shown_rows = if active_filters > 0 { format!(" · {} shown", order.len()) } else { String::new() };
+
+    rsx! {
+        div { class: "result-bar muted num",
+            span { "{summary}{shown_rows}" }
+            span { class: "spacer" }
+            button {
+                class: if panel_open() { "icon-btn on" } else { "icon-btn" },
+                title: if panel_open() { "Hide columns panel" } else { "Show columns panel" },
+                onclick: move |_| panel_open.toggle(),
+                Icon { icon: LdColumns3 }
+            }
+        }
+        div { class: "table-body",
+            ColumnsPanel {
+                columns: columns.clone(),
+                hidden,
+                filter_text,
+                applied,
+                on_apply: move |_| apply(),
+                on_focus: focus_column,
+            }
+            div { class: "grid-wrap", "data-grid": "{grid_id}",
+                table { class: "grid",
+                    thead {
+                        tr {
+                            th { class: "rownum",
+                                if active_filters > 0 {
+                                    button {
+                                        class: "icon-btn",
+                                        title: "Clear filters",
+                                        onclick: move |_| {
+                                            filter_text.write().clear();
+                                            apply();
+                                        },
+                                        Icon { icon: LdFilterX }
+                                    }
+                                } else {
+                                    "#"
+                                }
+                            }
+                            for (ci, c) in columns.iter().cloned().enumerate() {
+                                if shown[ci] {
+                                    th {
+                                        key: "{ci}",
+                                        "data-col": "{c.name}",
+                                        class: if flashing.as_ref() == Some(&c.name) { "flash" },
+                                        class: if menu() == Some(ci) { "menu-open" },
+                                        div { class: "col-head", title: "{c.name} · {c.data_type}",
+                                            span { class: "col-name", "{c.name}" }
+                                            span { class: "col-type", "{c.data_type}" }
+                                            match sort.read().as_ref().filter(|s| s.column == c.name) {
+                                                Some(s) if s.descending => rsx! {
+                                                    span { class: "sort-mark", title: "Sorted descending",
+                                                        Icon { icon: LdArrowDown }
+                                                    }
+                                                },
+                                                Some(_) => rsx! {
+                                                    span { class: "sort-mark", title: "Sorted ascending",
+                                                        Icon { icon: LdArrowUp }
+                                                    }
+                                                },
+                                                None => rsx! {},
+                                            }
+                                            button {
+                                                class: if menu() == Some(ci) { "icon-btn col-menu-btn on" } else { "icon-btn col-menu-btn" },
+                                                title: "Column options",
+                                                onclick: move |_| menu.set(if menu() == Some(ci) { None } else { Some(ci) }),
+                                                Icon { icon: LdChevronDown }
+                                            }
+                                        }
+                                        if menu() == Some(ci) {
+                                            ColumnMenu {
+                                                column: c.name.clone(),
+                                                sorted: sort.read().as_ref().filter(|s| s.column == c.name).map(|s| s.descending),
+                                                on_sort: move |order: Option<Sort>| {
+                                                    sort.set(order);
+                                                    menu.set(None);
+                                                },
+                                                on_close: move |_| menu.set(None),
+                                            }
+                                        }
+                                        input {
+                                            class: filter_class(&c.name, &filter_text.read(), &applied.read()),
+                                            r#type: "text",
+                                            placeholder: "Filter…",
+                                            title: FILTER_HELP,
+                                            spellcheck: false,
+                                            autocomplete: "off",
+                                            autocapitalize: "off",
+                                            value: filter_text.read().get(&c.name).cloned().unwrap_or_default(),
+                                            oninput: {
+                                                let name = c.name.clone();
+                                                move |e: FormEvent| {
+                                                    filter_text.write().insert(name.clone(), e.value());
+                                                }
+                                            },
+                                            onkeydown: {
+                                                let name = c.name.clone();
+                                                move |e: KeyboardEvent| match e.key() {
+                                                    Key::Enter => apply(),
+                                                    Key::Escape => {
+                                                        filter_text.write().remove(&name);
+                                                        apply();
+                                                    }
+                                                    _ => {}
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    tbody {
+                        for (n, &r) in order.iter().enumerate() {
+                            tr { key: "{r}",
+                                td { class: "rownum", "{n + 1}" }
+                                for (ci, cell) in out.rows[r].iter().enumerate() {
+                                    if shown[ci] {
+                                        if let Some(value) = cell.as_ref().filter(|v| looks_like_json(v)) {
+                                            JsonCell {
+                                                class: if flashing.as_ref() == Some(&columns[ci].name) { "flash" } else { "" },
+                                                doc: JsonDoc {
+                                                    conn,
+                                                    database: database.clone(),
+                                                    title: format!("{} · row {}", columns[ci].name, r + 1),
+                                                    text: value.clone(),
+                                                },
+                                            }
+                                        } else if let Some(value) = cell {
+                                            td {
+                                                class: if flashing.as_ref() == Some(&columns[ci].name) { "flash" },
+                                                class: if numeric[ci] { "num-cell" },
+                                                tabindex: "-1",
+                                                title: "{value}",
+                                                "{value}"
+                                            }
+                                        } else {
+                                            td {
+                                                class: "null",
+                                                tabindex: "-1",
+                                                class: if flashing.as_ref() == Some(&columns[ci].name) { "flash" },
+                                                "NULL"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if order.is_empty() {
+                    p { class: "empty table-empty",
+                        if active_filters > 0 {
+                            "No rows match the filters"
+                        } else {
+                            "No rows"
+                        }
+                    }
+                }
+                if out.truncated {
+                    p { class: "empty table-empty",
+                        "Only the first {QUERY_ROW_LIMIT} rows were fetched; sorting and filters apply to those. Add a LIMIT, ORDER BY or WHERE to the query to see others."
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `s` as a JS string literal.
+fn js_string(name: &str) -> String {
+    serde_json::to_string(name).unwrap_or_default()
+}
+
+/// Whether every non-NULL value of column `ci` is a number (and there is one).
+fn is_numeric_column(rows: &[Vec<Option<String>>], ci: usize) -> bool {
+    let mut any = false;
+    for v in rows.iter().filter_map(|r| r.get(ci)?.as_deref()) {
+        if v.trim().parse::<f64>().is_err() {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// NULLs last; numbers by value; text case-insensitively, then exactly.
+fn compare(a: Option<&str>, b: Option<&str>, numeric: bool) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, _) => Ordering::Greater,
+        (_, None) => Ordering::Less,
+        (Some(a), Some(b)) if numeric => {
+            let (x, y) = (a.trim().parse::<f64>().unwrap_or(0.0), b.trim().parse::<f64>().unwrap_or(0.0));
+            x.partial_cmp(&y).unwrap_or(Ordering::Equal)
+        }
+        (Some(a), Some(b)) => a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)),
+    }
+}
+
+/// Whether a value passes a filter, with the same meaning the table grid gives it in SQL:
+/// plain text matches as "contains" (equals on numeric columns), case-insensitively.
+fn matches(f: &Filter, value: Option<&str>, numeric: bool) -> bool {
+    use FilterOp::*;
+    let Some(v) = value else { return matches!(f.op, IsNull | NotContains | NotLike | NotEq) };
+    let lower = v.to_lowercase();
+    let num = |s: &str| s.trim().parse::<f64>().ok();
+    let equals = |x: &str| match (numeric, num(v), num(x)) {
+        (true, Some(a), Some(b)) => a == b,
+        _ => v.eq_ignore_ascii_case(x),
+    };
+    let ordered = |x: &str| match (num(v), num(x)) {
+        (Some(a), Some(b)) => a.partial_cmp(&b),
+        _ => Some(lower.as_str().cmp(x.to_lowercase().as_str())),
+    };
+    let first = f.values.first().map(String::as_str).unwrap_or("");
+    match f.op {
+        Contains if numeric => f.values.iter().any(|x| equals(x)),
+        NotContains if numeric => !f.values.iter().any(|x| equals(x)),
+        Contains => f.values.iter().any(|x| lower.contains(&x.to_lowercase())),
+        NotContains => !f.values.iter().any(|x| lower.contains(&x.to_lowercase())),
+        StartsWith => f.values.iter().any(|x| lower.starts_with(&x.to_lowercase())),
+        EndsWith => f.values.iter().any(|x| lower.ends_with(&x.to_lowercase())),
+        Like => f.values.iter().any(|p| like(&lower, &p.to_lowercase())),
+        NotLike => !f.values.iter().any(|p| like(&lower, &p.to_lowercase())),
+        Eq => f.values.iter().any(|x| equals(x)),
+        NotEq => !f.values.iter().any(|x| equals(x)),
+        Gt => ordered(first) == Some(Ordering::Greater),
+        Ge => matches!(ordered(first), Some(Ordering::Greater | Ordering::Equal)),
+        Lt => ordered(first) == Some(Ordering::Less),
+        Le => matches!(ordered(first), Some(Ordering::Less | Ordering::Equal)),
+        IsNull => false,
+        NotNull => true,
+    }
+}
+
+/// SQL LIKE: `%` any run, `_` one character, `\` escapes the next one.
+fn like(value: &str, pattern: &str) -> bool {
+    let v: Vec<char> = value.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    // Pattern steps as (char, escaped); `row[k]`: the value so far matches the first k steps.
+    let mut j = 0;
+    let mut steps: Vec<(char, bool)> = Vec::new();
+    while j < p.len() {
+        if p[j] == '\\' && j + 1 < p.len() {
+            steps.push((p[j + 1], true));
+            j += 2;
+        } else {
+            steps.push((p[j], false));
+            j += 1;
+        }
+    }
+    let mut row = vec![false; steps.len() + 1];
+    row[0] = true;
+    for k in 0..steps.len() {
+        row[k + 1] = row[k] && steps[k] == ('%', false);
+    }
+    for &c in &v {
+        let mut next = vec![false; steps.len() + 1];
+        for k in 0..steps.len() {
+            next[k + 1] = match steps[k] {
+                ('%', false) => next[k] || row[k + 1],
+                ('_', false) => row[k],
+                (s, _) => row[k] && s == c,
+            };
+        }
+        row = next;
+    }
+    row[steps.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(input: &str) -> Filter {
+        parse_filter("c", input).unwrap()
+    }
+
+    #[test]
+    fn filters_like_the_table_grid() {
+        assert!(matches(&f("bob"), Some("Bobby"), false));
+        assert!(!matches(&f("!bob"), Some("Bobby"), false));
+        assert!(matches(&f("!bob"), None, false), "negative filters keep NULLs");
+        assert!(matches(&f("5"), Some("5.0"), true) && !matches(&f("5"), Some("15"), true));
+        assert!(matches(&f(">9"), Some("10"), true), "numbers compare as numbers");
+        assert!(matches(&f("^ab"), Some("ABC"), false) && matches(&f("$bc"), Some("abc"), false));
+        assert!(matches(&f("~a%c_"), Some("abbcd"), false) && !matches(&f("~a%c_"), Some("abc"), false));
+        assert!(matches(&f("~100\\%"), Some("100%"), false) && !matches(&f("~100\\%"), Some("1000"), false));
+        assert!(matches(&f("NULL"), None, false) && !matches(&f("NULL"), Some(""), false));
+        assert!(matches(&f("=a,b"), Some("B"), false));
+    }
+
+    #[test]
+    fn sorts_numbers_by_value_and_nulls_last() {
+        let rows: Vec<Vec<Option<String>>> = ["10", "9", "x"].iter().map(|v| vec![Some(v.to_string())]).collect();
+        assert!(!is_numeric_column(&rows, 0));
+        assert!(is_numeric_column(&rows[..2], 0));
+        assert_eq!(compare(Some("10"), Some("9"), true), Ordering::Greater);
+        assert_eq!(compare(Some("10"), Some("9"), false), Ordering::Less);
+        assert_eq!(compare(None, Some("a"), false), Ordering::Greater);
+    }
+}
