@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-dioxus = { workspace = true, features = [] }
-ui = { workspace = true }
+dioxus = { workspace = true }
+ui = { workspace = true, features = ["desktop"] }
 
 [features]
 default = ["desktop"]
