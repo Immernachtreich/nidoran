@@ -6190,6 +6190,7 @@ dependencies = [
  "dioxus",
  "dioxus-free-icons",
  "futures-util",
+ "gtk",
  "rfd",
  "russh",
  "rust_xlsxwriter",

@@ -585,7 +585,7 @@ fn ConnItem(conn: ConnConfig, dnd: Dnd) -> Element {
                     }
                 }
             },
-            span { class: icon_class,
+            span { class: icon_class, title: "{conn.engine.label()}",
                 if connecting {
                     Icon { icon: LdLoaderCircle, class: "spin" }
                 } else if error.is_some() && !connected {
@@ -595,7 +595,6 @@ fn ConnItem(conn: ConnConfig, dnd: Dnd) -> Element {
                 }
             }
             span { class: "conn-name", "{conn.display_name()}" }
-            span { class: "tag", "{conn.engine.label()}" }
             span { class: "item-actions",
                 ColorPicker { id, current: conn.color.clone() }
                 button {

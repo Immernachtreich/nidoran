@@ -339,7 +339,6 @@ svg { width: 14px; height: 14px; flex-shrink: 0; stroke-width: 1.75; }
 .conn-error { margin: 0 8px 4px 30px; font-size: 11px; }
 .item-actions { display: none; gap: 1px; margin-right: -2px; }
 .conn-item:hover .item-actions, .conn-item:focus-within .item-actions { display: flex; }
-.conn-item:hover .tag { display: none; }
 
 /* Main area when nothing is open */
 .welcome { display: flex; flex-direction: column; align-items: center; gap: 8px; margin-top: 12vh; text-align: center; }

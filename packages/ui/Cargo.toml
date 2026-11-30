@@ -23,9 +23,13 @@ calamine = { version = "0.38.0", default-features = false }
 ureq = "3.5.2"
 webbrowser = "1.2.8"
 
+# Reads GNOME's text scaling (see `system_text_scale`); same version dioxus-desktop builds.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18.2", optional = true }
+
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 
 [features]
 # Desktop-only window APIs (dragging the undecorated window).
-desktop = ["dioxus/desktop", "dep:rfd"]
+desktop = ["dioxus/desktop", "dep:rfd", "dep:gtk"]
