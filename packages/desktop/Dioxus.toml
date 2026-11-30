@@ -7,3 +7,8 @@ publisher = "Immernachtreich"
 category = "DeveloperTool"
 short_description = "Database viewer for Postgres, MySQL and SQLite"
 icon = ["../../icons/32.png", "../../icons/128.png", "../../icons/256.png", "../../icons/512.png", "../../icons/icon.ico"]
+
+# The NSIS installer otherwise embeds the ~170 MB WebView2 offline installer. Windows 10/11
+# ship WebView2; the 2 MB bootstrapper installs it only where it's missing.
+[bundle.windows]
+webview_install_mode = { EmbedBootstrapper = { silent = true } }

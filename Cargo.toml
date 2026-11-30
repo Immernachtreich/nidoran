@@ -12,3 +12,9 @@ dioxus = { version = "0.7.1" }
 # workspace
 ui = { path = "packages/ui" }
 
+
+# Smaller shipped binaries; dx's desktop-release and android-release profiles inherit this.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
