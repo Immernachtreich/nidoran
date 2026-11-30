@@ -369,6 +369,7 @@ pub fn Sidebar() -> Element {
                 }
                 ObjectsPanel { open: objects_open, grow: objects_grow }
             }
+            div { class: "sidebar-foot", title: "Nidoran version", "v{env!(\"CARGO_PKG_VERSION\")}" }
         }
     }
 }
