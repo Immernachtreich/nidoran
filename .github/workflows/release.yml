@@ -127,6 +127,12 @@ jobs:
         # dx builds one ABI, defaulting to the runner's x86_64, which phones can't install.
         # --target stops dx detecting the crate from the cwd, hence --package.
         run: dx bundle --platform android --release --package mobile --target aarch64-linux-android --package-types apk --out-dir ../../dist
+      - name: App icon
+        # dx 0.7 ignores bundle.icon on Android and ships its template robot icon (see the script).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends librsvg2-bin
+          bash .github/scripts/android-icons.sh dist
       - name: Name and check the APK
         # Ship exactly one APK, with arm64-v8a code only. Phones refuse an APK without
         # arm64 libs ("app isn't compatible with your phone"), e.g. a default x86_64 build.

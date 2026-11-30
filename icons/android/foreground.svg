@@ -1,0 +1,26 @@
+<!-- Android adaptive icon foreground layer: the mascot from ../icon.svg on a transparent
+     108dp canvas, scaled so it stays inside the 72dp area every launcher mask shows. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <g transform="translate(256 256) scale(0.74) translate(-256 -250)">
+    <g stroke="#1a1420" stroke-width="10" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M136 330v70a120 34 0 0 0 240 0v-70" fill="#355070"/>
+      <ellipse cx="256" cy="330" rx="120" ry="34" fill="#4a6a8f"/>
+      <path d="M136 366a120 34 0 0 0 240 0" fill="none"/>
+      <path d="M196 196C150 160 120 96 146 74c26-22 76 40 92 102z" fill="#8a73a0"/>
+      <path d="M316 196c46-36 76-100 50-122-26-22-76 40-92 102z" fill="#8a73a0"/>
+      <path d="M190 170c-26-26-40-60-30-68 12-8 40 30 50 60z" fill="#eaac8b" stroke="none"/>
+      <path d="M322 170c26-26 40-60 30-68-12-8-40 30-50 60z" fill="#eaac8b" stroke="none"/>
+      <path d="M150 330c-6-90 40-150 106-150s112 60 106 150z" fill="#a58bba"/>
+      <path d="M256 182c-4-20 8-34 24-30" fill="none"/>
+      <ellipse cx="200" cy="330" rx="26" ry="16" fill="#a58bba"/>
+      <ellipse cx="312" cy="330" rx="26" ry="16" fill="#a58bba"/>
+    </g>
+    <circle cx="218" cy="258" r="15" fill="#1a1420"/>
+    <circle cx="294" cy="258" r="15" fill="#1a1420"/>
+    <circle cx="223" cy="253" r="5" fill="#fff"/>
+    <circle cx="299" cy="253" r="5" fill="#fff"/>
+    <ellipse cx="190" cy="286" rx="16" ry="9" fill="#e56b6f" opacity="0.6"/>
+    <ellipse cx="322" cy="286" rx="16" ry="9" fill="#e56b6f" opacity="0.6"/>
+    <path d="M244 284q12 12 24 0" fill="none" stroke="#1a1420" stroke-width="8" stroke-linecap="round"/>
+  </g>
+</svg>
