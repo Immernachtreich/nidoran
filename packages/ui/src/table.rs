@@ -11,16 +11,18 @@ use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
         LdCalendarDays,
-        LdBraces, LdArrowDown, LdArrowUp, LdChevronDown, LdChevronLeft, LdChevronRight, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
+        LdBraces, LdGroup, LdSigma, LdArrowDown, LdArrowUp, LdArrowUpRight, LdChevronDown, LdChevronLeft, LdChevronRight, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
         LdPanelLeftClose, LdPanelLeftOpen, LdCopyPlus, LdDownload, LdPlus, LdRedo2, LdTrash2, LdUndo2, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX,
     },
     Icon,
 };
 
+use crate::structure::ForeignKey;
+use crate::results::ResultGrid;
 use crate::{
     datepicker::{is_date_type, DatePicker},
     app::{AppState, SearchBox, Session},
-    db::{editable, parse_filter, Column, Filter, Sort, TableRef, FILTER_HELP},
+    db::{editable, is_numeric, parse_filter, Agg, Column, Filter, Sort, TableRef, FILTER_HELP},
     dataexport::ExportDataDialog,
     json::{looks_like_json, JsonCell, JsonDoc},
     db::{save_preview, NewValue},
@@ -30,7 +32,7 @@ use crate::{
 };
 
 #[component]
-pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element {
+pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, String)>, visible: bool) -> Element {
     let state = use_context::<AppState>();
     let columns = use_signal(Vec::<Column>::new);
     let rows = use_signal(Vec::<Vec<Option<String>>>::new);
@@ -38,9 +40,10 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
     let error = use_signal(|| None::<String>);
     let loading = use_signal(|| true);
     // What is typed under each column header, by column name…
-    let mut filter_text = use_signal(HashMap::<String, String>::new);
+    // Both start from the filters the tab opened with (e.g. following a foreign key).
+    let mut filter_text = use_signal(|| filter.iter().cloned().collect::<HashMap<_, _>>());
     // …and what the rows are filtered by: a copy taken when Enter is pressed.
-    let applied = use_signal(HashMap::<String, String>::new);
+    let applied = use_signal(|| filter.iter().cloned().collect::<HashMap<_, _>>());
     // Bumped per request; a response is applied only if no newer request started.
     let request = use_signal(|| 0u64);
     // Row order, and the column whose header menu is open.
@@ -65,16 +68,27 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
     // Set while undo/redo/save writes the state, so that write isn't recorded as a new step.
     let mut replaying = use_signal(|| false);
     let mut exporting = use_signal(|| false);
+    // Grouped view under the grid: columns grouped by, aggregates (kind, column), and the
+    // panel's share of the tab's height while dragging its divider (top, height of the tab).
+    let mut group = use_signal(Vec::<String>::new);
+    let mut aggs = use_signal(Vec::<(Agg, String)>::new);
+    let mut split = use_signal(|| 0.4);
+    let mut splitting = use_signal(|| None::<(f64, f64)>);
+    let mut view_el = use_signal(|| None::<std::rc::Rc<MountedData>>);
 
     // Fetch the first page (append = false) or the next one (append = true).
     // Held in a signal so `load` captures only Copy handles and can be reused freely.
     // A tab's table never changes (tabs are keyed by id).
     let source = use_signal(|| table.clone());
     // Primary key columns: rows can only be edited when they can be told apart.
+    // Foreign keys, for the cell buttons that open the referenced row; read in the same fetch.
+    let mut foreign_keys = use_signal(Vec::<ForeignKey>::new);
     let primary_key = use_resource(move || async move {
         let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone())?;
         let table = source.peek().clone();
-        pool.structure(&table).await.ok().map(|s| s.primary_key).filter(|pk| !pk.is_empty())
+        let s = pool.structure(&table).await.ok()?;
+        foreign_keys.set(s.foreign_keys);
+        Some(s.primary_key).filter(|pk| !pk.is_empty())
     });
     let load = move |append: bool| {
         let (mut columns, mut rows, mut has_more, mut error, mut loading, mut request, mut editing) =
@@ -356,6 +370,18 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
         state.set_dirty(id, dirty);
     });
 
+    // The grouped view's rows: rerun when the grouping, the applied filters or the grid reload.
+    let mut grouped = use_resource(move || async move {
+        let (group, aggs, _) = (group(), aggs(), request());
+        if group.is_empty() && aggs.is_empty() {
+            return None;
+        }
+        let filters: Vec<Filter> = applied().iter().filter_map(|(c, v)| parse_filter(c, v)).collect();
+        let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone())?;
+        let table = source.peek().clone();
+        Some(pool.aggregate(&table, &filters, &group, &aggs).await)
+    });
+
     // Switch to form (F4): one loaded row shown as a list of fields.
     let mut form = use_signal(|| None::<usize>);
     // Actions from the grid's right-click menu and shortcuts (`GRID_NAV`).
@@ -591,6 +617,23 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                 }
             };
         }
+        // A foreign key column: open the referenced table filtered to the row this one points at.
+        // Needs a stored value in every column of the key.
+        let link = foreign_keys.read().iter().find(|f| f.columns.contains(&column.name)).and_then(|fk| {
+            let row = rows.read().get(i)?.clone();
+            let cols = columns.read();
+            let filter = fk
+                .columns
+                .iter()
+                .zip(&fk.ref_columns)
+                .map(|(c, rc)| {
+                    let j = cols.iter().position(|x| &x.name == c)?;
+                    Some((rc.clone(), filter_for(Some(row.get(j)?.clone()?))))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((fk.target(&table.database), filter))
+        });
+        let class = if link.is_some() { format!("{class} fk-cell") } else { class };
         rsx! {
             td {
                 class,
@@ -603,6 +646,19 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                     }
                 },
                 {value.clone().unwrap_or_else(|| "NULL".into())}
+                if let Some((target, filter)) = link {
+                    button {
+                        class: "icon-btn fk-btn",
+                        title: format!("Open {} at this row", target.display),
+                        tabindex: "-1",
+                        ondoubleclick: move |e| e.stop_propagation(),
+                        onclick: move |e| {
+                            e.stop_propagation();
+                            state.open_filtered(conn, target.clone(), filter.clone());
+                        },
+                        Icon { icon: LdArrowUpRight }
+                    }
+                }
             }
         }
     };
@@ -620,7 +676,20 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
     };
 
     rsx! {
-        div { class: "table-view", hidden: !visible,
+        div {
+            class: if splitting().is_some() { "table-view splitting" } else { "table-view" },
+            hidden: !visible,
+            onmounted: move |e| view_el.set(Some(e.data())),
+            onmousemove: move |e| {
+                if let Some((top, height)) = splitting() {
+                    split
+                        .set(
+                            (1.0 - (e.client_coordinates().y - top) / height).clamp(0.15, 0.85),
+                        );
+                }
+            },
+            onmouseup: move |_| splitting.set(None),
+            onmouseleave: move |_| splitting.set(None),
             div { class: "table-head",
                 span { class: "object-icon k-table",
                     Icon { icon: LdTable }
@@ -871,6 +940,39 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                                                             load(false);
                                                         },
                                                         on_close: move |_| menu.set(None),
+                                                        grouped: Some(group.read().contains(&c.name)),
+                                                        aggs: aggs.read()
+                                                            .iter()
+                                                            .filter(|(_, n)| *n == c.name)
+                                                            .map(|(a, _)| *a)
+                                                            .collect::<Vec<_>>(),
+                                                        numeric: engine.is_some_and(|e| is_numeric(e, &c.data_type)),
+                                                        on_group: {
+                                                            let name = c.name.clone();
+                                                            move |_| {
+                                                                let mut list = group.write();
+                                                                match list.iter().position(|g| *g == name) {
+                                                                    Some(at) => {
+                                                                        list.remove(at);
+                                                                    }
+                                                                    None => list.push(name.clone()),
+                                                                }
+                                                                menu.set(None);
+                                                            }
+                                                        },
+                                                        on_agg: {
+                                                            let name = c.name.clone();
+                                                            move |agg: Agg| {
+                                                                let mut list = aggs.write();
+                                                                match list.iter().position(|(a, n)| *a == agg && *n == name) {
+                                                                    Some(at) => {
+                                                                        list.remove(at);
+                                                                    }
+                                                                    None => list.push((agg, name.clone())),
+                                                                }
+                                                                menu.set(None);
+                                                            }
+                                                        },
                                                     }
                                                 }
                                                 input {
@@ -1010,6 +1112,93 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                     "Loading rows…"
                 }
             }
+            if !group.read().is_empty() || !aggs.read().is_empty() {
+                div {
+                    class: "pane-divider",
+                    title: "Drag to resize, double-click to reset",
+                    onmousedown: move |e| {
+                        e.prevent_default();
+                        let Some(el) = view_el() else { return };
+                        spawn(async move {
+                            if let Ok(rect) = el.get_client_rect().await {
+                                splitting.set(Some((rect.origin.y, rect.size.height)));
+                            }
+                        });
+                    },
+                    ondoubleclick: move |_| split.set(0.4),
+                }
+                div { class: "group-panel", style: "height: {split() * 100.0}%",
+                    div { class: "group-head",
+                        span { class: "section-label", "Grouped" }
+                        for name in group() {
+                            span { key: "g{name}", class: "chip",
+                                "by {name}"
+                                button {
+                                    class: "icon-btn",
+                                    title: "Remove",
+                                    onclick: move |_| group.write().retain(|g| *g != name),
+                                    Icon { icon: LdX }
+                                }
+                            }
+                        }
+                        for (agg, name) in aggs() {
+                            span { key: "a{agg.label()}{name}", class: "chip",
+                                "{agg.label().to_lowercase()}({name})"
+                                button {
+                                    class: "icon-btn",
+                                    title: "Remove",
+                                    onclick: move |_| aggs.write().retain(|(a, n)| !(*a == agg && *n == name)),
+                                    Icon { icon: LdX }
+                                }
+                            }
+                        }
+                        span { class: "spacer" }
+                        button {
+                            class: "icon-btn",
+                            title: "Refresh",
+                            onclick: move |_| grouped.restart(),
+                            Icon { icon: LdRefreshCw }
+                        }
+                        button {
+                            class: "icon-btn",
+                            title: "Close the grouped view",
+                            onclick: move |_| {
+                                group.set(Vec::new());
+                                aggs.set(Vec::new());
+                            },
+                            Icon { icon: LdX }
+                        }
+                    }
+                    match &*grouped.read() {
+                        Some(Some(Ok(out))) => rsx! {
+                            ResultGrid {
+                                key: "{group:?}{aggs:?}{request}",
+                                out: out.clone(),
+                                summary: format!(
+                                    "{} group{}{}",
+                                    out.rows.len(),
+                                    if out.rows.len() == 1 { "" } else { "s" },
+                                    if out.truncated { " (first 1000)" } else { "" },
+                                ),
+                                conn,
+                                database: table.database.clone(),
+                            }
+                        },
+                        Some(Some(Err(e))) => rsx! {
+                            div { class: "alert err table-note",
+                                Icon { icon: LdCircleAlert }
+                                span { "{e}" }
+                            }
+                        },
+                        _ => rsx! {
+                            div { class: "table-note",
+                                Icon { icon: LdLoaderCircle, class: "spin" }
+                                "Grouping…"
+                            }
+                        },
+                    }
+                }
+            }
             if exporting() {
                 ExportDataDialog {
                     conn,
@@ -1049,7 +1238,24 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
 /// Dropdown under a column header: sort, clear sort, copy the name.
 /// `sorted`: Some(descending) when the rows are sorted by this column.
 #[component]
-pub(crate) fn ColumnMenu(column: String, sorted: Option<bool>, on_sort: EventHandler<Option<Sort>>, on_close: EventHandler<()>) -> Element {
+pub(crate) fn ColumnMenu(
+    column: String,
+    sorted: Option<bool>,
+    on_sort: EventHandler<Option<Sort>>,
+    on_close: EventHandler<()>,
+    /// Grouping (table tabs only): whether this column is grouped by, the aggregates shown
+    /// for it, and whether it is numeric (sum and average need numbers).
+    #[props(default)]
+    grouped: Option<bool>,
+    #[props(default)]
+    aggs: Vec<Agg>,
+    #[props(default)]
+    numeric: bool,
+    #[props(default)]
+    on_group: Option<EventHandler<()>>,
+    #[props(default)]
+    on_agg: Option<EventHandler<Agg>>,
+) -> Element {
     let by = |descending: bool| Some(Sort { column: column.clone(), descending });
     let (asc, desc) = (by(false), by(true));
     let name = serde_json::to_string(&column).unwrap_or_default();
@@ -1075,6 +1281,28 @@ pub(crate) fn ColumnMenu(column: String, sorted: Option<bool>, on_sort: EventHan
                 button { class: "menu-item", onclick: move |_| on_sort.call(None),
                     Icon { icon: LdX }
                     "Clear sort"
+                }
+            }
+            if let (Some(grouped), Some(on_group), Some(on_agg)) = (grouped, on_group, on_agg) {
+                div { class: "menu-sep" }
+                button {
+                    class: if grouped { "menu-item on" } else { "menu-item" },
+                    onclick: move |_| on_group.call(()),
+                    Icon { icon: LdGroup }
+                    if grouped {
+                        "Remove group by"
+                    } else {
+                        "Group by"
+                    }
+                }
+                for agg in Agg::ALL.into_iter().filter(|a| numeric || !a.numeric_only()) {
+                    button {
+                        key: "{agg.label()}",
+                        class: if aggs.contains(&agg) { "menu-item on" } else { "menu-item" },
+                        onclick: move |_| on_agg.call(agg),
+                        Icon { icon: LdSigma }
+                        "{agg.label()}"
+                    }
                 }
             }
             div { class: "menu-sep" }

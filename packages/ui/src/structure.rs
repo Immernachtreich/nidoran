@@ -17,7 +17,7 @@ use sqlx::{postgres::PgConnection, Connection};
 use crate::{
     app::AppState,
     querylog::LogEntry,
-    db::{quote_ident, quote_mysql, Engine, Pool, TableRef, BROWSE_TIMEOUT},
+    db::{qualify, quote_ident, quote_mysql, Engine, Pool, TableRef, BROWSE_TIMEOUT},
     sql,
 };
 
@@ -60,10 +60,26 @@ pub struct Index {
 pub struct ForeignKey {
     pub name: String,
     pub columns: Vec<String>,
+    /// The referenced table as the sidebar shows it…
     pub ref_table: String,
+    /// …and its Postgres schema and unqualified name, for opening it.
+    pub ref_schema: Option<String>,
+    pub ref_name: String,
     pub ref_columns: Vec<String>,
     pub on_update: String,
     pub on_delete: String,
+}
+
+impl ForeignKey {
+    /// The referenced table, in `database`.
+    pub fn target(&self, database: &str) -> TableRef {
+        TableRef {
+            database: database.into(),
+            schema: self.ref_schema.clone(),
+            name: self.ref_name.clone(),
+            display: self.ref_table.clone(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -87,7 +103,7 @@ type MySqlColumnRow = (String, String, String, Option<String>, String, Option<St
 /// name, type, nullable, default, attgenerated, comment
 type PgColumnRow = (String, String, bool, Option<String>, String, Option<String>);
 /// name, columns, referenced table, referenced columns, on update, on delete
-type PgForeignKeyRow = (String, String, Vec<String>, String, Vec<String>, String, String);
+type PgForeignKeyRow = (String, String, Vec<String>, String, String, Vec<String>, String, String);
 
 impl Pool {
     /// Columns, keys and indexes of `table`.
@@ -195,6 +211,8 @@ impl Pool {
                         None => s.foreign_keys.push(ForeignKey {
                             name,
                             columns: vec![column],
+                            ref_name: ref_table.clone(),
+                            ref_schema: None,
                             ref_table,
                             ref_columns: vec![ref_column],
                             on_update,
@@ -271,7 +289,20 @@ impl Pool {
                 let mut last_id = -1;
                 for (id, ref_table, column, ref_column, on_update, on_delete) in fks {
                     // `to` is NULL when the key references the other table's primary key.
-                    let ref_column = ref_column.unwrap_or_else(|| "(primary key)".into());
+                    let pos = if id == last_id { s.foreign_keys.last().map_or(0, |fk| fk.columns.len()) } else { 0 };
+                    let ref_column = match ref_column {
+                        Some(c) => c,
+                        None => {
+                            let pk: Vec<(String,)> = sqlx::query_as(
+                                "SELECT name FROM pragma_table_info(?1, ?2) WHERE pk > 0 ORDER BY pk",
+                            )
+                            .bind(&ref_table)
+                            .bind(&t.database)
+                            .fetch_all(p)
+                            .await?;
+                            pk.into_iter().nth(pos).map_or_else(|| "(primary key)".into(), |(c,)| c)
+                        }
+                    };
                     if id == last_id {
                         let fk = s.foreign_keys.last_mut().expect("pushed for this id");
                         fk.columns.push(column);
@@ -281,6 +312,8 @@ impl Pool {
                         s.foreign_keys.push(ForeignKey {
                             name: format!("fk_{id}"),
                             columns: vec![column],
+                            ref_name: ref_table.clone(),
+                            ref_schema: None,
                             ref_table,
                             ref_columns: vec![ref_column],
                             on_update,
@@ -333,7 +366,9 @@ async fn pg_structure(conn: &mut PgConnection, relation: &str, s: &mut Structure
         "SELECT c.conname::text, c.contype::text, \
          ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(n, o) \
                JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.n ORDER BY k.o), \
-         CASE WHEN c.contype = 'f' THEN c.confrelid::regclass::text ELSE '' END, \
+         COALESCE((SELECT n.nspname::text FROM pg_class r JOIN pg_namespace n ON n.oid = r.relnamespace \
+                   WHERE r.oid = c.confrelid), ''), \
+         COALESCE((SELECT r.relname::text FROM pg_class r WHERE r.oid = c.confrelid), ''), \
          ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(n, o) \
                JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.n ORDER BY k.o), \
          c.confupdtype::text, c.confdeltype::text \
@@ -343,14 +378,16 @@ async fn pg_structure(conn: &mut PgConnection, relation: &str, s: &mut Structure
     .bind(relation)
     .fetch_all(&mut *conn)
     .await?;
-    for (name, kind, columns, ref_table, ref_columns, on_update, on_delete) in constraints {
+    for (name, kind, columns, ref_schema, ref_name, ref_columns, on_update, on_delete) in constraints {
         match kind.as_str() {
             "p" => s.primary_key = columns,
             "u" => s.uniques.push(Index { name, columns, unique: true }),
             _ => s.foreign_keys.push(ForeignKey {
                 name,
                 columns,
-                ref_table,
+                ref_table: qualify(&ref_schema, ref_name.clone()),
+                ref_schema: Some(ref_schema),
+                ref_name,
                 ref_columns,
                 on_update: pg_rule(&on_update).into(),
                 on_delete: pg_rule(&on_delete).into(),
@@ -1385,7 +1422,8 @@ mod tests {
             "CREATE TABLE parent (id INTEGER PRIMARY KEY);
              CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parent(id) ON DELETE CASCADE,
                email TEXT UNIQUE, note TEXT DEFAULT 'hi');
-             CREATE INDEX child_note ON child(note);",
+             CREATE INDEX child_note ON child(note);
+             CREATE TABLE pet (owner INTEGER REFERENCES parent);",
         )
         .await
         .unwrap();
@@ -1397,6 +1435,9 @@ mod tests {
         assert_eq!(s.indexes[0].columns, ["note"]);
         assert_eq!(s.uniques[0].columns, ["email"]);
         assert_eq!((s.foreign_keys[0].ref_table.as_str(), s.foreign_keys[0].on_delete.as_str()), ("parent", "CASCADE"));
+        // A key naming only the table references its primary key.
+        let pet = pool.structure(&TableRef { name: "pet".into(), display: "pet".into(), ..t() }).await.unwrap();
+        assert_eq!((pet.foreign_keys[0].ref_name.as_str(), pet.foreign_keys[0].ref_columns.as_slice()), ("parent", ["id".to_string()].as_slice()));
 
         let mut new = s.clone();
         new.columns[3].name = "memo".into();

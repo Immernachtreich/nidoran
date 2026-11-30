@@ -910,6 +910,174 @@ impl Pool {
     }
 }
 
+/// An aggregate over one column for the grouped view.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Agg {
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+impl Agg {
+    pub const ALL: [Self; 5] = [Self::Count, Self::Sum, Self::Min, Self::Max, Self::Avg];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Count => "Count",
+            Self::Sum => "Sum",
+            Self::Min => "Min",
+            Self::Max => "Max",
+            Self::Avg => "Avg",
+        }
+    }
+
+    /// Sum and average only make sense on numbers.
+    pub fn numeric_only(self) -> bool {
+        matches!(self, Self::Sum | Self::Avg)
+    }
+}
+
+impl Pool {
+    /// The filtered rows of `t` grouped by `group` (all of them as one group when empty),
+    /// with a row count per group and each of `aggs`, biggest groups first.
+    pub async fn aggregate(
+        &self,
+        t: &TableRef,
+        filters: &[Filter],
+        group: &[String],
+        aggs: &[(Agg, String)],
+    ) -> Result<QueryOutput, String> {
+        tokio::time::timeout(BROWSE_TIMEOUT, self.aggregate_inner(t, filters, group, aggs))
+            .await
+            .map_err(|_| format!("Timed out after {}s", BROWSE_TIMEOUT.as_secs()))?
+            .map_err(|e| e.to_string())
+    }
+
+    async fn aggregate_inner(
+        &self,
+        t: &TableRef,
+        filters: &[Filter],
+        group: &[String],
+        aggs: &[(Agg, String)],
+    ) -> Result<QueryOutput, sqlx::Error> {
+        use sqlx::Row;
+        let (columns, mut rows): (Vec<String>, Vec<Vec<Option<String>>>) = match self {
+            Self::MySql(p) => {
+                let cols: Vec<(String, String, String)> = sqlx::query_as(
+                    "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), CAST(DATA_TYPE AS CHAR) \
+                     FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                     ORDER BY ORDINAL_POSITION",
+                )
+                .bind(&t.database)
+                .bind(&t.name)
+                .fetch_all(p)
+                .await?;
+                let from = format!("{}.{}", quote_mysql(&t.database), quote_mysql(&t.name));
+                let (sql, params, columns) = aggregate_sql(Engine::MySql, &from, &cols, filters, group, aggs)?;
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+                for param in params {
+                    query = query.bind(param);
+                }
+                let rows = query.fetch_all(p).await?;
+                let rows = rows.iter().map(|r| (0..columns.len()).map(|i| r.try_get(i)).collect()).collect::<Result<_, _>>()?;
+                (columns, rows)
+            }
+            Self::Postgres(p) => {
+                let opts = (*p.connect_options()).clone().database(&t.database);
+                let mut conn = PgConnection::connect_with(&opts).await?;
+                let relation = match &t.schema {
+                    Some(schema) => format!("{}.{}", quote_ident(schema), quote_ident(&t.name)),
+                    None => quote_ident(&t.name),
+                };
+                let cols: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) \
+                     FROM pg_attribute a WHERE a.attrelid = $1::regclass \
+                     AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+                )
+                .bind(&relation)
+                .fetch_all(&mut conn)
+                .await?;
+                let cols: Vec<(String, String, String)> = cols.into_iter().map(|(n, ty)| (n, ty.clone(), ty)).collect();
+                let (sql, params, columns) = aggregate_sql(Engine::Postgres, &relation, &cols, filters, group, aggs)?;
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+                for param in params {
+                    query = query.bind(param);
+                }
+                let rows = query.fetch_all(&mut conn).await;
+                let _ = conn.close().await;
+                let rows = rows?.iter().map(|r| (0..columns.len()).map(|i| r.try_get(i)).collect()).collect::<Result<_, _>>()?;
+                (columns, rows)
+            }
+            Self::Sqlite(p) => {
+                let cols: Vec<(String, String)> =
+                    sqlx::query_as("SELECT name, type FROM pragma_table_info(?1, ?2) ORDER BY cid")
+                        .bind(&t.name)
+                        .bind(&t.database)
+                        .fetch_all(p)
+                        .await?;
+                let cols: Vec<(String, String, String)> = cols.into_iter().map(|(n, ty)| (n, ty.clone(), ty)).collect();
+                let from = format!("{}.{}", quote_ident(&t.database), quote_ident(&t.name));
+                let (sql, params, columns) = aggregate_sql(Engine::Sqlite, &from, &cols, filters, group, aggs)?;
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+                for param in params {
+                    query = query.bind(param);
+                }
+                let rows = query.fetch_all(p).await?;
+                let rows = rows.iter().map(|r| (0..columns.len()).map(|i| r.try_get(i)).collect()).collect::<Result<_, _>>()?;
+                (columns, rows)
+            }
+        };
+        let truncated = rows.len() > QUERY_ROW_LIMIT;
+        rows.truncate(QUERY_ROW_LIMIT);
+        let types = vec![String::new(); columns.len()];
+        Ok(QueryOutput { columns, types, rows, truncated, affected: 0, statements: 1 })
+    }
+}
+
+/// SQL for [`Pool::aggregate`] on `from` with columns (name, type, MySQL base type): the
+/// query, its bound parameters and the output column names. Every output is text.
+/// Unknown columns, and sum/average of non-numeric ones, are left out.
+fn aggregate_sql(
+    engine: Engine,
+    from: &str,
+    cols: &[(String, String, String)],
+    filters: &[Filter],
+    group: &[String],
+    aggs: &[(Agg, String)],
+) -> Result<(String, Vec<String>, Vec<String>), sqlx::Error> {
+    let quote = if engine == Engine::MySql { quote_mysql } else { quote_ident };
+    let text = |e: String| match engine {
+        Engine::Postgres => format!("({e})::text"),
+        Engine::MySql => format!("CAST({e} AS CHAR)"),
+        Engine::Sqlite => format!("CAST({e} AS TEXT)"),
+    };
+    let find = |name: &str| cols.iter().find(|c| c.0 == name);
+    let (mut select, mut names, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, ty, base) in group.iter().filter_map(|g| find(g)) {
+        select.push(select_expr(engine, name, ty, base, false));
+        names.push(name.clone());
+        keys.push(quote(name));
+    }
+    select.push(text("COUNT(*)".into()));
+    names.push("rows".into());
+    for (agg, column) in aggs {
+        let Some((name, ty, _)) = find(column) else { continue };
+        if agg.numeric_only() && !is_numeric(engine, ty) {
+            continue;
+        }
+        select.push(text(format!("{}({})", agg.label().to_uppercase(), quote(name))));
+        names.push(format!("{}({name})", agg.label().to_lowercase()));
+    }
+    let types = cols.iter().map(|(n, t, _)| (n.as_str(), t.as_str())).collect();
+    let (filter_sql, params) = where_clause(engine, filters, &types)?;
+    let group_sql =
+        if keys.is_empty() { String::new() } else { format!(" GROUP BY {} ORDER BY COUNT(*) DESC", keys.join(", ")) };
+    let sql = format!("SELECT {} FROM {from}{filter_sql}{group_sql} LIMIT {}", select.join(", "), QUERY_ROW_LIMIT + 1);
+    Ok((sql, params, names))
+}
+
 /// How a column is read as text: cut short for the grid, or whole (`full`) for exports.
 /// `base` is MySQL's DATA_TYPE (e.g. `varbinary`); other engines pass the type again.
 fn select_expr(engine: Engine, name: &str, data_type: &str, base: &str, full: bool) -> String {
@@ -1972,7 +2140,7 @@ pub(crate) fn quote_mysql(name: &str) -> String {
 }
 
 /// Postgres objects outside `public` are shown schema-qualified.
-fn qualify(schema: &str, name: String) -> String {
+pub(crate) fn qualify(schema: &str, name: String) -> String {
     if schema == "public" {
         name
     } else {
@@ -2174,6 +2342,28 @@ mod tests {
         assert!(is_numeric(Engine::Postgres, "double precision") && is_numeric(Engine::Postgres, "numeric(12,2)"));
         assert!(!is_numeric(Engine::Postgres, "character varying(255)") && !is_numeric(Engine::MySql, "datetime(6)"));
         assert!(is_numeric(Engine::Sqlite, "UNSIGNED BIG INT") && !is_numeric(Engine::Sqlite, "TEXT"));
+    }
+
+    #[tokio::test]
+    async fn aggregates_sqlite_rows() {
+        let path = std::env::temp_dir().join(format!("nidoran-agg-{}.db", std::process::id()));
+        std::fs::File::create(&path).unwrap();
+        let c = ConnConfig { engine: Engine::Sqlite, database: path.display().to_string(), ..Default::default() };
+        let (pool, _, _) = connect(&c).await.unwrap();
+        pool.run("main", "CREATE TABLE o (k TEXT, n INTEGER, s TEXT); \
+            INSERT INTO o VALUES ('a', 1, 'x'), ('a', 3, NULL), ('b', 5, 'y');").await.unwrap();
+        let t = TableRef { database: "main".into(), schema: None, name: "o".into(), display: "o".into() };
+        let aggs = [(Agg::Sum, "n".to_string()), (Agg::Count, "s".to_string()), (Agg::Avg, "s".to_string())];
+        let out = pool.aggregate(&t, &[], &["k".into()], &aggs).await.unwrap();
+        // Average of a text column is left out; biggest group first.
+        assert_eq!(out.columns, ["k", "rows", "sum(n)", "count(s)"]);
+        assert_eq!(out.rows[0], [Some("a".into()), Some("2".into()), Some("4".into()), Some("1".into())]);
+        // No grouping: one row over the filtered table.
+        let filters: Vec<Filter> = parse_filter("n", ">2").into_iter().collect();
+        let out = pool.aggregate(&t, &filters, &[], &[(Agg::Max, "n".into())]).await.unwrap();
+        assert_eq!(out.rows, [[Some("2".into()), Some("5".into())]]);
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

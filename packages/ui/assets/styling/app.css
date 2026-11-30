@@ -3249,3 +3249,16 @@ th:hover .col-menu-btn,
   background: none;
   cursor: pointer;
 }
+
+/* Foreign key cells: a button that opens the referenced row */
+.grid td.fk-cell { position: relative; padding-right: 26px; }
+.fk-btn { position: absolute; top: 50%; right: 3px; transform: translateY(-50%); width: 18px; height: 18px; opacity: 0.45; }
+.grid tr:hover .fk-btn, .grid td:focus .fk-btn, .fk-btn:focus-visible { opacity: 1; color: var(--accent); }
+
+/* Grouped view: a split panel under the table grid */
+.table-view.splitting { cursor: row-resize; user-select: none; }
+.group-panel { flex-shrink: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.group-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--panel); }
+.group-head .section-label { margin: 0 4px 0 0; }
+.group-panel .chip { display: inline-flex; align-items: center; gap: 2px; padding: 1px 2px 1px 8px; border: 1px solid var(--border); border-radius: 999px; font-size: 11.5px; color: var(--peach); }
+.group-panel .chip .icon-btn { width: 18px; height: 18px; }
