@@ -310,6 +310,7 @@ svg { width: 14px; height: 14px; flex-shrink: 0; stroke-width: 1.75; }
   gap: 8px;
   width: 100%;
   padding: 6px 8px;
+  margin-bottom: 3px;
   border: 0;
   border-radius: var(--radius);
   background: transparent;
@@ -1464,3 +1465,23 @@ th:hover .col-menu-btn, .col-menu-btn.on { opacity: 1; }
 /* Sidebar update button: shown only when a newer release exists. */
 .brand .update-btn { color: var(--peach); }
 .brand .update-btn.failed { color: var(--coral); }
+
+/* Grid right-click menu: shortcut hints, separators, the "Copy advanced" submenu */
+.grid-menu { min-width: 250px; }
+.menu-item .menu-key { margin-left: auto; padding-left: 18px; font-size: 11px; color: var(--faint); }
+.menu-item:disabled { opacity: 0.4; cursor: default; }
+.menu-item:disabled:hover { background: transparent; }
+.menu-sep { height: 1px; margin: 4px 2px; background: var(--border); }
+.menu-sub { position: relative; display: flex; flex-direction: column; }
+.menu .submenu { display: none; position: absolute; top: -5px; left: calc(100% + 2px); min-width: 180px; }
+.menu-sub:hover > .submenu, .menu-sub:focus-within > .submenu { display: flex; }
+.menu.flip .submenu { left: auto; right: calc(100% + 2px); }
+
+/* Form view of one row (F4) */
+.form-nav { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 6px; padding: 6px 12px; background: var(--card); border-bottom: 1px solid var(--border); }
+.form-grid { width: 100%; }
+.form-grid td.form-label { width: 1%; text-align: left; color: var(--text); }
+.form-grid td.form-label .col-type { margin-left: 8px; }
+.form-grid td { max-width: none; white-space: pre-wrap; word-break: break-word; }
+/* Brand-coloured engine logos: dimmed until the connection is open. */
+.conn-icon:not(.on) .engine-logo { opacity: 0.55; }

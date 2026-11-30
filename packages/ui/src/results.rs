@@ -19,7 +19,7 @@ use crate::{
     app::AppState,
     db::{parse_filter, Column, Filter, FilterOp, QueryOutput, Sort, FILTER_HELP, QUERY_ROW_LIMIT},
     json::{looks_like_json, JsonCell, JsonDoc},
-    table::{filter_class, ColumnMenu, ColumnsPanel, FLASH, NEXT_GRID_ID},
+    table::{filter_class, filter_for, grid_channel, ColumnMenu, ColumnsPanel, GridAction, FLASH, NEXT_GRID_ID},
 };
 
 /// Result rows with the header tools of a table tab. Mount it afresh per run (key it):
@@ -90,6 +90,35 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
         });
     };
 
+    // Actions from the right-click menu and shortcuts (`GRID_NAV`); row edits don't apply here.
+    let values = use_signal(|| out.rows.clone());
+    let names = use_signal(|| out.columns.clone());
+    use_future(move || async move {
+        let mut channel = grid_channel(grid_id);
+        while let Ok(m) = channel.recv::<GridAction>().await {
+            let (mut hidden, mut filter_text, mut panel_open) = (hidden, filter_text, state.columns_panel_open);
+            let name = m.ci.and_then(|ci| names.peek().get(ci).cloned());
+            match (m.a.as_str(), name) {
+                ("panel", _) => panel_open.toggle(),
+                ("hide", Some(name)) => {
+                    hidden.write().insert(name);
+                }
+                ("filter", Some(name)) => {
+                    let value = m.rows.first().and_then(|&r| values.peek().get(r)?.get(m.ci?).cloned());
+                    if let Some(value) = value {
+                        filter_text.write().insert(name, filter_for(value));
+                        apply();
+                    }
+                }
+                ("clearfilter", _) => {
+                    filter_text.write().clear();
+                    apply();
+                }
+                _ => {}
+            }
+        }
+    });
+
     let active_filters = filters.len();
     let shown: Vec<bool> = columns.iter().map(|c| !hidden.read().contains(&c.name)).collect();
     let flashing = flash.read().clone();
@@ -115,7 +144,11 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
                 on_apply: move |_| apply(),
                 on_focus: focus_column,
             }
-            div { class: "grid-wrap", "data-grid": "{grid_id}",
+            div {
+                class: "grid-wrap",
+                "data-grid": "{grid_id}",
+                "data-kind": "result",
+                "data-filtered": "{active_filters > 0}",
                 table { class: "grid",
                     thead {
                         tr {
@@ -139,6 +172,7 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
                                     th {
                                         key: "{ci}",
                                         "data-col": "{c.name}",
+                                        "data-ci": "{ci}",
                                         class: if flashing.as_ref() == Some(&c.name) { "flash" },
                                         class: if menu() == Some(ci) { "menu-open" },
                                         class: if date_pick() == Some(ci) { "menu-open" },
@@ -238,7 +272,7 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
                     }
                     tbody {
                         for (n, &r) in order.iter().enumerate() {
-                            tr { key: "{r}",
+                            tr { key: "{r}", "data-row": "{r}",
                                 td { class: "rownum", "{n + 1}" }
                                 for (ci, cell) in out.rows[r].iter().enumerate() {
                                     if shown[ci] {

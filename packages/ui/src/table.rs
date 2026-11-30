@@ -11,7 +11,7 @@ use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
         LdCalendarDays,
-        LdBraces, LdArrowDown, LdArrowUp, LdChevronDown, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
+        LdBraces, LdArrowDown, LdArrowUp, LdChevronDown, LdChevronLeft, LdChevronRight, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
         LdPanelLeftClose, LdPanelLeftOpen, LdCopyPlus, LdDownload, LdPlus, LdRedo2, LdTrash2, LdUndo2, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX,
     },
     Icon,
@@ -356,13 +356,99 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
         state.set_dirty(id, dirty);
     });
 
+    // Switch to form (F4): one loaded row shown as a list of fields.
+    let mut form = use_signal(|| None::<usize>);
+    // Actions from the grid's right-click menu and shortcuts (`GRID_NAV`).
+    use_future(move || async move {
+        let mut channel = grid_channel(grid_id);
+        while let Ok(m) = channel.recv::<GridAction>().await {
+            let (mut hidden, mut deleted, mut new_rows, mut edits, mut filter_text, mut next_new, mut panel_open) =
+                (hidden, deleted, new_rows, edits, filter_text, next_new, state.columns_panel_open);
+            let column = m.ci.and_then(|ci| columns.peek().get(ci).cloned());
+            match m.a.as_str() {
+                "refresh" => load(false),
+                "save" => open_save(),
+                "panel" => panel_open.toggle(),
+                "new" => add_row(),
+                "form" => {
+                    let open = form.peek().is_some();
+                    form.set(if open { None } else { Some(m.rows.first().copied().unwrap_or(0)) });
+                }
+                // Marks the rows for deletion, or keeps them if all are marked already.
+                "delete" => {
+                    let keys: Vec<RowKey> = m.rows.iter().filter_map(|&i| keys_of(i).flatten()).collect();
+                    if !keys.is_empty() {
+                        let mut list = deleted.write();
+                        if keys.iter().all(|k| list.contains(k)) {
+                            list.retain(|k| !keys.contains(k));
+                        } else {
+                            for k in keys {
+                                if !list.contains(&k) {
+                                    list.push(k);
+                                }
+                            }
+                        }
+                    }
+                    if !m.news.is_empty() {
+                        new_rows.write().retain(|r| !m.news.contains(&r.id));
+                    }
+                }
+                "clone" => {
+                    for &i in &m.rows {
+                        copy(i);
+                    }
+                    let picked: Vec<NewRow> = new_rows.peek().iter().filter(|r| m.news.contains(&r.id)).cloned().collect();
+                    for mut r in picked {
+                        r.id = next_new();
+                        next_new += 1;
+                        new_rows.write().push(r);
+                    }
+                }
+                "null" => {
+                    let (Some(ci), Some(col)) = (m.ci, column) else { continue };
+                    for &i in &m.rows {
+                        let Some(Some(key)) = keys_of(i) else { continue };
+                        let loaded = rows.peek().get(i).and_then(|r| r.get(ci).cloned()).flatten();
+                        if deleted.peek().contains(&key) || !editable(&col.data_type, loaded.as_deref()) {
+                            continue;
+                        }
+                        record(&mut edits.write(), key, &col.name, loaded, None);
+                    }
+                    if !m.news.is_empty() {
+                        for r in new_rows.write().iter_mut().filter(|r| m.news.contains(&r.id)) {
+                            if let Some(v) = r.values.get_mut(ci) {
+                                *v = NewValue::Value(None);
+                            }
+                        }
+                    }
+                }
+                "hide" => {
+                    if let Some(col) = column {
+                        hidden.write().insert(col.name);
+                    }
+                }
+                "filter" => {
+                    let (Some(ci), Some(col), Some(&i)) = (m.ci, column, m.rows.first()) else { continue };
+                    let Some(value) = rows.peek().get(i).and_then(|r| r.get(ci).cloned()) else { continue };
+                    filter_text.write().insert(col.name, filter_for(value));
+                    apply();
+                }
+                "clearfilter" => {
+                    filter_text.write().clear();
+                    apply();
+                }
+                _ => {}
+            }
+        }
+    });
+
     // A row added in the grid: every cell editable, DEFAULT until given a value.
     let render_new = |n: usize| -> Element {
         let Some(row) = added.get(n).cloned() else { return rsx! {} };
         let rid = row.id;
         let cols = columns.read().clone();
         rsx! {
-            tr { key: "n{rid}", class: "new-row",
+            tr { key: "n{rid}", class: "new-row", "data-new": "{rid}",
                 td {
                     class: "rownum new-mark",
                     title: if row.copy_of.is_some() { "Copied row, not saved yet" } else { "New row, not saved yet" },
@@ -440,11 +526,14 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
             // Put focus back on the cell afterwards, so arrow keys carry on from it.
             // nth-child counts the row-number cell and skips hidden columns.
             let place = shown[..ci].iter().filter(|s| **s).count() + 2;
+            let in_form = form.peek().is_some();
             let refocus = move || {
-                let _ = document::eval(&format!(
-                    "setTimeout(() => document.querySelector('#grid-{grid_id} tbody tr:nth-child({}) > td:nth-child({place})')?.focus(), 0)",
-                    i + 1
-                ));
+                let target = if in_form {
+                    format!("#form-{grid_id} tbody tr[data-ci=\"{ci}\"] > td:nth-child(2)")
+                } else {
+                    format!("#grid-{grid_id} tbody tr:nth-child({}) > td:nth-child({place})", i + 1)
+                };
+                let _ = document::eval(&format!("setTimeout(() => document.querySelector('{target}')?.focus(), 0)"));
             };
             return rsx! {
                 td { class: "{class} editing",
@@ -519,6 +608,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
     };
     let active_filters = applied.read().iter().filter(|(c, v)| parse_filter(c, v).is_some()).count();
     let row_count = rows.read().len();
+    let form_row = form().filter(|&i| i < row_count);
     let summary = match (loading(), active_filters) {
         (true, _) => String::new(),
         (false, 0) => format!("{row_count} rows{}", if has_more() { "+" } else { "" }),
@@ -652,8 +742,74 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                         on_apply: move |_| apply(),
                         on_focus: focus_column,
                     }
-                    div { class: "grid-wrap",
-                        table { class: "grid", id: "grid-{grid_id}",
+                    if let Some(fi) = form_row {
+                        div { class: "grid-wrap form-wrap",
+                            div { class: "form-nav",
+                                button {
+                                    class: "icon-btn",
+                                    title: "Previous row",
+                                    disabled: fi == 0,
+                                    onclick: move |_| form.set(Some(fi - 1)),
+                                    Icon { icon: LdChevronLeft }
+                                }
+                                span { class: "muted num", "Row {fi + 1} of {row_count}" }
+                                button {
+                                    class: "icon-btn",
+                                    title: "Next row",
+                                    disabled: fi + 1 >= row_count,
+                                    onclick: move |_| form.set(Some(fi + 1)),
+                                    Icon { icon: LdChevronRight }
+                                }
+                                if keys.get(fi).cloned().flatten().is_some_and(|k| doomed.contains(&k)) {
+                                    span { class: "tag", "Marked for deletion" }
+                                }
+                                span { class: "spacer" }
+                                button {
+                                    class: "btn",
+                                    title: "Back to the grid (F4)",
+                                    onclick: move |_| form.set(None),
+                                    Icon { icon: LdTable }
+                                    "Grid"
+                                }
+                            }
+                            table {
+                                class: "grid form-grid",
+                                id: "form-{grid_id}",
+                                "data-grid": "{grid_id}",
+                                "data-kind": "form",
+                                "data-editable": "{pk_index.is_some()}",
+                                "data-dirty": "{change_count > 0}",
+                                "data-filtered": "{active_filters > 0}",
+                                tbody {
+                                    for (ci, c) in columns.read().iter().cloned().enumerate() {
+                                        if shown[ci] {
+                                            tr {
+                                                key: "{ci}",
+                                                "data-row": "{fi}",
+                                                "data-ci": "{ci}",
+                                                td {
+                                                    class: "rownum form-label",
+                                                    title: "{c.name} · {c.data_type}",
+                                                    span { class: "col-name", "{c.name}" }
+                                                    span { class: "col-type", "{c.data_type}" }
+                                                }
+                                                {render_cell(fi, ci, &rows.read()[fi].get(ci).cloned().flatten())}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    div { class: "grid-wrap", hidden: form_row.is_some(),
+                        table {
+                            class: "grid",
+                            id: "grid-{grid_id}",
+                            "data-grid": "{grid_id}",
+                            "data-kind": "table",
+                            "data-editable": "{pk_index.is_some()}",
+                            "data-dirty": "{change_count > 0}",
+                            "data-filtered": "{active_filters > 0}",
                             thead {
                                 tr {
                                     th { class: "rownum",
@@ -676,6 +832,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                                             th {
                                                 key: "{c.name}",
                                                 id: "g{grid_id}-c{ci}",
+                                                "data-ci": "{ci}",
                                                 class: "{cell_class(ci, false)}",
                                                 class: if menu() == Some(ci) { "menu-open" },
                                                 class: if date_pick() == Some(ci) { "menu-open" },
@@ -781,6 +938,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, visible: bool) -> Element 
                                         Line::Loaded(i) => rsx! {
                                             tr {
                                                 key: "{i}",
+                                                "data-row": "{i}",
                                                 class: match keys.get(i).cloned().flatten() {
                                                     Some(k) if doomed.contains(&k) => "deleted",
                                                     Some(k) if pending.iter().any(|e| e.key == k) => "edited",
@@ -949,6 +1107,27 @@ pub(crate) const COPY_TEXT: &str = r#"((text) => {
 pub(crate) const FLASH: Duration = Duration::from_secs(1);
 
 pub(crate) static NEXT_GRID_ID: AtomicU64 = AtomicU64::new(1);
+
+/// An action from a grid's right-click menu or shortcuts (`GRID_NAV`): loaded row indices,
+/// new row ids, and the grid column of the cell it came from.
+#[derive(serde::Deserialize)]
+pub(crate) struct GridAction {
+    pub a: String,
+    pub rows: Vec<usize>,
+    pub news: Vec<u64>,
+    pub ci: Option<usize>,
+}
+
+/// Receives the actions of the grid marked `data-grid="{grid_id}"`.
+pub(crate) fn grid_channel(grid_id: u64) -> document::Eval {
+    document::eval(&format!("(window.__nidoranGrids ??= {{}})[{grid_id}] = (m) => dioxus.send(m);"))
+}
+
+/// Filter input matching exactly `value`.
+// shortcut: a value with a comma becomes several `=` values (the syntax splits on commas).
+pub(crate) fn filter_for(value: Option<String>) -> String {
+    value.map_or_else(|| "NULL".into(), |v| format!("={v}"))
+}
 
 /// Left panel of a table tab: show/hide and jump to columns, and see/add/remove filters.
 /// Filters here edit the same state as the header inputs and apply on Enter.
@@ -1289,13 +1468,25 @@ if (!window.__nidoranGridNav) {
       tbody.__anchor = td.parentElement;
     }
   });
-  // A cell's value as shown (NULL is empty); quoted like a spreadsheet when it holds
-  // a tab, line break or quote, so pasting keeps rows and columns apart.
-  const cellText = (cell) => {
-    if (cell.classList.contains('null')) return '';
+  // A cell's value as shown; null for NULL.
+  const cellValue = (cell) => {
+    if (cell.classList.contains('null')) return null;
     const preview = cell.querySelector('.json-preview');
-    const v = (preview || cell).textContent;
-    return /[\t\n\r"]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+    return (preview || cell).textContent;
+  };
+  const dataCells = (tr) => Array.from(tr.children).filter((c) => !c.classList.contains('rownum'));
+  // NULL is empty; quoted like a spreadsheet when the value holds the separator, a line
+  // break or a quote, so pasting keeps rows and columns apart.
+  const quote = (sep) => (v) => v === null ? '' : (new RegExp('[' + sep + '\\n\\r"]').test(v) ? '"' + v.replace(/"/g, '""') + '"' : v);
+  const delimited = (sep, rows, headers) => {
+    const q = quote(sep);
+    const lines = rows.map((r) => dataCells(r).map((c) => q(cellValue(c))).join(sep));
+    if (headers) lines.unshift(headers.map(q).join(sep));
+    return lines.join('\n');
+  };
+  const headerNames = (tbody) => {
+    const tr = tbody.closest('table').querySelector('thead tr');
+    return tr ? dataCells(tr).map((th) => (th.querySelector('.col-name') || th).textContent) : [];
   };
   const copyText = (text) => {
     const ta = Object.assign(document.createElement('textarea'), { value: text });
@@ -1304,6 +1495,168 @@ if (!window.__nidoranGridNav) {
     document.execCommand('copy');
     ta.remove();
   };
+  // Brief confirmation on what was copied.
+  const flash = (els) => {
+    els.forEach((el) => el.setAttribute('data-copied', ''));
+    setTimeout(() => els.forEach((el) => el.removeAttribute('data-copied')), 400);
+  };
+  // Grid actions run in Rust: each grid registers a sender in __nidoranGrids under its
+  // data-grid id. The target is the highlighted rows, else the cell's row.
+  const send = (grid, a, td) => {
+    const f = window.__nidoranGrids && window.__nidoranGrids[grid.dataset.grid];
+    if (!f) return;
+    const tbody = grid.querySelector('tbody');
+    const sel = tbody ? Array.from(tbody.querySelectorAll('tr[data-selected]')) : [];
+    const own = td && td.parentElement;
+    const trs = own && !own.hasAttribute('data-selected') ? [own] : sel.length ? sel : own ? [own] : [];
+    const ids = (k) => [...new Set(trs.map((r) => r.dataset[k]).filter((v) => v !== undefined).map(Number))];
+    f({ a, rows: ids('row'), news: ids('new'), ci: td ? colIndex(td) : null });
+  };
+  // Grid column index of a cell: from its row in the form view, else from its header.
+  const colIndex = (td) => {
+    const tr = td.parentElement;
+    if (tr.dataset.ci !== undefined) return Number(tr.dataset.ci);
+    const head = td.closest('table').querySelector('thead tr');
+    const th = head && dataCells(head)[dataCells(tr).indexOf(td)];
+    return th && th.dataset.ci !== undefined ? Number(th.dataset.ci) : null;
+  };
+  const findColumn = (grid) => {
+    const panel = grid.closest('.table-body') && grid.closest('.table-body').querySelector('.col-panel');
+    if (!panel) return;
+    if (panel.classList.contains('collapsed')) panel.querySelector('.col-rail').click();
+    setTimeout(() => {
+      const input = panel.querySelector('input[type=search]');
+      if (input) { input.focus(); input.select(); }
+    }, 60);
+  };
+  // Shortcuts, in a grid cell or (for whole-grid ones) anywhere in the tab outside a text field.
+  const SHORTCUTS = {
+    '+f5': 'refresh', 'C+r': 'refresh', '+f4': 'form', 'C+l': 'panel', 'C+delete': 'delete',
+    '+insert': 'new', 'CS+c': 'clone', 'C+0': 'null', 'C+h': 'hide', 'CS+f': 'filter', 'CS+e': 'clearfilter',
+  };
+  const CELL_ONLY = ['null', 'hide', 'filter'];
+  document.addEventListener('keydown', (e) => {
+    if (e.altKey) return;
+    const combo = (e.ctrlKey || e.metaKey ? 'C' : '') + (e.shiftKey ? 'S' : '') + '+' + e.key.toLowerCase();
+    const a = SHORTCUTS[combo];
+    if (!a) return;
+    // Never let F5 / Ctrl+R reload the app's page.
+    if (a === 'refresh') e.preventDefault();
+    const t = e.target;
+    if (!t || !t.closest || t.closest('input, textarea, select, [contenteditable=""], [contenteditable=true]')) return;
+    const td = t.closest('.grid tbody td');
+    const grid = td ? td.closest('[data-grid]')
+      : Array.from(document.querySelectorAll('.main [data-grid]')).find((g) => g.offsetParent !== null);
+    if (!grid || (!td && CELL_ONLY.includes(a))) return;
+    e.preventDefault();
+    send(grid, a, td);
+  });
+  const closeMenu = () => document.querySelectorAll('.grid-menu-backdrop, .grid-menu').forEach((el) => el.remove());
+  // Right-click (long-press on touch) on a cell: grid actions and copy formats.
+  document.addEventListener('contextmenu', (e) => {
+    const td = e.target.closest ? e.target.closest('.grid tbody td') : null;
+    const grid = td && td.closest('[data-grid]');
+    if (!grid || td.classList.contains('editing')) return;
+    e.preventDefault();
+    closeMenu();
+    const tbody = td.closest('tbody');
+    const tr = td.parentElement;
+    if (!tr.hasAttribute('data-selected')) {
+      clear(tbody);
+      tbody.__anchor = tr;
+    }
+    const sel = Array.from(tbody.querySelectorAll('tr[data-selected]'));
+    const rows = sel.length ? sel : [tr];
+    const kind = grid.dataset.kind; // table, form or result
+    const table = kind !== 'result';
+    const form = kind === 'form';
+    const locked = grid.dataset.editable !== 'true';
+    const copy = (text, els) => () => { copyText(text()); flash(els || rows); };
+    const act = (a) => () => send(grid, a, td);
+    const copyCell = ['Copy cell', null, copy(() => cellValue(td) ?? '', [td])];
+    const items = [
+      table && ['Refresh', 'F5 | Ctrl+R', act('refresh')],
+      form ? copyCell : ['Copy without headers', 'Ctrl+C', copy(() => delimited('\t', rows, null))],
+      !form && ['Copy advanced', null, null, [
+        copyCell,
+        ['Copy with headers', null, copy(() => delimited('\t', rows, headerNames(tbody)))],
+        ['Copy as CSV', null, copy(() => delimited(',', rows, headerNames(tbody)))],
+        ['Copy as JSON', null, copy(() => {
+          const names = headerNames(tbody);
+          const objs = rows.map((r) => Object.fromEntries(dataCells(r).map((c, i) => [names[i], cellValue(c)])));
+          return JSON.stringify(objs.length === 1 ? objs[0] : objs, null, 2);
+        })],
+      ]],
+      table && [form ? 'Switch to grid' : 'Switch to form', 'F4', act('form')],
+      ['Toggle left panel', 'Ctrl+L', act('panel')],
+      table && '-',
+      table && ['Save', 'Ctrl+S', act('save'), null, grid.dataset.dirty !== 'true'],
+      table && ['Delete row(s)', 'Ctrl+Delete', act('delete'), null, locked],
+      table && ['New row', 'Insert', act('new')],
+      table && ['Clone row(s)', 'Ctrl+Shift+C', act('clone'), null, locked],
+      table && ['Set NULL', 'Ctrl+0', act('null'), null, locked],
+      '-',
+      ['Find column', 'Ctrl+F', () => findColumn(grid)],
+      ['Hide column', 'Ctrl+H', act('hide')],
+      ['Filter selected value', 'Ctrl+Shift+F', act('filter')],
+      ['Clear filter', 'Ctrl+Shift+E', act('clearfilter'), null, grid.dataset.filtered !== 'true'],
+    ].filter(Boolean);
+    const build = (list, cls) => {
+      const menu = Object.assign(document.createElement('div'), { className: cls, tabIndex: -1 });
+      menu.setAttribute('role', 'menu');
+      for (const item of list) {
+        if (item === '-') {
+          menu.appendChild(Object.assign(document.createElement('div'), { className: 'menu-sep' }));
+          continue;
+        }
+        const [label, keys, run, sub, disabled] = item;
+        const b = Object.assign(document.createElement('button'), { className: 'menu-item', disabled: !!disabled });
+        b.setAttribute('role', 'menuitem');
+        b.append(Object.assign(document.createElement('span'), { textContent: label }));
+        if (keys) b.append(Object.assign(document.createElement('span'), { className: 'menu-key', textContent: keys }));
+        if (sub) {
+          b.append(Object.assign(document.createElement('span'), { className: 'menu-key', textContent: '›' }));
+          b.setAttribute('aria-haspopup', 'menu');
+          const wrap = Object.assign(document.createElement('div'), { className: 'menu-sub' });
+          wrap.append(b, build(sub, 'menu submenu'));
+          menu.appendChild(wrap);
+          continue;
+        }
+        b.addEventListener('click', () => {
+          closeMenu();
+          run();
+          td.focus({ preventScroll: true });
+        });
+        menu.appendChild(b);
+      }
+      return menu;
+    };
+    const backdrop = Object.assign(document.createElement('div'), { className: 'menu-backdrop grid-menu-backdrop' });
+    backdrop.addEventListener('mousedown', (ev) => { ev.stopPropagation(); closeMenu(); });
+    backdrop.addEventListener('contextmenu', (ev) => { ev.preventDefault(); closeMenu(); });
+    const menu = build(items, 'menu grid-menu');
+    menu.addEventListener('mousedown', (ev) => ev.stopPropagation()); // keep the row highlight
+    menu.addEventListener('keydown', (ev) => {
+      const list = ev.target.closest('.menu');
+      const btns = Array.from(list.querySelectorAll(':scope > .menu-item:not(:disabled), :scope > .menu-sub > .menu-item'));
+      const i = btns.indexOf(document.activeElement);
+      const sub = document.activeElement.parentElement.classList.contains('menu-sub') && document.activeElement.nextElementSibling;
+      if (ev.key === 'Escape') { closeMenu(); td.focus({ preventScroll: true }); }
+      else if (ev.key === 'ArrowDown') btns[(i + 1) % btns.length].focus();
+      else if (ev.key === 'ArrowUp') btns[(i - 1 + btns.length) % btns.length].focus();
+      else if ((ev.key === 'ArrowRight' || ev.key === 'Enter') && sub) sub.querySelector('.menu-item').focus();
+      else if (ev.key === 'ArrowLeft' && list.classList.contains('submenu')) list.previousElementSibling.focus();
+      else return;
+      ev.preventDefault();
+    });
+    document.body.append(backdrop, menu);
+    // Keep the menu on screen; open submenus to the left when there's no room on the right.
+    const r = menu.getBoundingClientRect();
+    menu.style.left = Math.max(4, Math.min(e.clientX, innerWidth - r.width - 4)) + 'px';
+    menu.style.top = Math.max(4, Math.min(e.clientY, innerHeight - r.height - 4)) + 'px';
+    if (menu.getBoundingClientRect().right + 220 > innerWidth) menu.classList.add('flip');
+    menu.querySelector('.menu-item:not(:disabled)').focus();
+  });
   document.addEventListener('keydown', (e) => {
     const td = e.target;
     if (!(td instanceof HTMLTableCellElement) || !td.closest('.grid tbody')) return;
@@ -1314,15 +1667,9 @@ if (!window.__nidoranGridNav) {
       const sel = window.getSelection();
       if (sel && !sel.isCollapsed && sel.toString()) return;
       const rows = Array.from(tbody.querySelectorAll('tr[data-selected]'));
-      const text = rows.length
-        ? rows.map((r) => Array.from(r.children).filter((c) => !c.classList.contains('rownum')).map(cellText).join('\t')).join('\n')
-        : cellText(td);
       e.preventDefault();
-      copyText(text);
-      // Brief confirmation on what was copied.
-      const copied = rows.length ? rows : [td];
-      copied.forEach((el) => el.setAttribute('data-copied', ''));
-      setTimeout(() => copied.forEach((el) => el.removeAttribute('data-copied')), 400);
+      copyText(rows.length ? delimited('\t', rows, null) : quote('\t')(cellValue(td)));
+      flash(rows.length ? rows : [td]);
       return;
     }
     if (e.altKey || e.ctrlKey || e.metaKey) return;
