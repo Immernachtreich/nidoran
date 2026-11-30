@@ -1446,3 +1446,17 @@ th:hover .col-menu-btn, .col-menu-btn.on { opacity: 1; }
 
 /* Flash after Ctrl+C copies rows or a cell */
 .grid tbody tr[data-copied] td, .grid tbody td[data-copied] { background-image: linear-gradient(rgba(234, 172, 139, 0.35), rgba(234, 172, 139, 0.35)); }
+
+/* Long connection names truncate instead of wrapping over the buttons. */
+.table-title .muted { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Hover tint is translucent; keep the sticky row numbers opaque so scrolled cells don't show through. */
+.grid tbody tr td.rownum { background-color: var(--panel); }
+
+@media (max-width: 640px) {
+  .table-head { flex-wrap: wrap; padding: 10px 12px; }
+  .table-head .spacer { display: none; }
+  /* Title gets its own line; actions wrap below it. */
+  .table-title { flex: 1 1 calc(100% - 40px); }
+  .table-head .btn { flex-shrink: 0; white-space: nowrap; }
+  .head-icons { margin-left: auto; }
+}

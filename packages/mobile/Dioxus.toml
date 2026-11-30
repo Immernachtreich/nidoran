@@ -1,0 +1,11 @@
+[application]
+name = "nidoran"
+
+[bundle]
+identifier = "dev.immernachtreich.nidoran"
+publisher = "Immernachtreich"
+short_description = "Database viewer for Postgres, MySQL and SQLite"
+icon = ["../../icons/512.png"]
+
+# Release signing is added by CI from repo secrets (.github/workflows/release.yml).
+# Without it the APK is signed with the debug key.

@@ -11,3 +11,7 @@ ui = { workspace = true, features = ["desktop"] }
 default = ["desktop"]
 desktop = ["dioxus/desktop"]
 
+
+[[bin]]
+name = "nidoran"
+path = "src/main.rs"
