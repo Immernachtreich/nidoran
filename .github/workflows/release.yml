@@ -62,9 +62,12 @@ jobs:
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
       - uses: android-actions/setup-android@v3
+        # Default also installs the legacy 'tools' package, which cmdline-tools 16 no longer has.
+        with: { packages: platform-tools }
       - name: NDK
         run: |
-          sdkmanager --install "ndk;${NDK_VERSION}"
+          # The runner image usually ships this NDK; downloading it takes minutes.
+          test -d "$ANDROID_HOME/ndk/${NDK_VERSION}" || sdkmanager --install "ndk;${NDK_VERSION}"
           echo "NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
       - uses: cargo-bins/cargo-binstall@main
       - run: cargo binstall -y dioxus-cli@${{ env.DX_VERSION }}
