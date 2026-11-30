@@ -349,6 +349,11 @@ enum Status {
 
 #[component]
 pub fn App() -> Element {
+    // Styles are sized in px for a compact look; scale the whole page up a notch on desktop.
+    #[cfg(feature = "desktop")]
+    use_hook(|| {
+        let _ = dioxus::desktop::window().webview.zoom(1.15);
+    });
     let state = use_context_provider(|| {
         let data = store::load();
         AppState {

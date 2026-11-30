@@ -874,16 +874,17 @@ th:hover .col-menu-btn, .col-menu-btn.on { opacity: 1; }
 .menu-sep { height: 1px; margin: 4px 2px; background: var(--border); }
 
 /* Pinned tables */
-.pin-btn { margin-left: auto; width: 18px; height: 18px; flex-shrink: 0; visibility: hidden; }
-.tree-item:hover .pin-btn { visibility: visible; }
+.pin-btn { margin-left: auto; width: 18px; height: 18px; flex-shrink: 0; display: none; }
+.tree-item:hover .pin-btn, .pin-btn.on { display: grid; }
 .pin-btn.on { color: var(--peach); }
 .pin-mark { display: flex; color: var(--peach); }
 .pin-mark svg { width: 12px; height: 12px; }
 .group-head.static { cursor: default; }
 
 /* Object actions menu (right-click or ⋯ on a sidebar table) */
-.more-btn { width: 18px; height: 18px; flex-shrink: 0; visibility: hidden; }
-.tree-item:hover .more-btn, .tree-item:focus-within .more-btn, .tree-item:focus-within .pin-btn { visibility: visible; }
+/* display, not visibility: hidden buttons must not reserve width the name and detail could use. */
+.more-btn { width: 18px; height: 18px; flex-shrink: 0; display: none; }
+.tree-item:hover .more-btn, .tree-item:focus-within .more-btn, .tree-item:focus-within .pin-btn { display: grid; }
 .menu-backdrop { position: fixed; inset: 0; z-index: 30; }
 .menu {
   position: fixed;
@@ -1189,7 +1190,6 @@ th:hover .col-menu-btn, .col-menu-btn.on { opacity: 1; }
 .btn-danger-solid:hover { filter: brightness(1.08); }
 
 .dirty-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--peach); flex-shrink: 0; }
-.tree-item:focus-within .more-btn { visibility: visible; }
 .confirm-delete { color: var(--err); width: 18px; height: 18px; }
 
 /* New and copied rows */
