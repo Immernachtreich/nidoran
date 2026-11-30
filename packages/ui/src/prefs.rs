@@ -1,0 +1,325 @@
+//! User preferences: a theme preset, colour overrides on top of it, and text size.
+//! Saved in `Data.prefs`; applied as CSS custom properties that override `:root` in app.css.
+
+use std::collections::BTreeMap;
+
+use dioxus::prelude::*;
+use dioxus_free_icons::{
+    icons::ld_icons::{LdCheck, LdRotateCcw, LdX},
+    Icon,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::app::AppState;
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    /// Id of a [`PRESETS`] entry.
+    pub theme: String,
+    /// Colour token (without `--`) to `#rrggbb`, overriding the preset.
+    pub colors: BTreeMap<String, String>,
+    /// Text and UI size, in percent.
+    pub text_size: u32,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { theme: PRESETS[0].id.into(), colors: BTreeMap::new(), text_size: 100 }
+    }
+}
+
+pub const TEXT_SIZES: std::ops::RangeInclusive<u32> = 80..=150;
+
+/// Editable colour tokens of app.css, with labels, by group.
+pub const TOKENS: [(&str, &[(&str, &str)]); 4] = [
+    (
+        "Surfaces",
+        &[
+            ("bg", "Background"),
+            ("panel", "Panels"),
+            ("card", "Cards and menus"),
+            ("input", "Inputs"),
+            ("border", "Borders"),
+            ("navy", "Strong borders"),
+        ],
+    ),
+    ("Text", &[("text", "Text"), ("muted", "Secondary text"), ("faint", "Faint text")]),
+    (
+        "Accents",
+        &[
+            ("coral", "Accent"),
+            ("peach", "Highlight"),
+            ("plum", "Selection"),
+            ("rose", "Types and tags"),
+            ("err", "Errors"),
+        ],
+    ),
+    ("Code", &[("sx-fn", "Functions and keys"), ("sx-num", "Numbers"), ("sx-param", "Parameters")]),
+];
+
+pub struct Preset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub light: bool,
+    /// Every token in [`TOKENS`], in that order.
+    pub colors: [&'static str; 17],
+}
+
+pub const PRESETS: [Preset; 5] = [
+    Preset {
+        id: "nidoran",
+        name: "Nidoran",
+        light: false,
+        colors: [
+            "#0e141c", "#121a25", "#16202d", "#0c1118", "#233144", "#355070", "#eee7e4", "#a39aae", "#6c6a80",
+            "#e56b6f", "#eaac8b", "#6d597a", "#b56576", "#f08487", "#8fb3d9", "#d7a8e0", "#8fd9c4",
+        ],
+    },
+    Preset {
+        id: "midnight",
+        name: "Midnight",
+        light: false,
+        colors: [
+            "#0d1117", "#11161d", "#161b22", "#0b0f14", "#232a33", "#30394a", "#e6edf3", "#9aa5b1", "#6b7480",
+            "#4f8ff7", "#e3b341", "#5a4f9a", "#c06c9a", "#f47067", "#79c0ff", "#d2a8ff", "#7ee2c4",
+        ],
+    },
+    Preset {
+        id: "forest",
+        name: "Forest",
+        light: false,
+        colors: [
+            "#0f1512", "#131b17", "#18221d", "#0b100d", "#24322b", "#34493e", "#e6ede8", "#9fb0a6", "#6b7d72",
+            "#5fbf8a", "#e0b872", "#4d6b5c", "#b07a8a", "#ef7b7b", "#8cc7e0", "#d4b0e0", "#a0e0b0",
+        ],
+    },
+    Preset {
+        id: "ember",
+        name: "Ember",
+        light: false,
+        colors: [
+            "#15110f", "#1b1613", "#221c18", "#100c0a", "#33291f", "#4a3a2c", "#f0e6dc", "#b3a493", "#7d6f61",
+            "#f0883e", "#f2c46d", "#7a5c4a", "#c96b5a", "#f07a7a", "#8fb8d9", "#e0a8c8", "#9fd9b8",
+        ],
+    },
+    Preset {
+        id: "daylight",
+        name: "Daylight",
+        light: true,
+        colors: [
+            "#f6f7f9", "#eef0f4", "#ffffff", "#ffffff", "#d9dee6", "#b8c2d1", "#1d2430", "#5b6575", "#8a93a3",
+            "#d9485f", "#b8621b", "#8e6bb8", "#a8436a", "#c4314b", "#2b6cb0", "#8a3fa0", "#1f8a70",
+        ],
+    },
+];
+
+fn token_names() -> impl Iterator<Item = &'static str> {
+    TOKENS.iter().flat_map(|(_, list)| list.iter().map(|(name, _)| *name))
+}
+
+fn preset(id: &str) -> &'static Preset {
+    PRESETS.iter().find(|p| p.id == id).unwrap_or(&PRESETS[0])
+}
+
+/// `#rgb` or `#rrggbb`; anything else (e.g. from an edited or imported file) is ignored.
+fn is_hex_color(v: &str) -> bool {
+    v.strip_prefix('#').is_some_and(|h| matches!(h.len(), 3 | 6) && h.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+impl Prefs {
+    /// The colour shown for `token`: the override if valid, else the preset's.
+    pub fn color(&self, token: &str) -> String {
+        match self.colors.get(token).filter(|v| is_hex_color(v)) {
+            Some(v) => v.clone(),
+            None => {
+                let i = token_names().position(|t| t == token).unwrap_or(0);
+                preset(&self.theme).colors[i].into()
+            }
+        }
+    }
+
+    pub fn text_size(&self) -> u32 {
+        self.text_size.clamp(*TEXT_SIZES.start(), *TEXT_SIZES.end())
+    }
+
+    /// CSS overriding app.css's `:root` tokens.
+    pub fn css(&self) -> String {
+        let mut css = String::from(":root {");
+        for t in token_names() {
+            css += &format!(" --{t}: {};", self.color(t));
+        }
+        css += if preset(&self.theme).light { " color-scheme: light; }" } else { " color-scheme: dark; }" };
+        // Desktop scales through the webview's zoom (see App); elsewhere through CSS.
+        if !cfg!(feature = "desktop") {
+            css += &format!(" html {{ zoom: {}%; }}", self.text_size());
+        }
+        css
+    }
+}
+
+/// Theme presets, colour overrides and text size. Changes apply live and are saved
+/// when committed (a picked colour, a released slider).
+#[component]
+pub fn PrefsDialog(open: Signal<bool>) -> Element {
+    let state = use_context::<AppState>();
+    let mut data = state.data;
+    let prefs = data.read().prefs.clone();
+    // Shown while dragging; applied on release, since zooming under the pointer moves the slider.
+    let mut size = use_signal(|| prefs.text_size());
+    let save = move || state.update(|_| {});
+    let mut close = move || {
+        save();
+        open.set(false);
+    };
+
+    rsx! {
+        div { class: "modal-backdrop", onclick: move |_| close() }
+        div {
+            class: "modal prefs",
+            role: "dialog",
+            aria_label: "Preferences",
+            tabindex: -1,
+            onmounted: move |e| async move {
+                let _ = e.set_focus(true).await;
+            },
+            onkeydown: move |e| {
+                if e.key() == Key::Escape {
+                    close();
+                }
+            },
+            div { class: "guide-head",
+                span { class: "modal-title", "Preferences" }
+                button {
+                    class: "icon-btn",
+                    title: "Close",
+                    onclick: move |_| close(),
+                    Icon { icon: LdX }
+                }
+            }
+            div { class: "prefs-body",
+                span { class: "section-label", "Theme" }
+                div { class: "theme-list",
+                    for p in PRESETS.iter() {
+                        button {
+                            key: "{p.id}",
+                            class: if prefs.theme == p.id { "theme-card on" } else { "theme-card" },
+                            title: "Use the {p.name} theme (resets custom colours)",
+                            // Picking a theme starts over from its colours.
+                            onclick: move |_| {
+                                state
+                                    .update(|d| {
+                                        d.prefs.theme = p.id.into();
+                                        d.prefs.colors.clear();
+                                    })
+                            },
+                            span {
+                                class: "theme-swatches",
+                                style: "background: {p.colors[0]}",
+                                for c in [p.colors[9], p.colors[10], p.colors[11], p.colors[6]] {
+                                    span { style: "background: {c}" }
+                                }
+                            }
+                            span { class: "theme-name",
+                                if prefs.theme == p.id {
+                                    Icon { icon: LdCheck }
+                                }
+                                "{p.name}"
+                            }
+                        }
+                    }
+                }
+                div { class: "prefs-row",
+                    span { class: "section-label", "Text size" }
+                    input {
+                        r#type: "range",
+                        min: "{TEXT_SIZES.start()}",
+                        max: "{TEXT_SIZES.end()}",
+                        step: "5",
+                        value: "{size}",
+                        oninput: move |e| {
+                            if let Ok(v) = e.value().parse() {
+                                size.set(v);
+                            }
+                        },
+                        onchange: move |_| state.update(|d| d.prefs.text_size = size()),
+                    }
+                    span { class: "num prefs-value", "{size}%" }
+                    button {
+                        class: "icon-btn",
+                        title: "Reset to 100%",
+                        disabled: size() == 100,
+                        onclick: move |_| {
+                            size.set(100);
+                            state.update(|d| d.prefs.text_size = 100);
+                        },
+                        Icon { icon: LdRotateCcw }
+                    }
+                }
+                div { class: "prefs-row",
+                    span { class: "section-label", "Colours" }
+                    span { class: "spacer" }
+                    button {
+                        class: "btn",
+                        disabled: prefs.colors.is_empty(),
+                        onclick: move |_| state.update(|d| d.prefs.colors.clear()),
+                        Icon { icon: LdRotateCcw }
+                        "Reset to theme"
+                    }
+                }
+                for (group, list) in TOKENS {
+                    div { key: "{group}", class: "color-group",
+                        span { class: "muted color-group-name", "{group}" }
+                        for (token, label) in list.iter().copied() {
+                            label { key: "{token}", class: "color-field",
+                                input {
+                                    r#type: "color",
+                                    value: prefs.color(token),
+                                    oninput: move |e| {
+                                        data.write().prefs.colors.insert(token.into(), e.value());
+                                    },
+                                    onchange: move |_| save(),
+                                }
+                                span { "{label}" }
+                                if prefs.colors.contains_key(token) {
+                                    span {
+                                        class: "muted",
+                                        title: "Changed from the theme",
+                                        "•"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_cover_every_token_with_valid_colours() {
+        assert_eq!(token_names().count(), 17);
+        for p in PRESETS {
+            assert!(p.colors.iter().all(|c| is_hex_color(c)), "{}", p.id);
+        }
+    }
+
+    #[test]
+    fn overrides_apply_and_bad_values_fall_back() {
+        let mut prefs = Prefs { theme: "daylight".into(), ..Default::default() };
+        assert_eq!(prefs.color("bg"), "#f6f7f9");
+        prefs.colors.insert("bg".into(), "#123456".into());
+        prefs.colors.insert("text".into(), "red; } body { display: none".into());
+        assert_eq!(prefs.color("bg"), "#123456");
+        assert_eq!(prefs.color("text"), "#1d2430");
+        let css = prefs.css();
+        assert!(css.contains("--bg: #123456;") && css.contains("color-scheme: light") && !css.contains("display"));
+        // Unknown theme ids fall back to the first preset.
+        assert_eq!(Prefs { theme: "gone".into(), ..Default::default() }.color("bg"), PRESETS[0].colors[0]);
+    }
+}

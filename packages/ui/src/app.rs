@@ -349,11 +349,6 @@ enum Status {
 
 #[component]
 pub fn App() -> Element {
-    // Styles are sized in px for a compact look; scale the whole page up a notch on desktop.
-    #[cfg(feature = "desktop")]
-    use_hook(|| {
-        let _ = dioxus::desktop::window().webview.zoom(1.15);
-    });
     let state = use_context_provider(|| {
         let data = store::load();
         AppState {
@@ -380,6 +375,14 @@ pub fn App() -> Element {
             query_log: Signal::new(querylog::load()),
         }
     });
+    // Styles are sized in px for a compact look; on desktop the whole page is scaled up a
+    // notch, times the user's text size. (Other platforms scale with CSS, see `Prefs::css`.)
+    #[cfg(feature = "desktop")]
+    use_effect(move || {
+        let size = state.data.read().prefs.text_size();
+        let _ = dioxus::desktop::window().webview.zoom(1.15 * f64::from(size) / 100.0);
+    });
+    let theme_css = state.data.read().prefs.css();
     let show_table = !(state.form_open)() && state.active_tab.read().is_some();
     let focused = state.focused.read().filter(|id| state.sessions.read().contains_key(id));
 
@@ -416,6 +419,8 @@ pub fn App() -> Element {
         document::Style {
             "@font-face {{ font-family: 'Inter'; src: url('{INTER_FONT}') format('woff2'); font-weight: 100 900; font-display: swap; }}"
         }
+        // The user's theme; comes after app.css so its `:root` wins.
+        style { {theme_css} }
         div {
             class: if resizing() { "shell resizing" } else { "shell" },
             style: "--sidebar-w: {sidebar_width}px",

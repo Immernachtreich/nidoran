@@ -10,6 +10,7 @@ mod hero;
 mod import;
 mod importwizard;
 mod json;
+mod prefs;
 mod query;
 mod querylog;
 mod results;

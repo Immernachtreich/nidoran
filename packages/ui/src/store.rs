@@ -36,6 +36,8 @@ pub struct Data {
     pub queries: Vec<SavedQuery>,
     /// Queries run, newest first, at most [`HISTORY_LIMIT`].
     pub history: Vec<HistoryEntry>,
+    /// Theme and text size.
+    pub prefs: crate::prefs::Prefs,
 }
 
 /// Runs kept in the history.

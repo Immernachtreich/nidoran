@@ -9,11 +9,12 @@ use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
         LdDownload, LdChevronRight, LdCircleAlert, LdDatabase, LdFolder, LdFolderOpen, LdFolderPlus,
-        LdBan, LdCircleArrowUp, LdLoaderCircle, LdScrollText, LdPalette, LdPencil, LdPlus, LdTrash2, LdUnplug,
+        LdBan, LdCircleArrowUp, LdLoaderCircle, LdScrollText, LdSettings2, LdPalette, LdPencil, LdPlus, LdTrash2, LdUnplug,
     },
     Icon,
 };
 
+use crate::prefs::PrefsDialog;
 use crate::{
     app::{engine_icon, AppState, Collapse, SearchBox, COLORS},
     export::ExportDialog,
@@ -187,6 +188,7 @@ pub fn Sidebar() -> Element {
 
     let mut exporting = use_signal(|| false);
     let mut logging = use_signal(|| false);
+    let mut prefs_open = use_signal(|| false);
     // Checked once at startup; failures (offline, rate limit) just hide the button.
     let latest = use_resource(update::check);
     let mut updating = use_signal(|| false);
@@ -253,12 +255,22 @@ pub fn Sidebar() -> Element {
                         onclick: move |_| logging.set(true),
                         Icon { icon: LdScrollText }
                     }
+                    button {
+                        class: "icon-btn",
+                        title: "Preferences (theme, text size)",
+                        onmousedown: move |e| e.stop_propagation(),
+                        onclick: move |_| prefs_open.set(true),
+                        Icon { icon: LdSettings2 }
+                    }
                 }
                 if exporting() {
                     ExportDialog { open: exporting }
                 }
                 if logging() {
                     QueryLogDialog { open: logging }
+                }
+                if prefs_open() {
+                    PrefsDialog { open: prefs_open }
                 }
             }
             div {
