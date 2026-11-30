@@ -81,11 +81,12 @@ jobs:
         if: env.KEYSTORE_B64 != ''
         working-directory: packages/mobile
         run: |
-          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          # dx resolves jks_file relative to the workspace root, so absolute paths break.
+          echo "$KEYSTORE_B64" | base64 -d > "$GITHUB_WORKSPACE/release.jks"
           cat >> Dioxus.toml <<TOML
 
           [bundle.android]
-          jks_file = "$RUNNER_TEMP/release.jks"
+          jks_file = "release.jks"
           jks_password = "$KEYSTORE_PASSWORD"
           key_alias = "$KEY_ALIAS"
           key_password = "$KEY_PASSWORD"
