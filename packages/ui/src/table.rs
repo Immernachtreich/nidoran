@@ -12,7 +12,7 @@ use dioxus_free_icons::{
     icons::ld_icons::{
         LdCalendarDays,
         LdBraces, LdGroup, LdSigma, LdArrowDown, LdArrowUp, LdArrowUpRight, LdChevronDown, LdChevronLeft, LdChevronRight, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
-        LdPanelLeftClose, LdPanelLeftOpen, LdCopyPlus, LdDownload, LdPlus, LdRedo2, LdTrash2, LdUndo2, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX,
+        LdPanelLeftClose, LdPanelLeftOpen, LdDownload, LdPlus, LdRedo2, LdUndo2, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX,
     },
     Icon,
 };
@@ -240,18 +240,6 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
         let id = next_new();
         next_new += 1;
         new_rows.write().push(copy_row(id, key, &row, &edits.peek(), &pk, &columns.peek()));
-    };
-
-    let toggle_delete = move |i: usize| {
-        let mut deleted = deleted;
-        let Some(Some(key)) = keys_of(i) else { return };
-        let mut list = deleted.write();
-        match list.iter().position(|k| *k == key) {
-            Some(at) => {
-                list.remove(at);
-            }
-            None => list.push(key),
-        }
     };
 
     let open_save = move || {
@@ -1046,34 +1034,8 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                                                     Some(k) if pending.iter().any(|e| e.key == k) => "edited",
                                                     _ => "",
                                                 },
-                                                td { class: "rownum",
-                                                    span { class: "rownum-n", "{i + 1}" }
-                                                    if let Some(k) = keys.get(i).cloned().flatten() {
-                                                        span { class: "row-actions",
-                                                            button {
-                                                                class: "icon-btn",
-                                                                title: "Copy this row below (saved only when you save)",
-                                                                onclick: move |_| copy(i),
-                                                                Icon { icon: LdCopyPlus }
-                                                            }
-                                                            if doomed.contains(&k) {
-                                                                button {
-                                                                    class: "icon-btn",
-                                                                    title: "Keep this row",
-                                                                    onclick: move |_| toggle_delete(i),
-                                                                    Icon { icon: LdUndo2 }
-                                                                }
-                                                            } else {
-                                                                button {
-                                                                    class: "icon-btn danger",
-                                                                    title: "Delete this row (saved only when you save)",
-                                                                    onclick: move |_| toggle_delete(i),
-                                                                    Icon { icon: LdTrash2 }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
+                                                // Row actions live in the right-click menu and shortcuts (Ctrl+Delete, Ctrl+Shift+C).
+                                                td { class: "rownum", "{i + 1}" }
                                                 for (ci, cell) in rows.read().get(i).cloned().unwrap_or_default().iter().enumerate() {
                                                     if shown.get(ci).copied().unwrap_or(true) {
                                                         {render_cell(i, ci, cell)}
@@ -1128,7 +1090,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                     ondoubleclick: move |_| split.set(0.4),
                 }
                 div { class: "group-panel", style: "height: {split() * 100.0}%",
-                    div { class: "group-head",
+                    div { class: "grouped-head",
                         span { class: "section-label", "Grouped" }
                         for name in group() {
                             span { key: "g{name}", class: "chip",
@@ -1395,7 +1357,8 @@ pub(crate) fn ColumnsPanel(
             button {
                 class: "icon-btn col-rail",
                 title: "Show columns panel",
-                tabindex: if open() { "-1" } else { "0" },
+                // Clipped away when collapsed; kept for the Ctrl+F script, which clicks it.
+                tabindex: "-1",
                 onclick: move |_| open.set(true),
                 Icon { icon: LdPanelLeftOpen }
             }

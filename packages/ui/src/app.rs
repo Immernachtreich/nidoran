@@ -359,6 +359,75 @@ fn system_text_scale() -> f64 {
     1.0
 }
 
+/// The window is undecorated (see the desktop launcher); this is its title bar: a drag
+/// area (double-click maximizes) and minimize / maximize / close in the theme's colours.
+#[component]
+fn TitleBar() -> Element {
+    #[cfg(feature = "desktop")]
+    {
+        use dioxus::desktop::window;
+        use dioxus_free_icons::icons::ld_icons::{LdCopy, LdMinus, LdSquare, LdX};
+        // Tracked here: maximizing through the window manager isn't seen until the next click.
+        let mut maximized = use_signal(|| window().is_maximized());
+        let mut last_press = use_signal(|| None::<std::time::Instant>);
+        let mut toggle = move || {
+            let next = !window().is_maximized();
+            window().set_maximized(next);
+            maximized.set(next);
+        };
+        rsx! {
+            header {
+                class: "titlebar",
+                // A drag grabs the pointer, so no dblclick event follows; spot the second
+                // press of a double-click here instead.
+                onmousedown: move |e| {
+                    if e.trigger_button() != Some(dioxus::html::input_data::MouseButton::Primary) {
+                        return;
+                    }
+                    let now = std::time::Instant::now();
+                    let double = last_press()
+                        .is_some_and(|t| now.duration_since(t).as_millis() < 400);
+                    last_press.set(if double { None } else { Some(now) });
+                    if double {
+                        toggle();
+                    } else {
+                        window().drag();
+                    }
+                },
+                span { class: "titlebar-title", "Nidoran" }
+                div {
+                    class: "window-controls",
+                    onmousedown: move |e| e.stop_propagation(),
+                    button {
+                        class: "window-btn",
+                        title: "Minimize",
+                        onclick: move |_| window().set_minimized(true),
+                        Icon { icon: LdMinus }
+                    }
+                    button {
+                        class: "window-btn",
+                        title: if maximized() { "Restore" } else { "Maximize" },
+                        onclick: move |_| toggle(),
+                        if maximized() {
+                            Icon { icon: LdCopy }
+                        } else {
+                            Icon { icon: LdSquare }
+                        }
+                    }
+                    button {
+                        class: "window-btn close",
+                        title: "Close",
+                        onclick: move |_| window().close(),
+                        Icon { icon: LdX }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "desktop"))]
+    rsx! {}
+}
+
 const SIDEBAR_DEFAULT: f64 = 232.0;
 
 fn clamp_sidebar(width: f64) -> f64 {
@@ -391,7 +460,8 @@ pub fn App() -> Element {
             selected_db: Signal::new(None),
             tabs: Signal::new(Vec::new()),
             active_tab: Signal::new(None),
-            columns_panel_open: Signal::new(true),
+            // Collapsed until asked for (the columns button in the tab header, or Ctrl+L / Ctrl+F).
+            columns_panel_open: Signal::new(false),
             save_request: Signal::new(0),
             undo_request: Signal::new(0),
             redo_request: Signal::new(0),
@@ -432,9 +502,24 @@ pub fn App() -> Element {
         }
     });
 
-    // shortcut: width resets on restart; persist it once there is a settings file.
-    let mut sidebar_width = use_signal(|| SIDEBAR_DEFAULT);
+    // Starts at the saved width; saved again when a drag, reset or arrow-key step ends.
+    let mut sidebar_width = use_signal(|| match state.data.peek().prefs.sidebar_width {
+        w if w > 0.0 => clamp_sidebar(w),
+        _ => SIDEBAR_DEFAULT,
+    });
     let mut resizing = use_signal(|| false);
+    let save_width = move || {
+        let width = sidebar_width();
+        if state.data.peek().prefs.sidebar_width != width {
+            state.update(|d| d.prefs.sidebar_width = width);
+        }
+    };
+    let mut stop_resizing = move || {
+        if resizing() {
+            resizing.set(false);
+            save_width();
+        }
+    };
 
     rsx! {
         document::Title { "Nidoran" }
@@ -447,6 +532,7 @@ pub fn App() -> Element {
         }
         // The user's theme; comes after app.css so its `:root` wins.
         style { {theme_css} }
+        TitleBar {}
         div {
             class: if resizing() { "shell resizing" } else { "shell" },
             style: "--sidebar-w: {sidebar_width}px",
@@ -455,8 +541,8 @@ pub fn App() -> Element {
                     sidebar_width.set(clamp_sidebar(e.client_coordinates().x));
                 }
             },
-            onmouseup: move |_| resizing.set(false),
-            onmouseleave: move |_| resizing.set(false),
+            onmouseup: move |_| stop_resizing(),
+            onmouseleave: move |_| stop_resizing(),
             Sidebar {}
             div {
                 class: "resizer",
@@ -469,7 +555,10 @@ pub fn App() -> Element {
                     e.prevent_default();
                     resizing.set(true);
                 },
-                ondoubleclick: move |_| sidebar_width.set(SIDEBAR_DEFAULT),
+                ondoubleclick: move |_| {
+                    sidebar_width.set(SIDEBAR_DEFAULT);
+                    save_width();
+                },
                 onkeydown: move |e| {
                     let step = match e.key() {
                         Key::ArrowLeft => -16.0,
@@ -477,6 +566,7 @@ pub fn App() -> Element {
                         _ => return,
                     };
                     sidebar_width.set(clamp_sidebar(sidebar_width() + step));
+                    save_width();
                 },
             }
             main { class: if show_table { "main flush" } else { "main" },

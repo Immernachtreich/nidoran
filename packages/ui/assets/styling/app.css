@@ -124,9 +124,14 @@ svg {
 }
 
 /* Layout */
+#main {
+  display: flex;
+  flex-direction: column;
+}
 .shell {
   display: flex;
-  height: 100vh;
+  flex: 1;
+  min-height: 0;
 }
 
 .sidebar {
@@ -592,7 +597,9 @@ svg {
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 6px 8px;
+  /* Fixed, so the hover buttons appearing don't change the row's height. */
+  height: 32px;
+  padding: 0 8px;
   margin-bottom: 3px;
   border: 0;
   border-radius: var(--radius);
@@ -640,6 +647,11 @@ svg {
   display: none;
   gap: 1px;
   margin-right: -2px;
+}
+.item-actions .icon-btn,
+.group-actions .icon-btn {
+  width: 20px;
+  height: 20px;
 }
 .conn-item:hover .item-actions,
 .conn-item:focus-within .item-actions {
@@ -1032,7 +1044,9 @@ select:focus {
   transition: width 0.2s ease;
 }
 .col-panel.collapsed {
-  width: 34px;
+  /* Gone entirely: the columns button in the tab header (or Ctrl+L) opens it. */
+  width: 0;
+  border-right: 0;
 }
 /* Fixed width so content doesn't reflow while the panel narrows. */
 .col-panel-inner {
@@ -2406,24 +2420,6 @@ th:hover .col-menu-btn,
   height: 18px;
   margin-left: auto;
 }
-.grid td.rownum .row-actions {
-  display: none;
-  gap: 1px;
-  justify-content: flex-end;
-}
-.grid td.rownum .row-actions .icon-btn {
-  width: 18px;
-  height: 18px;
-}
-.grid tbody tr:hover td.rownum .row-actions,
-.grid tbody tr.deleted td.rownum .row-actions {
-  display: flex;
-}
-.grid tbody tr:hover td.rownum .rownum-n,
-.grid tbody tr.deleted td.rownum .rownum-n {
-  display: none;
-}
-
 /* Rows marked for deletion */
 .grid tbody tr.deleted td {
   background: rgba(229, 72, 77, 0.13);
@@ -3258,7 +3254,22 @@ th:hover .col-menu-btn,
 /* Grouped view: a split panel under the table grid */
 .table-view.splitting { cursor: row-resize; user-select: none; }
 .group-panel { flex-shrink: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
-.group-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--panel); }
-.group-head .section-label { margin: 0 4px 0 0; }
+.grouped-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--panel); }
+.grouped-head .section-label { margin: 0 4px 0 0; }
 .group-panel .chip { display: inline-flex; align-items: center; gap: 2px; padding: 1px 2px 1px 8px; border: 1px solid var(--border); border-radius: 999px; font-size: 11.5px; color: var(--peach); }
 .group-panel .chip .icon-btn { width: 18px; height: 18px; }
+
+/* Date picker quick ranges */
+.date-pills { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+.date-pill { padding: 2px 9px; border: 1px solid var(--border); border-radius: 999px; background: transparent; font-size: 11.5px; color: var(--muted); cursor: pointer; }
+.date-pill:hover { color: var(--text); border-color: var(--border-strong); }
+.date-pill.on { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+
+/* Title bar of the undecorated desktop window */
+.titlebar { display: flex; align-items: center; height: 30px; flex-shrink: 0; padding-left: 12px; background: var(--panel); border-bottom: 1px solid var(--border); user-select: none; }
+.titlebar-title { flex: 1; font-size: 11.5px; font-weight: 500; color: var(--faint); }
+.window-controls { display: flex; height: 100%; }
+.window-btn { display: grid; place-items: center; width: 44px; height: 100%; padding: 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
+.window-btn svg { width: 13px; height: 13px; }
+.window-btn:hover { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
+.window-btn.close:hover { background: var(--err); color: var(--on-accent); }

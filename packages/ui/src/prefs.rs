@@ -21,11 +21,13 @@ pub struct Prefs {
     pub colors: BTreeMap<String, String>,
     /// Text and UI size, in percent.
     pub text_size: u32,
+    /// Connections sidebar width in px, as last dragged; 0 means the default.
+    pub sidebar_width: f64,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: PRESETS[0].id.into(), colors: BTreeMap::new(), text_size: 100 }
+        Self { theme: PRESETS[0].id.into(), colors: BTreeMap::new(), text_size: 100, sidebar_width: 0.0 }
     }
 }
 

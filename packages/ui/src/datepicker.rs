@@ -107,6 +107,32 @@ fn picked(filter: &str) -> (Option<Day>, Option<Day>) {
     }
 }
 
+/// Quick ranges relative to `today` (weeks start on Monday): label, first and last day.
+fn presets(today: Day) -> [(&'static str, Day, Day); 8] {
+    let week = today.add(-(today.weekday() as i64));
+    let month = today.month_start();
+    let year = Day { m: 1, d: 1, ..today };
+    [
+        ("Today", today, today),
+        ("Yesterday", today.add(-1), today.add(-1)),
+        ("Last 7 days", today.add(-6), today),
+        ("This week", week, week.add(6)),
+        ("Last week", week.add(-7), week.add(-1)),
+        ("This month", month, month.add_months(1).add(-1)),
+        ("Last month", month.add_months(-1), month.add(-1)),
+        ("This year", year, Day { m: 12, d: 31, ..today }),
+    ]
+}
+
+/// Filter text for whole days `from` to `to`.
+fn range_text(from: Day, to: Day) -> String {
+    if from == to {
+        from.to_string()
+    } else {
+        format!("{from}..{to}")
+    }
+}
+
 const MONTHS: [&str; 12] =
     ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
@@ -116,7 +142,7 @@ const MONTHS: [&str; 12] =
 pub fn DatePicker(value: String, on_pick: EventHandler<String>, on_close: EventHandler<()>) -> Element {
     let (from0, to0) = picked(&value);
     let mut range = use_signal(|| from0.is_some() && from0 != to0);
-    let mut from = use_signal(|| from0);
+    let from = use_signal(|| from0);
     let mut to = use_signal(|| to0);
     // Range: after the first click only the start is set; hovering previews the end.
     let mut hover = use_signal(|| None::<Day>);
@@ -240,17 +266,19 @@ pub fn DatePicker(value: String, on_pick: EventHandler<String>, on_close: EventH
                 }
             }
             p { class: "muted date-summary", "{summary}" }
-            div { class: "actions",
-                button {
-                    class: "btn btn-small",
-                    onclick: move |_| {
-                        let t = Day::today();
-                        from.set(Some(t));
-                        to.set(Some(t));
-                        month.set(t.month_start());
-                    },
-                    "Today"
+            // One click applies the range.
+            div { class: "date-pills",
+                for (label, start, end) in presets(today) {
+                    button {
+                        key: "{label}",
+                        class: if a == Some(start) && b == Some(end) { "date-pill on" } else { "date-pill" },
+                        title: "{range_text(start, end)}",
+                        onclick: move |_| on_pick.call(range_text(start, end)),
+                        "{label}"
+                    }
                 }
+            }
+            div { class: "actions",
                 span { class: "spacer" }
                 button {
                     class: "btn btn-small",
@@ -272,6 +300,20 @@ pub fn DatePicker(value: String, on_pick: EventHandler<String>, on_close: EventH
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_ranges() {
+        // A Wednesday.
+        let all = presets(Day::parse("2025-03-05").unwrap());
+        let get = |label: &str| all.iter().find(|p| p.0 == label).map(|p| range_text(p.1, p.2)).unwrap();
+        assert_eq!(get("Yesterday"), "2025-03-04");
+        assert_eq!(get("Last 7 days"), "2025-02-27..2025-03-05");
+        assert_eq!(get("This week"), "2025-03-03..2025-03-09");
+        assert_eq!(get("Last week"), "2025-02-24..2025-03-02");
+        assert_eq!(get("This month"), "2025-03-01..2025-03-31");
+        assert_eq!(get("Last month"), "2025-02-01..2025-02-28");
+        assert_eq!(get("This year"), "2025-01-01..2025-12-31");
+    }
 
     #[test]
     fn date_math() {
