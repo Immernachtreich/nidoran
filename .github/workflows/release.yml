@@ -127,13 +127,35 @@ jobs:
         # dx builds one ABI, defaulting to the runner's x86_64, which phones can't install.
         # --target stops dx detecting the crate from the cwd, hence --package.
         run: dx bundle --platform android --release --package mobile --target aarch64-linux-android --package-types apk --out-dir ../../dist
-      - name: Name the APK
+      - name: Name and check the APK
+        # Ship exactly one APK, with arm64-v8a code only. Phones refuse an APK without
+        # arm64 libs ("app isn't compatible with your phone"), e.g. a default x86_64 build.
         run: |
+          shopt -s nullglob
           cd dist
-          for f in *.apk; do mv "$f" "nidoran_${{ needs.version.outputs.version }}_android.apk"; break; done
+          apks=(*.apk)
           ls -l
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one APK, found ${#apks[@]}: ${apks[*]}"; exit 1
+          fi
+          apk="nidoran_${{ needs.version.outputs.version }}_android.apk"
+          [ "${apks[0]}" = "$apk" ] || mv "${apks[0]}" "$apk"
+
+          abis=$(unzip -Z1 "$apk" | sed -n 's#^lib/\([^/]*\)/.*#\1#p' | sort -u)
+          echo "ABIs in $apk: ${abis:-none}"
+          if [ "$abis" != "arm64-v8a" ]; then
+            echo "::error::APK must contain only arm64-v8a libs, found: ${abis:-none}"; exit 1
+          fi
+          # The ELF header's e_machine (bytes 18-19) must be 0xb7, AArch64.
+          # Extract to a file: piping into head would SIGPIPE unzip and trip pipefail.
+          unzip -p "$apk" lib/arm64-v8a/libmain.so > "$RUNNER_TEMP/libmain.so"
+          machine=$(od -An -tx1 -j18 -N2 "$RUNNER_TEMP/libmain.so" | tr -d ' \n')
+          if [ "$machine" != "b700" ]; then
+            echo "::error::lib/arm64-v8a/libmain.so is not AArch64 (e_machine=$machine)"; exit 1
+          fi
+          echo "APK_PATH=dist/$apk" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
-        with: { name: android, path: dist/*.apk }
+        with: { name: android, path: "${{ env.APK_PATH }}", if-no-files-found: error }
 
   release:
     needs: [version, linux, windows, android]
