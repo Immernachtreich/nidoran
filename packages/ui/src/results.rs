@@ -17,9 +17,9 @@ use dioxus_free_icons::{
 use crate::{
     datepicker::{is_date_type, DatePicker},
     app::AppState,
-    db::{parse_filter, Column, Filter, FilterOp, QueryOutput, Sort, FILTER_HELP, QUERY_ROW_LIMIT},
+    db::{parse_filter, Column, Filter, FilterOp, QueryOutput, Sort, QUERY_ROW_LIMIT},
     json::{looks_like_json, JsonCell, JsonDoc},
-    table::{filter_class, filter_for, grid_channel, ColumnMenu, ColumnsPanel, GridAction, FLASH, NEXT_GRID_ID},
+    table::{filter_for, FilterInput, grid_channel, ColumnMenu, ColumnsPanel, GridAction, FLASH, NEXT_GRID_ID},
 };
 
 /// Result rows with the header tools of a table tab. Mount it afresh per run (key it):
@@ -212,32 +212,11 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
                                                 on_close: move |_| menu.set(None),
                                             }
                                         }
-                                        input {
-                                            class: filter_class(&c.name, &filter_text.read(), &applied.read()),
-                                            r#type: "text",
-                                            placeholder: "Filter…",
-                                            title: FILTER_HELP,
-                                            spellcheck: false,
-                                            autocomplete: "off",
-                                            autocapitalize: "off",
-                                            value: filter_text.read().get(&c.name).cloned().unwrap_or_default(),
-                                            oninput: {
-                                                let name = c.name.clone();
-                                                move |e: FormEvent| {
-                                                    filter_text.write().insert(name.clone(), e.value());
-                                                }
-                                            },
-                                            onkeydown: {
-                                                let name = c.name.clone();
-                                                move |e: KeyboardEvent| match e.key() {
-                                                    Key::Enter => apply(),
-                                                    Key::Escape => {
-                                                        filter_text.write().remove(&name);
-                                                        apply();
-                                                    }
-                                                    _ => {}
-                                                }
-                                            },
+                                        FilterInput {
+                                            column: c.name.clone(),
+                                            filter_text,
+                                            applied,
+                                            on_apply: move |_| apply(),
                                         }
                                         if is_date_type(&c.data_type) {
                                             button {
@@ -292,7 +271,6 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
                                                 class: if flashing.as_ref() == Some(&columns[ci].name) { "flash" },
                                                 class: if numeric[ci] { "num-cell" },
                                                 tabindex: "-1",
-                                                title: "{value}",
                                                 "{value}"
                                             }
                                         } else {

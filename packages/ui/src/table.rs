@@ -451,6 +451,20 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                     filter_text.write().clear();
                     apply();
                 }
+                // Double-click or Enter on a cell.
+                "edit" => {
+                    let Some(ci) = m.ci else { continue };
+                    if let Some(&rid) = m.news.first() {
+                        editing_new.set(Some((rid, ci)));
+                    } else if let Some(&i) = m.rows.first() {
+                        let Some(Some(key)) = keys_of(i) else { continue };
+                        let loaded = rows.peek().get(i).and_then(|r| r.get(ci).cloned()).flatten();
+                        let ty = columns.peek().get(ci).map(|c| c.data_type.clone()).unwrap_or_default();
+                        if !deleted.peek().contains(&key) && editable(&ty, loaded.as_deref()) {
+                            editing.set(Some((i, ci)));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -505,12 +519,6 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                                 },
                                 title: "{col.name}",
                                 tabindex: "0",
-                                ondoubleclick: move |_| editing_new.set(Some((rid, ci))),
-                                onkeydown: move |e: KeyboardEvent| {
-                                    if e.key() == Key::Enter {
-                                        editing_new.set(Some((rid, ci)));
-                                    }
-                                },
                                 match row.values.get(ci) {
                                     Some(NewValue::Default) | None => "DEFAULT".to_string(),
                                     _ => row.text(ci).unwrap_or_else(|| "NULL".into()),
@@ -608,7 +616,8 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
         // A foreign key column: open the referenced table filtered to the row this one points at.
         // Needs a stored value in every column of the key.
         let link = foreign_keys.read().iter().find(|f| f.columns.contains(&column.name)).and_then(|fk| {
-            let row = rows.read().get(i)?.clone();
+            let all = rows.read();
+            let row = all.get(i)?;
             let cols = columns.read();
             let filter = fk
                 .columns
@@ -623,16 +632,8 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
         });
         let class = if link.is_some() { format!("{class} fk-cell") } else { class };
         rsx! {
-            td {
-                class,
-                title: value.clone().unwrap_or_default(),
-                tabindex: if can_edit { "0" } else { "-1" },
-                ondoubleclick: move |_| start(),
-                onkeydown: move |e: KeyboardEvent| {
-                    if e.key() == Key::Enter {
-                        start();
-                    }
-                },
+            // Editing on double-click / Enter and the tooltip come from GRID_NAV.
+            td { class, tabindex: if can_edit { "0" } else { "-1" },
                 {value.clone().unwrap_or_else(|| "NULL".into())}
                 if let Some((target, filter)) = link {
                     button {
@@ -963,32 +964,11 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                                                         },
                                                     }
                                                 }
-                                                input {
-                                                    class: filter_class(&c.name, &filter_text.read(), &applied.read()),
-                                                    r#type: "text",
-                                                    placeholder: "Filter…",
-                                                    title: FILTER_HELP,
-                                                    spellcheck: false,
-                                                    autocomplete: "off",
-                                                    autocapitalize: "off",
-                                                    value: filter_text.read().get(&c.name).cloned().unwrap_or_default(),
-                                                    oninput: {
-                                                        let name = c.name.clone();
-                                                        move |e: FormEvent| {
-                                                            filter_text.write().insert(name.clone(), e.value());
-                                                        }
-                                                    },
-                                                    onkeydown: {
-                                                        let name = c.name.clone();
-                                                        move |e: KeyboardEvent| match e.key() {
-                                                            Key::Enter => apply(),
-                                                            Key::Escape => {
-                                                                filter_text.write().remove(&name);
-                                                                apply();
-                                                            }
-                                                            _ => {}
-                                                        }
-                                                    },
+                                                FilterInput {
+                                                    column: c.name.clone(),
+                                                    filter_text,
+                                                    applied,
+                                                    on_apply: move |_| apply(),
                                                 }
                                                 if is_date_type(&c.data_type) {
                                                     button {
@@ -1512,6 +1492,41 @@ pub(crate) fn ColumnsPanel(
 }
 
 /// `active`: rows are filtered by this column. `pending`: edited but Enter not pressed yet.
+/// A column's filter box. Its own component so typing re-renders only this input, not the
+/// grid (which, for wide tables, is thousands of cells).
+#[component]
+pub(crate) fn FilterInput(
+    column: String,
+    filter_text: Signal<HashMap<String, String>>,
+    applied: Signal<HashMap<String, String>>,
+    on_apply: EventHandler<()>,
+) -> Element {
+    let (typed, set) = (column.clone(), column.clone());
+    rsx! {
+        input {
+            class: filter_class(&column, &filter_text.read(), &applied.read()),
+            r#type: "text",
+            placeholder: "Filter…",
+            title: FILTER_HELP,
+            spellcheck: false,
+            autocomplete: "off",
+            autocapitalize: "off",
+            value: filter_text.read().get(&typed).cloned().unwrap_or_default(),
+            oninput: move |e: FormEvent| {
+                filter_text.write().insert(set.clone(), e.value());
+            },
+            onkeydown: move |e: KeyboardEvent| match e.key() {
+                Key::Enter => on_apply.call(()),
+                Key::Escape => {
+                    filter_text.write().remove(&column);
+                    on_apply.call(());
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
 pub(crate) fn filter_class(column: &str, typed: &HashMap<String, String>, applied: &HashMap<String, String>) -> &'static str {
     let get = |m: &HashMap<String, String>| m.get(column).map(|v| v.trim().to_string()).unwrap_or_default();
     let is_active = applied.get(column).is_some_and(|v| parse_filter(column, v).is_some());
@@ -1699,7 +1714,7 @@ if (!window.__nidoranGridNav) {
     const tbody = grid.querySelector('tbody');
     const sel = tbody ? Array.from(tbody.querySelectorAll('tr[data-selected]')) : [];
     const own = td && td.parentElement;
-    const trs = own && !own.hasAttribute('data-selected') ? [own] : sel.length ? sel : own ? [own] : [];
+    const trs = a === 'edit' || (own && !own.hasAttribute('data-selected')) ? [own] : sel.length ? sel : own ? [own] : [];
     const ids = (k) => [...new Set(trs.map((r) => r.dataset[k]).filter((v) => v !== undefined).map(Number))];
     f({ a, rows: ids('row'), news: ids('new'), ci: td ? colIndex(td) : null });
   };
@@ -1741,6 +1756,19 @@ if (!window.__nidoranGridNav) {
     if (!grid || (!td && CELL_ONLY.includes(a))) return;
     e.preventDefault();
     send(grid, a, td);
+  });
+  // Grids have thousands of cells, so cells carry no listeners or tooltips of their own:
+  // double-click edits through `send`, and a cut-off value gets its tooltip on hover.
+  document.addEventListener('dblclick', (e) => {
+    const td = e.target.closest ? e.target.closest('.grid tbody td') : null;
+    if (!td || td.classList.contains('json-cell') || td.classList.contains('editing') || e.target.closest('button, input')) return;
+    const grid = td.closest('[data-grid]');
+    if (grid) send(grid, 'edit', td);
+  });
+  document.addEventListener('mouseover', (e) => {
+    const td = e.target.closest ? e.target.closest('.grid tbody td') : null;
+    if (!td || td.classList.contains('json-cell') || td.classList.contains('rownum')) return;
+    td.title = td.scrollWidth > td.clientWidth ? td.textContent : '';
   });
   const closeMenu = () => document.querySelectorAll('.grid-menu-backdrop, .grid-menu').forEach((el) => el.remove());
   // Right-click (long-press on touch) on a cell: grid actions and copy formats.
@@ -1864,6 +1892,15 @@ if (!window.__nidoranGridNav) {
       return;
     }
     if (e.altKey || e.ctrlKey || e.metaKey) return;
+    // Enter edits the cell (JSON cells handle their own).
+    if (e.key === 'Enter' && !e.shiftKey && !td.classList.contains('json-cell')) {
+      const grid = td.closest('[data-grid]');
+      if (grid) {
+        e.preventDefault();
+        send(grid, 'edit', td);
+      }
+      return;
+    }
     if (e.key === 'Escape' && !e.shiftKey) {
       clear(tbody);
       return;

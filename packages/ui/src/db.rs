@@ -726,6 +726,15 @@ impl Pool {
 
 /// Rows fetched per page.
 pub const PAGE_SIZE: usize = 200;
+
+/// Cells per page: wide tables get fewer rows per page, since the webview's cost (and lag)
+/// grows with the number of cells on screen, not rows.
+const PAGE_CELLS: usize = 6000;
+
+/// Rows per page for a table with `columns` columns: at most [`PAGE_SIZE`], at least 50.
+pub fn page_rows(columns: usize) -> usize {
+    (PAGE_CELLS / columns.max(1)).clamp(50, PAGE_SIZE)
+}
 /// Cells longer than this are cut off in SQL, so one huge value can't stall the grid.
 const CELL_LIMIT: u32 = 500;
 /// JSON is kept far longer so the JSON viewer gets a complete, parseable value.
@@ -768,7 +777,7 @@ pub struct Page {
 }
 
 impl Pool {
-    /// Up to [`PAGE_SIZE`] rows of `table` matching every filter, starting at row `offset`.
+    /// Up to [`page_rows`] rows of `table` matching every filter, starting at row `offset`.
     pub async fn page(&self, table: &TableRef, offset: usize, filters: &[Filter], sort: Option<&Sort>) -> Result<Page, String> {
         tokio::time::timeout(BROWSE_TIMEOUT, self.page_inner(table, offset, filters, sort))
             .await
@@ -792,7 +801,7 @@ impl Pool {
             Some(s) => format!(" ORDER BY {} {}", quote(&s.column), if s.descending { "DESC" } else { "ASC" }),
             None => String::new(),
         };
-        let window = format!("LIMIT {} OFFSET {offset}", PAGE_SIZE + 1);
+        let window = |columns: usize| format!("LIMIT {} OFFSET {offset}", page_rows(columns) + 1);
         let (columns, rows): (Vec<Column>, Vec<Vec<Option<String>>>) = match self {
             Self::MySql(p) => {
                 let cols: Vec<(String, String, String)> = sqlx::query_as(
@@ -812,11 +821,12 @@ impl Pool {
                     Vec::new()
                 } else {
                     let sql = format!(
-                        "SELECT {} FROM {}.{}{filter_sql}{} {window}",
+                        "SELECT {} FROM {}.{}{filter_sql}{} {}",
                         select.join(", "),
                         quote_mysql(&t.database),
                         quote_mysql(&t.name),
                         order(quote_mysql),
+                        window(select.len()),
                     );
                     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
                     for param in params {
@@ -854,7 +864,12 @@ impl Pool {
                 } else {
                     let types = cols.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
                     let (filter_sql, params) = where_clause(Engine::Postgres, filters, &types)?;
-                    let sql = format!("SELECT {} FROM {relation}{filter_sql}{} {window}", select.join(", "), order(quote_ident));
+                    let sql = format!(
+                        "SELECT {} FROM {relation}{filter_sql}{} {}",
+                        select.join(", "),
+                        order(quote_ident),
+                        window(select.len())
+                    );
                     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
                     for param in params {
                         query = query.bind(param);
@@ -884,11 +899,12 @@ impl Pool {
                     let types = cols.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
                     let (filter_sql, params) = where_clause(Engine::Sqlite, filters, &types)?;
                     let sql = format!(
-                        "SELECT {} FROM {}.{}{filter_sql}{} {window}",
+                        "SELECT {} FROM {}.{}{filter_sql}{} {}",
                         select.join(", "),
                         quote_ident(&t.database),
                         quote_ident(&t.name),
                         order(quote_ident),
+                        window(select.len()),
                     );
                     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
                     for param in params {
@@ -904,8 +920,9 @@ impl Pool {
             }
         };
         let mut rows = rows;
-        let has_more = rows.len() > PAGE_SIZE;
-        rows.truncate(PAGE_SIZE);
+        let limit = page_rows(columns.len());
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
         Ok(Page { columns, rows, has_more })
     }
 }
@@ -2342,6 +2359,13 @@ mod tests {
         assert!(is_numeric(Engine::Postgres, "double precision") && is_numeric(Engine::Postgres, "numeric(12,2)"));
         assert!(!is_numeric(Engine::Postgres, "character varying(255)") && !is_numeric(Engine::MySql, "datetime(6)"));
         assert!(is_numeric(Engine::Sqlite, "UNSIGNED BIG INT") && !is_numeric(Engine::Sqlite, "TEXT"));
+    }
+
+    #[test]
+    fn wide_tables_page_fewer_rows() {
+        assert_eq!(page_rows(4), PAGE_SIZE);
+        assert_eq!(page_rows(90), 66);
+        assert_eq!(page_rows(500), 50);
     }
 
     #[tokio::test]

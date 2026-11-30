@@ -3268,8 +3268,8 @@ th:hover .col-menu-btn,
 /* Title bar of the undecorated desktop window */
 .titlebar { display: flex; align-items: center; height: 30px; flex-shrink: 0; padding-left: 12px; background: var(--panel); border-bottom: 1px solid var(--border); user-select: none; }
 .titlebar-title { flex: 1; font-size: 11.5px; font-weight: 500; color: var(--faint); }
-.window-controls { display: flex; height: 100%; }
-.window-btn { display: grid; place-items: center; width: 44px; height: 100%; padding: 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
-.window-btn svg { width: 13px; height: 13px; }
-.window-btn:hover { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
+.window-controls { display: flex; align-items: center; gap: 8px; padding-right: 10px; }
+.window-btn { display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 50%; background: color-mix(in srgb, var(--text) 9%, transparent); color: var(--muted); cursor: pointer; }
+.window-btn svg { width: 11px; height: 11px; stroke-width: 2.25; }
+.window-btn:hover { background: color-mix(in srgb, var(--text) 18%, transparent); color: var(--text); }
 .window-btn.close:hover { background: var(--err); color: var(--on-accent); }
