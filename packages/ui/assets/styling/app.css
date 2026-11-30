@@ -1460,3 +1460,7 @@ th:hover .col-menu-btn, .col-menu-btn.on { opacity: 1; }
   .table-head .btn { flex-shrink: 0; white-space: nowrap; }
   .head-icons { margin-left: auto; }
 }
+
+/* Sidebar update button: shown only when a newer release exists. */
+.brand .update-btn { color: var(--peach); }
+.brand .update-btn.failed { color: var(--coral); }

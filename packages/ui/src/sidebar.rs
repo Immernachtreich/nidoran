@@ -9,7 +9,7 @@ use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
         LdDownload, LdChevronRight, LdCircleAlert, LdDatabase, LdFolder, LdFolderOpen, LdFolderPlus,
-        LdBan, LdLoaderCircle, LdScrollText, LdPalette, LdPencil, LdPlus, LdTrash2, LdUnplug,
+        LdBan, LdCircleArrowUp, LdLoaderCircle, LdScrollText, LdPalette, LdPencil, LdPlus, LdTrash2, LdUnplug,
     },
     Icon,
 };
@@ -21,6 +21,7 @@ use crate::{
     browser::{DatabaseList, ObjectsPanel},
     db::ConnConfig,
     store::Project,
+    update,
 };
 
 /// What is being dragged.
@@ -186,6 +187,10 @@ pub fn Sidebar() -> Element {
 
     let mut exporting = use_signal(|| false);
     let mut logging = use_signal(|| false);
+    // Checked once at startup; failures (offline, rate limit) just hide the button.
+    let latest = use_resource(update::check);
+    let mut updating = use_signal(|| false);
+    let mut update_error = use_signal(|| None::<String>);
 
     rsx! {
         aside {
@@ -205,6 +210,34 @@ pub fn Sidebar() -> Element {
                     }
                     "Nidoran"
                     span { class: "spacer" }
+                    if let Some(Ok(Some(release))) = latest() {
+                        button {
+                            class: if update_error().is_some() { "icon-btn update-btn failed" } else { "icon-btn update-btn" },
+                            disabled: updating(),
+                            title: match update_error() {
+                                Some(e) => format!("Update failed: {e}"),
+                                None if release.in_place() => format!("Update to {} and restart", release.tag),
+                                None => format!("Download {}", release.tag),
+                            },
+                            onmousedown: move |e| e.stop_propagation(),
+                            onclick: move |_| {
+                                let release = release.clone();
+                                updating.set(true);
+                                update_error.set(None);
+                                spawn(async move {
+                                    if let Err(e) = update::install(release).await {
+                                        update_error.set(Some(e));
+                                    }
+                                    updating.set(false);
+                                });
+                            },
+                            if updating() {
+                                Icon { class: "spin", icon: LdLoaderCircle }
+                            } else {
+                                Icon { icon: LdCircleArrowUp }
+                            }
+                        }
+                    }
                     button {
                         class: "icon-btn",
                         title: "Export config (connections, projects, saved queries…)",

@@ -21,6 +21,7 @@ mod ssh;
 mod store;
 mod structure;
 mod table;
+mod update;
 mod tableops;
 pub use app::App;
 pub use hero::Hero;

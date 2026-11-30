@@ -20,6 +20,8 @@ rust_xlsxwriter = { version = "0.104.0", default-features = false, features = ["
 # Decoding files picked on Android, which arrive from the WebView as base64.
 base64 = "0.22.1"
 calamine = { version = "0.38.0", default-features = false }
+ureq = "3.5.2"
+webbrowser = "1.2.8"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
