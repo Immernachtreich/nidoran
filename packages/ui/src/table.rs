@@ -11,7 +11,7 @@ use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
         LdCalendarDays,
-        LdBraces, LdGroup, LdSigma, LdArrowDown, LdArrowUp, LdArrowUpRight, LdChevronDown, LdChevronLeft, LdChevronRight, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
+        LdBraces, LdGitCompareArrows, LdGroup, LdSigma, LdArrowDown, LdArrowUp, LdArrowUpRight, LdChevronDown, LdChevronLeft, LdChevronRight, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
         LdPanelLeftClose, LdPanelLeftOpen, LdDownload, LdPlus, LdRedo2, LdUndo2, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX,
     },
     Icon,
@@ -1979,6 +1979,10 @@ pub fn TabBar() -> Element {
                     if tab.query.is_some() {
                         span { class: "object-icon k-routine",
                             Icon { icon: LdSquareTerminal }
+                        }
+                    } else if tab.compare {
+                        span { class: "object-icon k-routine",
+                            Icon { icon: LdGitCompareArrows }
                         }
                     } else if tab.structure {
                         span { class: "object-icon k-table",

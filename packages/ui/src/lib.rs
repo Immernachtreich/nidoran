@@ -16,6 +16,7 @@ mod query;
 mod querylog;
 mod results;
 mod saved;
+mod schemacompare;
 mod rowedit;
 mod sidebar;
 mod sql;

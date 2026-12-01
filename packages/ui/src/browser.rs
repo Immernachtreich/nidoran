@@ -8,7 +8,7 @@ use dioxus::prelude::*;
 use dioxus_free_icons::{
     icons::ld_icons::{
         LdCalendarClock, LdChevronRight, LdCircleAlert, LdDatabase, LdEye, LdLoaderCircle, LdPin, LdPinOff,
-        LdCopy, LdDatabaseBackup, LdEllipsisVertical, LdFileInput, LdEraser, LdPencil, LdTrash2, LdRefreshCw, LdSquareFunction, LdSquareTerminal, LdTable, LdTableProperties, LdZap,
+        LdCopy, LdDatabaseBackup, LdEllipsisVertical, LdFileInput, LdEraser, LdPencil, LdTrash2, LdRefreshCw, LdSquareFunction, LdSquareTerminal, LdGitCompareArrows, LdTable, LdTableProperties, LdZap,
     },
     Icon,
 };
@@ -170,6 +170,17 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                         }
                     },
                     Icon { icon: LdSquareTerminal }
+                }
+                button {
+                    class: "icon-btn",
+                    title: "Compare this database's tables with another database",
+                    onclick: move |e| {
+                        e.stop_propagation();
+                        if let Some((conn, db)) = state.selected_db.peek().clone() {
+                            state.open_compare(conn, db);
+                        }
+                    },
+                    Icon { icon: LdGitCompareArrows }
                 }
                 button {
                     class: "icon-btn",

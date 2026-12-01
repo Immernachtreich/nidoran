@@ -10,6 +10,7 @@ use dioxus_free_icons::{
     Icon,
 };
 
+use crate::schemacompare::CompareView;
 use crate::{
     db::{self, ConnConfig, Engine, Pool, SshAuth, TableRef},
     json::{JsonDoc, JsonModal, JsonTab},
@@ -108,6 +109,8 @@ pub(crate) struct Tab {
     pub saved: Option<u64>,
     /// For a table tab: filters it opened with (column, filter input), e.g. from a foreign key.
     pub filter: Vec<(String, String)>,
+    /// A schema compare tab; `conn` and `table.database` are its starting source.
+    pub compare: bool,
 }
 
 impl AppState {
@@ -183,7 +186,7 @@ impl AppState {
             .map(|t| t.id);
         let id = existing.unwrap_or_else(|| {
             let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
-            self.tabs.write().push(Tab { id, conn, table, query: None, structure, json: None, saved: None, filter: Vec::new() });
+            self.tabs.write().push(Tab { id, conn, table, query: None, structure, json: None, saved: None, filter: Vec::new(), compare: false });
             id
         });
         self.active_tab.set(Some(id));
@@ -193,7 +196,16 @@ impl AppState {
     /// Open `table`'s rows in a new tab with `filter` applied (column, filter input).
     pub fn open_filtered(mut self, conn: u64, table: TableRef, filter: Vec<(String, String)>) {
         let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
-        self.tabs.write().push(Tab { id, conn, table, query: None, structure: false, json: None, saved: None, filter });
+        self.tabs.write().push(Tab { id, conn, table, query: None, structure: false, json: None, saved: None, filter, compare: false });
+        self.active_tab.set(Some(id));
+        self.form_open.set(false);
+    }
+
+    /// Open a schema compare tab with `database` on `conn` as the source.
+    pub fn open_compare(mut self, conn: u64, database: String) {
+        let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        let table = TableRef { display: "Schema compare".into(), database, schema: None, name: String::new() };
+        self.tabs.write().push(Tab { id, conn, table, query: None, structure: false, json: None, saved: None, filter: Vec::new(), compare: true });
         self.active_tab.set(Some(id));
         self.form_open.set(false);
     }
@@ -202,7 +214,7 @@ impl AppState {
     pub fn open_query(mut self, conn: u64, database: String, sql: String) {
         let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
         let table = TableRef { display: format!("Query {id}"), database, schema: None, name: String::new() };
-        self.tabs.write().push(Tab { id, conn, table, query: Some(sql), structure: false, json: None, saved: None, filter: Vec::new() });
+        self.tabs.write().push(Tab { id, conn, table, query: Some(sql), structure: false, json: None, saved: None, filter: Vec::new(), compare: false });
         self.active_tab.set(Some(id));
         self.form_open.set(false);
     }
@@ -219,7 +231,7 @@ impl AppState {
         let id = existing.unwrap_or_else(|| {
             let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
             let table = TableRef { display: title, database, schema: None, name: String::new() };
-            self.tabs.write().push(Tab { id, conn, table, query: Some(sql), structure: false, json: None, saved: None, filter: Vec::new() });
+            self.tabs.write().push(Tab { id, conn, table, query: Some(sql), structure: false, json: None, saved: None, filter: Vec::new(), compare: false });
             id
         });
         self.active_tab.set(Some(id));
@@ -232,7 +244,7 @@ impl AppState {
         let id = existing.unwrap_or_else(|| {
             let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
             let table = TableRef { display: q.name, database: q.database, schema: None, name: String::new() };
-            self.tabs.write().push(Tab { id, conn: q.conn, table, query: Some(q.sql), structure: false, json: None, saved: Some(q.id), filter: Vec::new() });
+            self.tabs.write().push(Tab { id, conn: q.conn, table, query: Some(q.sql), structure: false, json: None, saved: Some(q.id), filter: Vec::new(), compare: false });
             id
         });
         self.active_tab.set(Some(id));
@@ -269,7 +281,7 @@ impl AppState {
     pub fn open_json(mut self, doc: JsonDoc) {
         let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
         let table = TableRef { display: doc.title, database: doc.database, schema: None, name: String::new() };
-        self.tabs.write().push(Tab { id, conn: doc.conn, table, query: None, structure: false, json: Some(doc.text), saved: None, filter: Vec::new() });
+        self.tabs.write().push(Tab { id, conn: doc.conn, table, query: None, structure: false, json: Some(doc.text), saved: None, filter: Vec::new(), compare: false });
         self.active_tab.set(Some(id));
         self.form_open.set(false);
     }
@@ -646,6 +658,13 @@ pub fn App() -> Element {
                                 conn: tab.conn,
                                 database: tab.table.database,
                                 initial,
+                                visible: (state.active_tab)() == Some(tab.id),
+                            }
+                        } else if tab.compare {
+                            CompareView {
+                                key: "{tab.id}",
+                                conn: tab.conn,
+                                database: tab.table.database,
                                 visible: (state.active_tab)() == Some(tab.id),
                             }
                         } else if tab.structure {

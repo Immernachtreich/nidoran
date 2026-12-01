@@ -447,14 +447,14 @@ fn mysql_default(value: Option<String>, extra: &str, nullable: bool) -> String {
 // ALTER statements
 // ---------------------------------------------------------------------------
 
-fn q(name: &str, engine: Engine) -> String {
+pub(crate) fn q(name: &str, engine: Engine) -> String {
     match engine {
         Engine::MySql => quote_mysql(name),
         _ => quote_ident(name),
     }
 }
 
-fn string_literal(value: &str, engine: Engine) -> String {
+pub(crate) fn string_literal(value: &str, engine: Engine) -> String {
     match engine {
         // MySQL treats backslash as an escape inside strings by default.
         Engine::MySql => format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''")),
@@ -462,7 +462,7 @@ fn string_literal(value: &str, engine: Engine) -> String {
     }
 }
 
-fn pg_relation(t: &TableRef) -> String {
+pub(crate) fn pg_relation(t: &TableRef) -> String {
     match &t.schema {
         Some(schema) => format!("{}.{}", quote_ident(schema), quote_ident(&t.name)),
         None => quote_ident(&t.name),
@@ -470,7 +470,7 @@ fn pg_relation(t: &TableRef) -> String {
 }
 
 /// The table as named in ALTER statements.
-fn relation(t: &TableRef, engine: Engine) -> String {
+pub(crate) fn relation(t: &TableRef, engine: Engine) -> String {
     match engine {
         // Runs in the tab's database (see Pool::run).
         Engine::MySql => quote_mysql(&t.name),
@@ -481,7 +481,7 @@ fn relation(t: &TableRef, engine: Engine) -> String {
 }
 
 /// Full column definition, as used by ADD COLUMN (and MySQL's MODIFY/CHANGE).
-fn column_sql(c: &ColumnDef, engine: Engine) -> String {
+pub(crate) fn column_sql(c: &ColumnDef, engine: Engine) -> String {
     let mut out = format!("{} {}", q(c.name.trim(), engine), c.data_type.trim());
     if engine == Engine::MySql {
         if c.unsigned {
@@ -1155,7 +1155,7 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
                             "On delete".into(),
                         ],
                         rows: s
-                                                                                                                                                    .foreign_keys
+                                                                                                                                                                            .foreign_keys
                             .iter()
                             .map(|fk| {
                                 vec![

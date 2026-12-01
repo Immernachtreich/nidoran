@@ -8,7 +8,7 @@ dioxus = { workspace = true }
 dioxus-free-icons = { version = "0.10.0", features = ["lucide"] }
 # Native save dialog for exports; same version and features dioxus-desktop already builds.
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"], optional = true }
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sqlformat = "0.5.0"
