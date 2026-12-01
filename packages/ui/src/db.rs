@@ -569,6 +569,82 @@ impl Pool {
         list.map_err(|e| e.to_string())
     }
 
+    /// The `CREATE` statement of a routine, trigger or event in `database`, as the server
+    /// reports it.
+    pub async fn definition(&self, database: &str, object: &DbObject) -> Result<String, String> {
+        tokio::time::timeout(BROWSE_TIMEOUT, self.definition_inner(database, object))
+            .await
+            .map_err(|_| format!("Timed out after {}s", BROWSE_TIMEOUT.as_secs()))?
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("No definition found for {} (or no permission to read it)", object.name))
+    }
+
+    async fn definition_inner(&self, db: &str, o: &DbObject) -> Result<Option<String>, sqlx::Error> {
+        use sqlx::{Column, Row};
+        use ObjectKind::*;
+        Ok(match self {
+            Self::MySql(p) => {
+                let kind = match o.kind {
+                    Procedure => "PROCEDURE",
+                    Function => "FUNCTION",
+                    Trigger => "TRIGGER",
+                    Event => "EVENT",
+                    Table | View => return Ok(None),
+                };
+                let sql = format!("SHOW CREATE {kind} {}.{}", quote_mysql(db), quote_mysql(&o.table));
+                let row = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch_one(p).await?;
+                // "Create Procedure", "Create Event", or a trigger's "SQL Original Statement";
+                // NULL when the user may not read the body.
+                let Some(i) = row.columns().iter().position(|c| {
+                    let n = c.name();
+                    n.starts_with("Create ") || n == "SQL Original Statement"
+                }) else {
+                    return Ok(None);
+                };
+                match row.try_get::<Option<String>, _>(i) {
+                    Ok(v) => v,
+                    Err(_) => row.try_get::<Option<Vec<u8>>, _>(i)?.map(|b| String::from_utf8_lossy(&b).into_owned()),
+                }
+            }
+            Self::Postgres(p) => {
+                let opts = (*p.connect_options()).clone().database(db);
+                let mut conn = PgConnection::connect_with(&opts).await?;
+                let schema = o.schema.clone().unwrap_or_else(|| "public".into());
+                // Overloads share a name; show them all. Statements end with `;` so the tab runs.
+                let sql = match o.kind {
+                    Procedure | Function => {
+                        "SELECT string_agg(pg_get_functiondef(p.oid) || ';', E'\n\n' ORDER BY p.oid) \
+                         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                         WHERE n.nspname = $1 AND p.proname = $2"
+                    }
+                    Trigger => {
+                        "SELECT string_agg(pg_get_triggerdef(t.oid, true) || ';', E'\n\n' ORDER BY t.oid) \
+                         FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+                         JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE NOT t.tgisinternal AND n.nspname = $1 AND t.tgname = $2"
+                    }
+                    Table | View | Event => return Ok(None),
+                };
+                let def: Option<String> =
+                    sqlx::query_scalar(sql).bind(&schema).bind(&o.table).fetch_one(&mut conn).await?;
+                let _ = conn.close().await;
+                def
+            }
+            Self::Sqlite(p) => {
+                if o.kind != Trigger {
+                    return Ok(None);
+                }
+                let sql = format!("SELECT sql FROM {}.sqlite_master WHERE type = 'trigger' AND name = ?", quote_ident(db));
+                sqlx::query_scalar::<_, Option<String>>(sqlx::AssertSqlSafe(sql))
+                    .bind(&o.table)
+                    .fetch_optional(p)
+                    .await?
+                    .flatten()
+                    .map(|s| format!("{s};"))
+            }
+        })
+    }
+
     /// Tables, views, routines, triggers and events in `database`.
     pub async fn objects(&self, database: &str) -> Result<Vec<DbObject>, String> {
         tokio::time::timeout(BROWSE_TIMEOUT, self.objects_inner(database))
@@ -2366,6 +2442,77 @@ mod tests {
         assert_eq!(page_rows(4), PAGE_SIZE);
         assert_eq!(page_rows(90), 66);
         assert_eq!(page_rows(500), 50);
+    }
+
+    #[tokio::test]
+    async fn reads_sqlite_trigger_definition() {
+        let path = std::env::temp_dir().join(format!("nidoran-def-{}.db", std::process::id()));
+        std::fs::File::create(&path).unwrap();
+        let c = ConnConfig { engine: Engine::Sqlite, database: path.display().to_string(), ..Default::default() };
+        let (pool, _, _) = connect(&c).await.unwrap();
+        pool.run("main", "CREATE TABLE t (a INT); CREATE TRIGGER t_ins AFTER INSERT ON t BEGIN SELECT 1; END;").await.unwrap();
+        let trigger = pool.objects("main").await.unwrap().into_iter().find(|o| o.kind == ObjectKind::Trigger).unwrap();
+        let def = pool.definition("main", &trigger).await.unwrap();
+        assert!(def.starts_with("CREATE TRIGGER t_ins AFTER INSERT ON t") && def.ends_with("END;"), "{def}");
+        let table = DbObject::new(ObjectKind::Table, "t".into(), "");
+        assert!(pool.definition("main", &table).await.is_err());
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Creates its own objects; run with the servers from `browses_real_servers`.
+    #[tokio::test]
+    #[ignore]
+    async fn reads_definitions_on_real_servers() {
+        use ObjectKind::*;
+        let check = |objects: &[DbObject], kind: ObjectKind, name: &str| {
+            objects.iter().find(|o| o.kind == kind && o.table == name).cloned().unwrap_or_else(|| panic!("{name} not listed"))
+        };
+        if let Ok(url) = std::env::var("NIDORAN_TEST_PG") {
+            let (pool, _, _) = connect(&ConnConfig { use_url: true, url, ..Default::default() }).await.unwrap();
+            // Raw driver calls: the app's statement splitter breaks on `;` inside bodies.
+            let Pool::Postgres(p) = &pool else { unreachable!() };
+            sqlx::raw_sql("DROP TABLE IF EXISTS def_t CASCADE; CREATE TABLE def_t (a int); \
+                CREATE OR REPLACE FUNCTION def_add(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1'; \
+                CREATE OR REPLACE FUNCTION def_add(x int, y int) RETURNS int LANGUAGE sql AS 'SELECT x + y'; \
+                CREATE OR REPLACE FUNCTION def_touch() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$; \
+                CREATE TRIGGER def_trg BEFORE INSERT ON def_t FOR EACH ROW EXECUTE FUNCTION def_touch();").execute(p).await.unwrap();
+            let objects = pool.objects("postgres").await.unwrap();
+            let def = pool.definition("postgres", &check(&objects, Function, "def_add")).await.unwrap();
+            // Both overloads.
+            assert_eq!(def.matches("CREATE OR REPLACE FUNCTION public.def_add").count(), 2, "{def}");
+            let def = pool.definition("postgres", &check(&objects, Trigger, "def_trg")).await.unwrap();
+            assert!(def.starts_with("CREATE TRIGGER def_trg BEFORE INSERT ON def_t") && def.ends_with(';'), "{def}");
+            sqlx::raw_sql("DROP TABLE def_t CASCADE; DROP FUNCTION def_add(int); DROP FUNCTION def_add(int, int); DROP FUNCTION def_touch();")
+                .execute(p)
+                .await
+                .unwrap();
+        }
+        if let Ok(url) = std::env::var("NIDORAN_TEST_MYSQL") {
+            let (pool, _, _) = connect(&ConnConfig { use_url: true, url, ..Default::default() }).await.unwrap();
+            for sql in [
+                "DROP TABLE IF EXISTS def_t",
+                "CREATE TABLE def_t (a INT)",
+                "DROP PROCEDURE IF EXISTS def_proc",
+                "CREATE PROCEDURE def_proc(IN n INT) BEGIN SELECT n; SELECT n + 1; END",
+                "CREATE TRIGGER def_trg AFTER INSERT ON def_t FOR EACH ROW BEGIN SET @x = NEW.a; END",
+                "DROP EVENT IF EXISTS def_evt",
+                "CREATE EVENT def_evt ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1",
+            ] {
+                let Pool::MySql(p) = &pool else { unreachable!() };
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(p).await.unwrap();
+            }
+            let objects = pool.objects("shop").await.unwrap();
+            let def = pool.definition("shop", &check(&objects, Procedure, "def_proc")).await.unwrap();
+            assert!(def.contains("PROCEDURE `def_proc`(IN n INT)") && def.contains("SELECT n + 1"), "{def}");
+            let def = pool.definition("shop", &check(&objects, Trigger, "def_trg")).await.unwrap();
+            assert!(def.contains("TRIGGER `def_trg` AFTER INSERT ON `def_t`"), "{def}");
+            let def = pool.definition("shop", &check(&objects, Event, "def_evt")).await.unwrap();
+            assert!(def.contains("EVENT `def_evt` ON SCHEDULE EVERY 1 DAY"), "{def}");
+            for sql in ["DROP TABLE def_t", "DROP PROCEDURE def_proc", "DROP EVENT def_evt"] {
+                pool.run("shop", sql).await.unwrap();
+            }
+        }
     }
 
     #[tokio::test]

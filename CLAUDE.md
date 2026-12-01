@@ -47,7 +47,7 @@ There is no `web` package; it was removed from the workspace.
   - Filter parsing (`parse_filter`, `where_clause`).
 - **`store.rs`** holds the following.
   - Persisted `Data`: projects, connections, pins, saved queries and run history (newest first, 200 max).
-  - Storage path: `~/.config/nidoran/connections.json`, or app files on Android.
+  - Storage path: `~/.config/nidoran/connections.json`, `%APPDATA%\nidoran\connections.json` on Windows, or app files on Android.
   - Writes are atomic with mode 0600. A corrupt file is moved to `.json.bak`.
 - **`assets/styling/app.css`**: all styles. Theme tokens are on `:root`, using the coolors palette 355070-6d597a-b56576-e56b6f-eaac8b. Inter is bundled in `assets/fonts`.
 

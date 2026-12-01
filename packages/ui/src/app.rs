@@ -207,6 +207,25 @@ impl AppState {
         self.form_open.set(false);
     }
 
+    /// Show `sql`, an object's definition, in a query tab titled `title`; switches to an
+    /// unsaved tab already showing it.
+    pub fn open_definition(mut self, conn: u64, database: String, title: String, sql: String) {
+        let existing = self
+            .tabs
+            .peek()
+            .iter()
+            .find(|t| t.conn == conn && t.saved.is_none() && t.table.database == database && t.query.as_deref() == Some(sql.as_str()))
+            .map(|t| t.id);
+        let id = existing.unwrap_or_else(|| {
+            let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
+            let table = TableRef { display: title, database, schema: None, name: String::new() };
+            self.tabs.write().push(Tab { id, conn, table, query: Some(sql), structure: false, json: None, saved: None, filter: Vec::new() });
+            id
+        });
+        self.active_tab.set(Some(id));
+        self.form_open.set(false);
+    }
+
     /// Open a saved query, or switch to its tab if it is already open.
     pub fn open_saved(mut self, q: SavedQuery) {
         let existing = self.tabs.peek().iter().find(|t| t.saved == Some(q.id)).map(|t| t.id);

@@ -293,10 +293,30 @@ fn ObjectItem(object: DbObject, conn: u64, database: String, pinned: bool, on_ch
     let active = *state.active_tab.read();
     let selected = browsable
         && state.tabs.read().iter().any(|t| Some(t.id) == active && t.conn == conn && t.table == table);
-    let class = match (browsable, selected) {
+    // Routines, triggers and events open their definition in a query tab.
+    let clickable = browsable || matches!(object.kind, ObjectKind::Procedure | ObjectKind::Function | ObjectKind::Trigger | ObjectKind::Event);
+    let class = match (clickable, selected) {
         (true, true) => "tree-item object browsable selected",
         (true, false) => "tree-item object browsable",
         _ => "tree-item object",
+    };
+    let open = {
+        let (table, object, database) = (table.clone(), object.clone(), database.clone());
+        move || {
+            if browsable {
+                state.open_tab(conn, table.clone(), false);
+                return;
+            }
+            let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
+            let (object, database) = (object.clone(), database.clone());
+            spawn(async move {
+                let sql = match pool.definition(&database, &object).await {
+                    Ok(sql) => sql,
+                    Err(e) => format!("-- Could not load the definition of {}: {e}", object.name),
+                };
+                state.open_definition(conn, database, object.name.clone(), sql);
+            });
+        }
     };
     // Right-click or the ⋯ button opens the actions menu at the pointer.
     let mut menu = use_signal(|| None::<(f64, f64)>);
@@ -340,22 +360,19 @@ fn ObjectItem(object: DbObject, conn: u64, database: String, pinned: bool, on_ch
                 }
             },
             title: "{object.name}",
-            role: if browsable { "button" } else { "listitem" },
-            tabindex: if browsable { "0" } else { "-1" },
+            role: if clickable { "button" } else { "listitem" },
+            tabindex: if clickable { "0" } else { "-1" },
             onclick: {
-                let table = table.clone();
+                let open = open.clone();
                 move |_| {
-                    if browsable {
-                        state.open_tab(conn, table.clone(), false);
+                    if clickable {
+                        open();
                     }
                 }
             },
-            onkeydown: {
-                let table = table.clone();
-                move |e: KeyboardEvent| {
-                    if browsable && e.key() == Key::Enter {
-                        state.open_tab(conn, table.clone(), false);
-                    }
+            onkeydown: move |e: KeyboardEvent| {
+                if clickable && e.key() == Key::Enter {
+                    open();
                 }
             },
             span { class: "object-icon {kind_class(object.kind)}", {kind_icon(object.kind)} }
