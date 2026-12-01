@@ -8,13 +8,13 @@
 use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
-        LdDownload, LdChevronRight, LdCircleAlert, LdDatabase, LdFolder, LdFolderOpen, LdFolderPlus,
+        LdDownload, LdUpload, LdChevronRight, LdCircleAlert, LdDatabase, LdFolder, LdFolderOpen, LdFolderPlus,
         LdBan, LdCircleArrowUp, LdLoaderCircle, LdScrollText, LdSettings2, LdPalette, LdPencil, LdPlus, LdTrash2, LdUnplug,
     },
     Icon,
 };
 
-use crate::prefs::PrefsDialog;
+use crate::{configimport::ImportConfigDialog, prefs::PrefsDialog};
 use crate::{
     app::{engine_icon, AppState, Collapse, SearchBox, COLORS},
     export::ExportDialog,
@@ -189,6 +189,7 @@ pub fn Sidebar() -> Element {
     let mut exporting = use_signal(|| false);
     let mut logging = use_signal(|| false);
     let mut prefs_open = use_signal(|| false);
+    let mut importing_config = use_signal(|| false);
     // Checked once at startup; failures (offline, rate limit) just hide the button.
     let latest = use_resource(update::check);
     let mut updating = use_signal(|| false);
@@ -250,6 +251,13 @@ pub fn Sidebar() -> Element {
                     }
                     button {
                         class: "icon-btn",
+                        title: "Import connections (from Nidoran or DbGate)",
+                        onmousedown: move |e| e.stop_propagation(),
+                        onclick: move |_| importing_config.set(true),
+                        Icon { icon: LdUpload }
+                    }
+                    button {
+                        class: "icon-btn",
                         title: "Query log",
                         onmousedown: move |e| e.stop_propagation(),
                         onclick: move |_| logging.set(true),
@@ -271,6 +279,9 @@ pub fn Sidebar() -> Element {
                 }
                 if prefs_open() {
                     PrefsDialog { open: prefs_open }
+                }
+                if importing_config() {
+                    ImportConfigDialog { open: importing_config }
                 }
             }
             div {

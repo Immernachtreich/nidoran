@@ -2,6 +2,7 @@
 
 mod app;
 mod browser;
+mod configimport;
 mod dataexport;
 mod datepicker;
 mod db;

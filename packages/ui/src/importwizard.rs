@@ -785,19 +785,30 @@ fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-/// "Choose file…" with the native dialog (desktop).
+/// "Choose file…" with the native dialog (desktop). `title`, `extensions` and `input_id`
+/// default to the data import's.
 #[cfg(feature = "desktop")]
 #[component]
-fn FilePickerButton(label: String, on_pick: EventHandler<PathBuf>, on_error: EventHandler<String>) -> Element {
-    let _ = on_error;
+pub(crate) fn FilePickerButton(
+    label: String,
+    on_pick: EventHandler<PathBuf>,
+    on_error: EventHandler<String>,
+    #[props(default)] title: Option<String>,
+    #[props(default)] extensions: Option<Vec<String>>,
+    #[props(default)] input_id: Option<String>,
+) -> Element {
+    let _ = (on_error, input_id);
+    let title = title.unwrap_or_else(|| "Import data".into());
+    let extensions = extensions.unwrap_or_else(|| SourceFormat::EXTENSIONS.iter().map(|e| e.to_string()).collect());
     rsx! {
         button {
             class: "btn btn-primary",
             onclick: move |_| {
+                let (title, extensions) = (title.clone(), extensions.clone());
                 spawn(async move {
                     let picked = rfd::AsyncFileDialog::new()
-                        .set_title("Import data")
-                        .add_filter("Data files", &SourceFormat::EXTENSIONS)
+                        .set_title(&title)
+                        .add_filter("Supported files", &extensions)
                         .add_filter("All files", &["*"])
                         .pick_file()
                         .await;
@@ -826,7 +837,7 @@ struct PickedFile {
 #[cfg(not(feature = "desktop"))]
 const READ_PICKED: &str = r#"
 let input;
-while (!(input = document.getElementById('import-file'))) await new Promise((r) => setTimeout(r, 50));
+while (!(input = document.getElementById(INPUT_ID))) await new Promise((r) => setTimeout(r, 50));
 input.addEventListener('change', () => {
   const file = input.files[0];
   input.value = '';
@@ -849,10 +860,22 @@ input.addEventListener('change', () => {
 /// a user gesture). The picked file is copied into the app's own storage and imported from there.
 #[cfg(not(feature = "desktop"))]
 #[component]
-fn FilePickerButton(label: String, on_pick: EventHandler<PathBuf>, on_error: EventHandler<String>) -> Element {
+pub(crate) fn FilePickerButton(
+    label: String,
+    on_pick: EventHandler<PathBuf>,
+    on_error: EventHandler<String>,
+    #[props(default)] title: Option<String>,
+    #[props(default)] extensions: Option<Vec<String>>,
+    #[props(default)] input_id: Option<String>,
+) -> Element {
+    let _ = title;
+    let input_id = input_id.unwrap_or_else(|| "import-file".into());
+    let script = READ_PICKED.replace("INPUT_ID", &format!("{input_id:?}"));
     let mut reading = use_signal(|| false);
-    use_future(move || async move {
-        let mut eval = document::eval(READ_PICKED);
+    use_future(move || {
+        let script = script.clone();
+        async move {
+        let mut eval = document::eval(&script);
         while let Ok(picked) = eval.recv::<PickedFile>().await {
             reading.set(true);
             let saved = match (picked.data, picked.error) {
@@ -871,12 +894,17 @@ fn FilePickerButton(label: String, on_pick: EventHandler<PathBuf>, on_error: Eve
                 Err(e) => on_error.call(e),
             }
         }
+        }
     });
-    let accept: Vec<String> = SourceFormat::EXTENSIONS.iter().map(|e| format!(".{e}")).collect();
+    let accept: Vec<String> = extensions
+        .unwrap_or_else(|| SourceFormat::EXTENSIONS.iter().map(|e| e.to_string()).collect())
+        .iter()
+        .map(|e| format!(".{e}"))
+        .collect();
 
     rsx! {
         label { class: "btn btn-primary file-input",
-            input { id: "import-file", r#type: "file", accept: accept.join(",") }
+            input { id: "{input_id}", r#type: "file", accept: accept.join(",") }
             if reading() {
                 Icon { icon: LdLoaderCircle, class: "spin" }
                 "Reading…"

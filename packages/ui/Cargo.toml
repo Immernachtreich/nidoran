@@ -19,6 +19,12 @@ russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa
 rust_xlsxwriter = { version = "0.104.0", default-features = false, features = ["constant_memory"] }
 # Decoding files picked on Android, which arrive from the WebView as base64.
 base64 = "0.22.1"
+# Decrypting passwords in DbGate exports (configimport.rs); versions already in the build.
+aes = "0.9.4"
+cbc = "0.2.1"
+hmac = "0.13.0"
+sha2 = "0.11.2"
+zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 calamine = { version = "0.38.0", default-features = false }
 ureq = "3.5.2"
 webbrowser = "1.2.8"

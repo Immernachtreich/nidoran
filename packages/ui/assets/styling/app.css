@@ -1351,29 +1351,39 @@ select:focus {
 
 /* Phones: sidebar becomes a top bar */
 @media (max-width: 640px) {
+  /* The sidebar becomes a drawer over the content, opened from the top bar. */
   .shell {
     flex-direction: column;
-    height: auto;
-    min-height: 100vh;
+    position: relative;
   }
   .resizer {
     display: none;
   }
-  .pane {
-    flex: none;
-    min-height: 0;
-    overflow: visible;
-  }
-  .pane.collapsed .pane-clip {
-    display: none;
+  /* `.shell >`: outranks the base `display: none` further down. */
+  .shell > .mobile-bar {
+    display: flex;
   }
   .sidebar {
-    width: auto;
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-    padding-top: calc(14px + env(safe-area-inset-top));
+    position: fixed;
+    z-index: 51;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: min(85vw, 340px);
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+    box-shadow: 0 0 40px rgba(0, 0, 0, 0.5);
+    transform: translateX(-105%);
+    transition: transform 0.2s ease;
+  }
+  .shell.drawer-open .sidebar {
+    transform: none;
+  }
+  .shell.drawer-open .drawer-backdrop {
+    display: block;
   }
   .main {
+    min-height: 0;
     padding: 20px 16px calc(20px + env(safe-area-inset-bottom));
   }
   .row {
@@ -3273,3 +3283,41 @@ th:hover .col-menu-btn,
 .window-btn svg { width: 11px; height: 11px; stroke-width: 2.25; }
 .window-btn:hover { background: color-mix(in srgb, var(--text) 18%, transparent); color: var(--text); }
 .window-btn.close:hover { background: var(--err); color: var(--on-accent); }
+
+/* Phone top bar and drawer backdrop; shown by the narrow-screen rules above. */
+.mobile-bar {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: calc(6px + env(safe-area-inset-top)) 10px 6px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+.mobile-bar .icon-btn {
+  width: 34px;
+  height: 34px;
+}
+.mobile-bar .icon-btn svg {
+  width: 18px;
+  height: 18px;
+}
+.mobile-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.drawer-backdrop {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+/* Import connections dialog */
+.import-list { max-height: 220px; overflow-y: auto; margin: 0; padding-left: 18px; }
+.import-list li { padding: 1px 0; }
+.alert.warn { color: var(--peach); }

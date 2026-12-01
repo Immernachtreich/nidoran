@@ -328,23 +328,30 @@ pub fn save(data: &Data) -> Result<(), String> {
         .map_err(|e| format!("Could not save: {e}"))
 }
 
+/// A config file's contents, in the current or the legacy layout, repaired.
+pub fn parse(bytes: &[u8]) -> Result<Data, serde_json::Error> {
+    let mut data = match serde_json::from_slice(bytes)? {
+        OnDisk::Current(data) => data,
+        OnDisk::Legacy(connections) => Data { connections, ..Default::default() },
+    };
+    data.repair();
+    Ok(data)
+}
+
 fn load_from(path: &Path) -> Data {
     let Ok(bytes) = fs::read(path) else {
         return Data::default();
     };
-    let mut data = match serde_json::from_slice(&bytes) {
-        Ok(OnDisk::Current(data)) => data,
-        Ok(OnDisk::Legacy(connections)) => Data { connections, ..Default::default() },
+    match parse(&bytes) {
+        Ok(data) => data,
         Err(e) => {
             // Move the unreadable file aside so the next save doesn't destroy it.
             let backup = path.with_extension("json.bak");
             eprintln!("{} is invalid ({e}), moved to {}", path.display(), backup.display());
             let _ = fs::rename(path, backup);
-            return Data::default();
+            Data::default()
         }
-    };
-    data.repair();
-    data
+    }
 }
 
 /// A copy of `data` for exporting. Without `passwords`, saved passwords are blanked,

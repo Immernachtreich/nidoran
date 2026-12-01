@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 use dioxus_free_icons::{
     icons::ld_icons::{
         LdCircleAlert, LdCircleCheck, LdDatabase, LdLink, LdLoaderCircle, LdPencil, LdPlug,
-        LdPlus, LdSave,
+        LdMenu, LdPlus, LdSave,
         LdSearch, LdSlidersHorizontal, LdTrash2, LdUnplug, LdX, LdZap,
     },
     Icon,
@@ -540,6 +540,28 @@ pub fn App() -> Element {
         }
     };
 
+    // Phones: the sidebar is a drawer (see the narrow-screen CSS). It starts open unless the
+    // connection form is showing, and closes when a tab or the form opens.
+    let mut drawer = use_signal(|| !*state.form_open.peek());
+    let mut shown = use_signal(|| (*state.active_tab.peek(), *state.form_open.peek()));
+    use_effect(move || {
+        let now = ((state.active_tab)(), (state.form_open)());
+        if now != *shown.peek() {
+            shown.set(now);
+            drawer.set(false);
+        }
+    });
+    let shell_class = match (resizing(), drawer()) {
+        (true, _) => "shell resizing",
+        (false, true) => "shell drawer-open",
+        (false, false) => "shell",
+    };
+    let bar_title = state
+        .active_tab
+        .read()
+        .and_then(|id| state.tabs.read().iter().find(|t| t.id == id).map(|t| t.table.display.clone()))
+        .unwrap_or_else(|| "Nidoran".into());
+
     rsx! {
         document::Title { "Nidoran" }
         JsonModal {}
@@ -553,7 +575,7 @@ pub fn App() -> Element {
         style { {theme_css} }
         TitleBar {}
         div {
-            class: if resizing() { "shell resizing" } else { "shell" },
+            class: shell_class,
             style: "--sidebar-w: {sidebar_width}px",
             onmousemove: move |e| {
                 if resizing() {
@@ -562,6 +584,17 @@ pub fn App() -> Element {
             },
             onmouseup: move |_| stop_resizing(),
             onmouseleave: move |_| stop_resizing(),
+            // Narrow screens only (hidden by CSS elsewhere): opens the sidebar drawer.
+            div { class: "mobile-bar",
+                button {
+                    class: "icon-btn",
+                    title: "Connections and tables",
+                    onclick: move |_| drawer.set(true),
+                    Icon { icon: LdMenu }
+                }
+                span { class: "mobile-title", "{bar_title}" }
+            }
+            div { class: "drawer-backdrop", onclick: move |_| drawer.set(false) }
             Sidebar {}
             div {
                 class: "resizer",
