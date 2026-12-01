@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use dioxus::prelude::*;
 use dioxus_free_icons::{
     icons::ld_icons::{
-        LdCircleAlert, LdCircleCheck, LdDatabase, LdLink, LdLoaderCircle, LdPencil, LdPlug,
+        LdCircleAlert, LdCircleCheck, LdDatabase, LdEye, LdEyeOff, LdLink, LdLoaderCircle, LdPencil, LdPlug,
         LdMenu, LdPlus, LdSave,
         LdSearch, LdSlidersHorizontal, LdTrash2, LdUnplug, LdX, LdZap,
     },
@@ -509,6 +509,8 @@ pub fn App() -> Element {
         let size = state.data.read().prefs.text_size();
         let _ = dioxus::desktop::window().webview.zoom(1.15 * f64::from(size) / 100.0 / system_text_scale());
     });
+    #[cfg(feature = "desktop")]
+    crate::winstate::use_window_state();
     let theme_css = state.data.read().prefs.css();
     let show_table = !(state.form_open)() && state.active_tab.read().is_some();
     let focused = state.focused.read().filter(|id| state.sessions.read().contains_key(id));
@@ -1205,17 +1207,39 @@ fn Field(
     #[props(default = "text".to_string())] kind: String,
     #[props(default)] class: String,
 ) -> Element {
+    // Password fields get an eye button that shows the value as plain text.
+    let mut shown = use_signal(|| false);
+    let secret = kind == "password";
+    let kind = if secret && shown() { "text".to_string() } else { kind };
     rsx! {
         label { class: "field {class}",
             span { class: "field-label", "{label}" }
-            input {
-                r#type: "{kind}",
-                value,
-                placeholder,
-                spellcheck: false,
-                autocomplete: "off",
-                autocapitalize: "off",
-                oninput: move |e| oninput.call(e.value()),
+            div { class: if secret { "field-input secret" } else { "field-input" },
+                input {
+                    r#type: "{kind}",
+                    value,
+                    placeholder,
+                    spellcheck: false,
+                    autocomplete: "off",
+                    autocapitalize: "off",
+                    oninput: move |e| oninput.call(e.value()),
+                }
+                if secret {
+                    button {
+                        r#type: "button",
+                        class: "icon-btn",
+                        title: if shown() { "Hide password" } else { "Show password" },
+                        onclick: move |e| {
+                            e.prevent_default();
+                            shown.toggle();
+                        },
+                        if shown() {
+                            Icon { icon: LdEyeOff }
+                        } else {
+                            Icon { icon: LdEye }
+                        }
+                    }
+                }
             }
         }
     }

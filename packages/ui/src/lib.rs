@@ -26,5 +26,9 @@ mod structure;
 mod table;
 mod update;
 mod tableops;
+#[cfg(feature = "desktop")]
+mod winstate;
 pub use app::App;
+#[cfg(feature = "desktop")]
+pub use winstate::restore_window;
 pub use hero::Hero;

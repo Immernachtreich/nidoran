@@ -95,6 +95,8 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
     let query = use_signal(String::new);
     let mut collapsed = use_signal(HashSet::<ObjectKind>::new);
     let mut importing = use_signal(|| false);
+    // The header's ⋯ menu, opened at the pointer.
+    let mut head_menu = use_signal(|| None::<(f64, f64)>);
     let mut objects = use_resource(move || async move {
         let selected = (state.selected_db)();
         let pool = selected.as_ref().and_then(|(c, _)| state.sessions.peek().get(c).map(|s| s.pool.clone()));
@@ -153,15 +155,6 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                 span { class: "section-label", "Tables, views, functions" }
                 button {
                     class: "icon-btn",
-                    title: "Import data from CSV, JSON, Excel or SQL",
-                    onclick: move |e| {
-                        e.stop_propagation();
-                        importing.set(true);
-                    },
-                    Icon { icon: LdFileInput }
-                }
-                button {
-                    class: "icon-btn",
                     title: "New SQL query",
                     onclick: move |e| {
                         e.stop_propagation();
@@ -171,25 +164,73 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                     },
                     Icon { icon: LdSquareTerminal }
                 }
+                // The rest go in a menu so the header fits a narrow sidebar.
                 button {
                     class: "icon-btn",
-                    title: "Compare this database's tables with another database",
+                    title: "More actions",
                     onclick: move |e| {
                         e.stop_propagation();
-                        if let Some((conn, db)) = state.selected_db.peek().clone() {
-                            state.open_compare(conn, db);
+                        let p = e.client_coordinates();
+                        head_menu.set(Some((p.x, p.y)));
+                    },
+                    Icon { icon: LdEllipsisVertical }
+                }
+            }
+            if let Some((x, y)) = head_menu() {
+                div {
+                    class: "menu-backdrop",
+                    onclick: move |_| head_menu.set(None),
+                    oncontextmenu: move |e| {
+                        e.prevent_default();
+                        head_menu.set(None);
+                    },
+                }
+                div {
+                    class: "menu",
+                    role: "menu",
+                    style: "left: {x}px; top: {y}px",
+                    tabindex: -1,
+                    onmounted: move |e| async move {
+                        let _ = e.set_focus(true).await;
+                    },
+                    onkeydown: move |e| {
+                        if e.key() == Key::Escape {
+                            head_menu.set(None);
                         }
                     },
-                    Icon { icon: LdGitCompareArrows }
-                }
-                button {
-                    class: "icon-btn",
-                    title: "Refresh",
-                    onclick: move |e| {
-                        e.stop_propagation();
-                        objects.restart();
-                    },
-                    Icon { icon: LdRefreshCw }
+                    button {
+                        class: "menu-item",
+                        role: "menuitem",
+                        onclick: move |_| {
+                            head_menu.set(None);
+                            importing.set(true);
+                        },
+                        Icon { icon: LdFileInput }
+                        "Import data…"
+                    }
+                    button {
+                        class: "menu-item",
+                        role: "menuitem",
+                        onclick: move |_| {
+                            head_menu.set(None);
+                            if let Some((conn, db)) = state.selected_db.peek().clone() {
+                                state.open_compare(conn, db);
+                            }
+                        },
+                        Icon { icon: LdGitCompareArrows }
+                        "Compare with another database"
+                    }
+                    div { class: "menu-sep" }
+                    button {
+                        class: "menu-item",
+                        role: "menuitem",
+                        onclick: move |_| {
+                            head_menu.set(None);
+                            objects.restart();
+                        },
+                        Icon { icon: LdRefreshCw }
+                        "Refresh"
+                    }
                 }
             }
             // Body stays mounted so the pane can animate shut.

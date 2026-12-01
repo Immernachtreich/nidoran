@@ -193,7 +193,14 @@ svg {
 }
 .pane-head .section-label {
   flex: 1;
+  min-width: 0;
   margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pane-head .icon-btn {
+  flex-shrink: 0;
 }
 .pane-head:hover .section-label {
   color: var(--muted);
@@ -754,6 +761,18 @@ svg {
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+.field-input {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.field-input.secret input {
+  padding-right: 30px;
+}
+.field-input .icon-btn {
+  position: absolute;
+  right: 4px;
 }
 .field-label {
   font-size: 11px;

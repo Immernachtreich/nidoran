@@ -5,11 +5,12 @@ fn main() {
         .with_cfg(
             Config::new()
                 // No native title bar; ui's TitleBar draws a themed one.
-                .with_window(
+                // Size, position and maximized state from the last run (see ui::winstate).
+                .with_window(ui::restore_window(
                     WindowBuilder::new()
                         .with_title("Nidoran")
                         .with_decorations(false),
-                )
+                ))
                 .with_menu(None),
         )
         .launch(ui::App);

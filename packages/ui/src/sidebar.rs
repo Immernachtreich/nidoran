@@ -219,6 +219,9 @@ pub fn Sidebar() -> Element {
                             disabled: updating(),
                             title: match update_error() {
                                 Some(e) => format!("Update failed: {e}"),
+                                None if release.in_place() && cfg!(target_os = "android") => {
+                                    format!("Update to {}", release.tag)
+                                }
                                 None if release.in_place() => format!("Update to {} and restart", release.tag),
                                 None => format!("Download {}", release.tag),
                             },

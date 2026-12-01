@@ -5,7 +5,8 @@
 # WebKitWebProcess), and the library looks for them at Ubuntu's absolute
 # /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1. This copies the helpers into the AppImage,
 # rewrites that path to a same-length relative one, and adds an AppRun that cds to usr/
-# so the relative path resolves and the helpers load the bundled libraries.
+# so the relative path resolves and the helpers load the bundled libraries. It also drops
+# the bundled libwayland, which breaks the host's Mesa EGL (see below).
 #
 # Usage: [APPIMAGETOOL=…] [APPIMAGE_RUNTIME=…] fix-appimage.sh <file.AppImage> [webkit helper dir]
 set -euo pipefail
@@ -29,6 +30,13 @@ from=/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1
 to=././/lib/x86_64-linux-gnu/webkit2gtk-4.1
 grep -qaF "$from" "$lib" || { echo "WebKit helper path not found in $lib" >&2; exit 1; }
 sed -i "s|$from|$to|g" "$lib"
+
+# Use the host's libwayland. EGL comes from the host's Mesa, and newer Mesa needs symbols
+# the Ubuntu 22.04 libwayland lacks (wl_display_create_queue_with_name, wl_fixes_interface),
+# so with the bundled one libEGL_mesa fails to load and WebKitWebProcess aborts with
+# "Could not create default EGL display: EGL_BAD_PARAMETER" on Wayland. libwayland is
+# backwards compatible and every desktop with GTK has it.
+rm -f "$root"/usr/lib/libwayland-*.so*
 
 rm "$root/AppRun"
 cat > "$root/AppRun" <<'SH'

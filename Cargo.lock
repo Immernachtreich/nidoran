@@ -6194,6 +6194,8 @@ dependencies = [
  "futures-util",
  "gtk",
  "hmac",
+ "jni 0.21.1",
+ "ndk-context",
  "rfd",
  "russh",
  "rust_xlsxwriter",
