@@ -7,7 +7,7 @@
 # rewrites that path to a same-length relative one, and adds an AppRun that cds to usr/
 # so the relative path resolves and the helpers load the bundled libraries.
 #
-# Usage: fix-appimage.sh <file.AppImage> [webkit helper dir]
+# Usage: [APPIMAGETOOL=…] [APPIMAGE_RUNTIME=…] fix-appimage.sh <file.AppImage> [webkit helper dir]
 set -euo pipefail
 
 appimage=$(realpath "$1")
@@ -41,6 +41,12 @@ exec "$here/usr/bin/nidoran" "$@"
 SH
 chmod +x "$root/AppRun"
 
+# Other users run the AppImage too; newer appimagetool refuses folders only we can read.
+chmod -R a+rX "$root"
+
 tool=${APPIMAGETOOL:-appimagetool}
-ARCH=x86_64 "$tool" --no-appstream "$root" "$appimage" >/dev/null
+# APPIMAGE_RUNTIME: a pre-downloaded runtime, so appimagetool doesn't fetch it itself.
+runtime=()
+if [ -n "${APPIMAGE_RUNTIME:-}" ]; then runtime=(--runtime-file "$APPIMAGE_RUNTIME"); fi
+ARCH=x86_64 "$tool" --no-appstream "${runtime[@]}" "$root" "$appimage" >/dev/null
 echo "patched $appimage"
