@@ -4,13 +4,14 @@ use dioxus::prelude::*;
 use dioxus_free_icons::{
     icons::ld_icons::{
         LdCircleAlert, LdCircleCheck, LdDatabase, LdEye, LdEyeOff, LdLink, LdLoaderCircle, LdPencil, LdPlug,
-        LdMenu, LdPlus, LdSave,
+        LdMenu, LdPlus, LdSave, LdCommand,
         LdSearch, LdSlidersHorizontal, LdTrash2, LdUnplug, LdX, LdZap,
     },
     Icon,
 };
 
 use crate::schemacompare::CompareView;
+use crate::{configimport::ImportConfigDialog, export::ExportDialog, palette::CommandPalette, prefs::PrefsDialog, querylog::QueryLogDialog};
 use crate::{
     db::{self, ConnConfig, Engine, Pool, SshAuth, TableRef},
     json::{JsonDoc, JsonModal, JsonTab},
@@ -19,7 +20,7 @@ use crate::{
     sidebar::Sidebar,
     structure::StructureView,
     table::{TabBar, TableView},
-    store::{self, Data, SavedQuery},
+    store::{self, ClosedKind, ClosedTab, Data, SavedQuery},
 };
 
 const APP_CSS: Asset = asset!("/assets/styling/app.css");
@@ -62,6 +63,8 @@ pub(crate) struct AppState {
     pub tabs: Signal<Vec<Tab>>,
     /// Id of the tab shown in the main area.
     pub active_tab: Signal<Option<u64>>,
+    /// Whether the connections sidebar is hidden (wide screens; Ctrl+B or the grid corner button).
+    pub sidebar_hidden: Signal<bool>,
     /// Whether table tabs show the columns/filters panel (shared by all tabs).
     pub columns_panel_open: Signal<bool>,
     /// Bumped by Ctrl+S; the active structure tab opens its save preview.
@@ -78,7 +81,19 @@ pub(crate) struct AppState {
     pub closing: Signal<Option<u64>>,
     /// Queries run, newest first; mirrors the log file (see [`crate::querylog`]).
     pub query_log: Signal<Vec<LogEntry>>,
+    /// Whether the command palette (Ctrl+Shift+P / F1) is showing.
+    pub palette_open: Signal<bool>,
+    /// App-wide dialogs, opened from the sidebar buttons or the command palette. Rendered by
+    /// `App`, not the sidebar, so they show while the sidebar is hidden or a closed drawer.
+    pub export_open: Signal<bool>,
+    pub import_open: Signal<bool>,
+    pub log_open: Signal<bool>,
+    pub prefs_open: Signal<bool>,
+    /// Current SQL of each query tab, by tab id, kept by `QueryView` so a closed query tab
+    /// is remembered with what was typed. Only read when a tab closes.
+    pub query_texts: Signal<HashMap<u64, String>>,
 }
+
 
 /// Label colours for connections and projects, picked in the sidebar.
 pub const COLORS: [(&str, &str); 8] = [
@@ -300,12 +315,79 @@ impl AppState {
     pub fn discard_tab(mut self, id: u64) {
         self.dirty_tabs.write().remove(&id);
         let Some(i) = self.tabs.peek().iter().position(|t| t.id == id) else { return };
-        self.tabs.write().remove(i);
+        let tab = self.tabs.write().remove(i);
+        let text = self.query_texts.write().remove(&id);
+        if let Some(closed) = closed_tab(tab, text) {
+            self.update(|d| d.remember_closed(closed));
+        }
         if *self.active_tab.peek() == Some(id) {
             let tabs = self.tabs.peek();
             let next = tabs.get(i).or_else(|| tabs.last()).map(|t| t.id);
             drop(tabs);
             self.active_tab.set(next);
+        }
+    }
+
+    /// Show the tab `step` places to the right (negative: left) of the active one, wrapping.
+    pub fn cycle_tab(mut self, step: isize) {
+        let tabs = self.tabs.peek();
+        if tabs.is_empty() {
+            return;
+        }
+        let at = self.active_tab.peek().and_then(|id| tabs.iter().position(|t| t.id == id)).unwrap_or(0);
+        let next = tabs[(at as isize + step).rem_euclid(tabs.len() as isize) as usize].id;
+        drop(tabs);
+        self.active_tab.set(Some(next));
+        self.form_open.set(false);
+    }
+
+    /// Reopen the closed tab at `index` in the closed-tab history (0: the last closed),
+    /// connecting first if its connection isn't open. Entries whose connection was deleted
+    /// are dropped and the next one is tried.
+    pub fn reopen_closed(self, index: usize) {
+        loop {
+            let Some(tab) = self.data.peek().closed_tabs.get(index).cloned() else { return };
+            self.update(|d| {
+                d.closed_tabs.remove(index);
+            });
+            let Some(config) = self.data.peek().connections.iter().find(|c| c.id == tab.conn).cloned() else {
+                continue;
+            };
+            if self.sessions.peek().contains_key(&tab.conn) {
+                self.open_closed(tab);
+            } else {
+                spawn(async move {
+                    if self.connect(config).await.is_ok() {
+                        self.open_closed(tab);
+                    }
+                });
+            }
+            return;
+        }
+    }
+
+    /// Open a remembered tab on its (open) connection.
+    fn open_closed(mut self, tab: ClosedTab) {
+        let ClosedTab { conn, kind, table, sql, saved, filter } = tab;
+        match kind {
+            ClosedKind::Table if filter.is_empty() => self.open_tab(conn, table, false),
+            ClosedKind::Table => self.open_filtered(conn, table, filter),
+            ClosedKind::Structure => self.open_tab(conn, table, true),
+            ClosedKind::Compare => self.open_compare(conn, table.database),
+            ClosedKind::Query => {
+                // A saved query that's open already: just switch to it.
+                let saved = saved.filter(|s| self.data.peek().queries.iter().any(|q| q.id == *s));
+                let open = saved.and_then(|s| self.tabs.peek().iter().find(|t| t.saved == Some(s)).map(|t| t.id));
+                let id = open.unwrap_or_else(|| {
+                    let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                    let table = TableRef { schema: None, name: String::new(), ..table };
+                    let query = Some(sql.unwrap_or_default());
+                    self.tabs.write().push(Tab { id, conn, table, query, structure: false, json: None, saved, filter: Vec::new(), compare: false });
+                    id
+                });
+                self.active_tab.set(Some(id));
+                self.form_open.set(false);
+            }
         }
     }
 
@@ -326,17 +408,49 @@ impl AppState {
     }
 }
 
+/// What to remember of a closed tab; JSON value tabs aren't kept. `text`: a query tab's
+/// current SQL.
+fn closed_tab(tab: Tab, text: Option<String>) -> Option<ClosedTab> {
+    if tab.json.is_some() {
+        return None;
+    }
+    let kind = if tab.query.is_some() {
+        ClosedKind::Query
+    } else if tab.compare {
+        ClosedKind::Compare
+    } else if tab.structure {
+        ClosedKind::Structure
+    } else {
+        ClosedKind::Table
+    };
+    let sql = if kind == ClosedKind::Query { text.or(tab.query) } else { None };
+    Some(ClosedTab { conn: tab.conn, kind, table: tab.table, sql, saved: tab.saved, filter: tab.filter })
+}
+
 /// App-wide shortcuts, listened for on the whole document so they work whatever has focus.
 /// Ctrl/Cmd+F: focus the column search of the active table or query-result tab,
 ///   opening its columns panel first if collapsed. (The SQL editor keeps Ctrl+F for find.)
 /// Ctrl/Cmd+P: focus the table search (connection search if no database is picked),
 ///   expanding its pane first if collapsed.
+/// Ctrl/Cmd+B: sent to Rust to hide or show the sidebar.
 /// Ctrl/Cmd+W: sent to Rust to close the active tab.
+/// Ctrl/Cmd+Shift+T: sent to Rust to reopen the last closed tab.
 /// Ctrl/Cmd+S: sent to Rust to save the active structure tab.
+/// Ctrl/Cmd+Shift+P or F1: sent to Rust to open the command palette.
 const SHORTCUTS: &str = r#"
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'F1' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+    e.preventDefault();
+    dioxus.send('palette');
+    return;
+  }
   if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
   const key = e.key.toLowerCase();
+  if (e.shiftKey && key === 'p') {
+    e.preventDefault();
+    dioxus.send('palette');
+    return;
+  }
   // Undo/redo of grid changes. In text fields the browser's own text undo applies.
   if (key === 'z' || key === 'y') {
     const t = e.target;
@@ -344,6 +458,11 @@ document.addEventListener('keydown', (e) => {
     if (typing) return;
     e.preventDefault();
     dioxus.send(key === 'y' || e.shiftKey ? 'redo' : 'undo');
+    return;
+  }
+  if (e.shiftKey && key === 't') {
+    e.preventDefault();
+    dioxus.send('reopen-tab');
     return;
   }
   if (e.shiftKey) return;
@@ -364,6 +483,9 @@ document.addEventListener('keydown', (e) => {
     if (!pane) return;
     if (pane.classList.contains('collapsed')) pane.querySelector('.pane-head').click();
     focusSearch(pane);
+  } else if (key === 'b') {
+    e.preventDefault();
+    dioxus.send('toggle-sidebar');
   } else if (key === 'w') {
     e.preventDefault();
     dioxus.send('close-tab');
@@ -499,7 +621,14 @@ pub fn App() -> Element {
             json_modal: Signal::new(None),
             dirty_tabs: Signal::new(HashSet::new()),
             closing: Signal::new(None),
+            sidebar_hidden: Signal::new(false),
             query_log: Signal::new(querylog::load()),
+            palette_open: Signal::new(false),
+            export_open: Signal::new(false),
+            import_open: Signal::new(false),
+            log_open: Signal::new(false),
+            prefs_open: Signal::new(false),
+            query_texts: Signal::new(HashMap::new()),
         }
     });
     // Styles are sized in px for a compact look; on desktop the whole page is scaled up a
@@ -521,6 +650,20 @@ pub fn App() -> Element {
             if command == "save" {
                 let mut request = state.save_request;
                 *request.write() += 1;
+                continue;
+            }
+            if command == "palette" {
+                let mut open = state.palette_open;
+                open.toggle();
+                continue;
+            }
+            if command == "toggle-sidebar" {
+                let mut hidden = state.sidebar_hidden;
+                hidden.toggle();
+                continue;
+            }
+            if command == "reopen-tab" {
+                state.reopen_closed(0);
                 continue;
             }
             if command == "undo" || command == "redo" {
@@ -570,6 +713,7 @@ pub fn App() -> Element {
         (false, true) => "shell drawer-open",
         (false, false) => "shell",
     };
+    let shell_class = if (state.sidebar_hidden)() { format!("{shell_class} sidebar-hidden") } else { shell_class.to_string() };
     let bar_title = state
         .active_tab
         .read()
@@ -580,6 +724,22 @@ pub fn App() -> Element {
         document::Title { "Nidoran" }
         JsonModal {}
         CloseConfirm {}
+        if (state.export_open)() {
+            ExportDialog { open: state.export_open }
+        }
+        if (state.log_open)() {
+            QueryLogDialog { open: state.log_open }
+        }
+        if (state.prefs_open)() {
+            PrefsDialog { open: state.prefs_open }
+        }
+        if (state.import_open)() {
+            ImportConfigDialog { open: state.import_open }
+        }
+        // Last, so it shows above any open dialog.
+        if (state.palette_open)() {
+            CommandPalette {}
+        }
         document::Stylesheet { href: APP_CSS }
         // Declared here, not in app.css, because only rsx can resolve the bundled asset path.
         document::Style {
@@ -607,6 +767,15 @@ pub fn App() -> Element {
                     Icon { icon: LdMenu }
                 }
                 span { class: "mobile-title", "{bar_title}" }
+                button {
+                    class: "icon-btn",
+                    title: "Commands",
+                    onclick: move |_| {
+                        let mut open = state.palette_open;
+                        open.set(true);
+                    },
+                    Icon { icon: LdCommand }
+                }
             }
             div { class: "drawer-backdrop", onclick: move |_| drawer.set(false) }
             Sidebar {}

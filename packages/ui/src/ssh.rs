@@ -81,14 +81,18 @@ pub async fn open(ssh: &SshConfig, target_host: &str, target_port: u16) -> Resul
     // Through a bastion: SSH to it, then run the real SSH session over a forwarded channel.
     // shortcut: the bastion uses the same login and authentication as the SSH host.
     let (bastion, session) = if ssh.bastion.trim().is_empty() {
-        let mut session = client::connect(config, (ssh.host.trim(), port), Client { host: ssh.host.trim().into(), port })
+        let addr = crate::net::fastest_addr(ssh.host.trim(), port).await.map_err(err)?;
+        let mut session = client::connect(config, addr, Client { host: ssh.host.trim().into(), port })
             .await
             .map_err(err)?;
         authenticate(&mut session, ssh).await?;
         (None, session)
     } else {
         let (jump_host, jump_port) = host_port(&ssh.bastion)?;
-        let mut jump = client::connect(config.clone(), (jump_host.as_str(), jump_port), Client { host: jump_host.clone(), port: jump_port })
+        let jump_addr = crate::net::fastest_addr(&jump_host, jump_port)
+            .await
+            .map_err(|e| format!("SSH bastion: {e}"))?;
+        let mut jump = client::connect(config.clone(), jump_addr, Client { host: jump_host.clone(), port: jump_port })
             .await
             .map_err(|e| format!("SSH bastion: {e}"))?;
         authenticate(&mut jump, ssh).await.map_err(|e| format!("Bastion {e}"))?;

@@ -250,6 +250,12 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     let state = use_context::<AppState>();
     let editor = editor_id(id);
     let mut sql = use_signal(|| initial.clone());
+    // Publish the text, so closing the tab remembers it (see `AppState::query_texts`).
+    use_effect(move || {
+        let text = sql();
+        let mut texts = state.query_texts;
+        texts.write().insert(id, text);
+    });
     // Selection as byte offsets into `sql`.
     let mut selection = use_signal(|| (initial.len(), initial.len()));
     let mut ac_open = use_signal(|| false);

@@ -838,6 +838,10 @@ struct PickedFile {
 const READ_PICKED: &str = r#"
 let input;
 while (!(input = document.getElementById(INPUT_ID))) await new Promise((r) => setTimeout(r, 50));
+// Dioxus cancels clicks on file inputs on `window` to show a native dialog instead, which
+// on Android is a stub that returns nothing. Stopping the click here lets the WebView open
+// Android's own picker (wry's onShowFileChooser).
+input.addEventListener('click', (e) => e.stopPropagation());
 input.addEventListener('change', () => {
   const file = input.files[0];
   input.value = '';

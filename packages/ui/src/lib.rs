@@ -11,6 +11,8 @@ mod hero;
 mod import;
 mod importwizard;
 mod json;
+mod net;
+mod palette;
 mod prefs;
 mod query;
 mod querylog;

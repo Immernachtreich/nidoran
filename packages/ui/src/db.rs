@@ -339,6 +339,10 @@ pub async fn connect(c: &ConnConfig) -> Result<(Pool, String, Option<crate::ssh:
                 let tunnel = crate::ssh::open(&c.ssh, &host, port).await?;
                 (opts.via_local(tunnel.port), Some(tunnel))
             }
+            Some((host, port)) => {
+                let addr = crate::net::fastest_addr(&host, port).await.map_err(|e| e.to_string())?;
+                (opts.pin_addr(addr.ip(), c.ssl.enabled && c.ssl.verify), None)
+            }
             _ => (opts, None),
         };
         let opts = if c.ssl.enabled { opts.with_ssl(&c.ssl, tunneled) } else { opts };
@@ -365,6 +369,17 @@ impl Options {
         match self {
             Self::Postgres(o) => Self::Postgres(o.host("127.0.0.1").port(port)),
             Self::MySql(o) => Self::MySql(o.host("127.0.0.1").port(port)),
+            s => s,
+        }
+    }
+
+    /// Connect to `ip` rather than resolving the host again (see `net::fastest_addr`).
+    /// Postgres keeps the host name for TLS. MySQL has no separate address, so a
+    /// connection that verifies the server's name keeps resolving it.
+    fn pin_addr(self, ip: std::net::IpAddr, verify_name: bool) -> Self {
+        match self {
+            Self::Postgres(o) => Self::Postgres(o.hostaddr(ip)),
+            Self::MySql(o) if !verify_name => Self::MySql(o.host(&ip.to_string())),
             s => s,
         }
     }
@@ -821,7 +836,7 @@ const JSON_LIMIT: u32 = 256 * 1024;
 const BINARY_PREVIEW: u32 = 32;
 
 /// A table or view to read rows from.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct TableRef {
     pub database: String,
     pub schema: Option<String>,

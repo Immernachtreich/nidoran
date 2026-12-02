@@ -24,10 +24,19 @@ use crate::{
 
 /// Result rows with the header tools of a table tab. Mount it afresh per run (key it):
 /// sort, filters and hidden columns belong to one result.
+/// With `on_row`, the row whose cell gets focus (click or arrow keys) is reported, as an
+/// index into `out.rows`; `current` is highlighted.
 // shortcut: hidden columns and filters are keyed by column name, so two result columns
 // with the same name (e.g. `id` from a join) share them. Key by index if that bites.
 #[component]
-pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String) -> Element {
+pub fn ResultGrid(
+    out: QueryOutput,
+    summary: String,
+    conn: u64,
+    database: String,
+    #[props(default)] on_row: Option<EventHandler<usize>>,
+    #[props(default)] current: Option<usize>,
+) -> Element {
     let state = use_context::<AppState>();
     let mut sort = use_signal(|| None::<Sort>);
     let mut menu = use_signal(|| None::<usize>);
@@ -100,6 +109,11 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
             let name = m.ci.and_then(|ci| names.peek().get(ci).cloned());
             match (m.a.as_str(), name) {
                 ("panel", _) => panel_open.toggle(),
+                ("row", _) => {
+                    if let (Some(on_row), Some(&r)) = (on_row, m.rows.first()) {
+                        on_row.call(r);
+                    }
+                }
                 ("hide", Some(name)) => {
                     hidden.write().insert(name);
                 }
@@ -148,11 +162,15 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
                 class: "grid-wrap",
                 "data-grid": "{grid_id}",
                 "data-kind": "result",
+                "data-track-row": on_row.is_some().then_some("true"),
                 "data-filtered": "{active_filters > 0}",
                 table { class: "grid",
                     thead {
                         tr {
                             th { class: "rownum",
+                                if on_row.is_none() {
+                                    crate::table::SidebarToggle {}
+                                }
                                 if active_filters > 0 {
                                     button {
                                         class: "icon-btn",
@@ -173,6 +191,8 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
                                         key: "{ci}",
                                         "data-col": "{c.name}",
                                         "data-ci": "{ci}",
+                                        // Selection stats sum numeric columns only (GRID_NAV).
+                                        "data-num": "{numeric[ci]}",
                                         class: if flashing.as_ref() == Some(&c.name) { "flash" },
                                         class: if menu() == Some(ci) { "menu-open" },
                                         class: if date_pick() == Some(ci) { "menu-open" },
@@ -251,7 +271,10 @@ pub fn ResultGrid(out: QueryOutput, summary: String, conn: u64, database: String
                     }
                     tbody {
                         for (n, &r) in order.iter().enumerate() {
-                            tr { key: "{r}", "data-row": "{r}",
+                            tr {
+                                key: "{r}",
+                                "data-row": "{r}",
+                                class: if current == Some(r) { "current-row" },
                                 td { class: "rownum", "{n + 1}" }
                                 for (ci, cell) in out.rows[r].iter().enumerate() {
                                     if shown[ci] {

@@ -8,7 +8,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::db::ConnConfig;
+use crate::db::{ConnConfig, TableRef};
 
 const FILE: &str = "connections.json";
 
@@ -38,6 +38,38 @@ pub struct Data {
     pub history: Vec<HistoryEntry>,
     /// Theme and text size.
     pub prefs: crate::prefs::Prefs,
+    /// Recently closed tabs, newest first, at most [`CLOSED_TABS_LIMIT`]; Ctrl+Shift+T and
+    /// the tab bar's history menu reopen them.
+    pub closed_tabs: Vec<ClosedTab>,
+}
+
+/// Closed tabs kept for reopening.
+pub const CLOSED_TABS_LIMIT: usize = 30;
+
+/// What a closed tab showed.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClosedKind {
+    Table,
+    Structure,
+    Query,
+    Compare,
+}
+
+/// A closed tab, enough to open it again. For a query tab, `table.display` is its title.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ClosedTab {
+    pub conn: u64,
+    pub kind: ClosedKind,
+    pub table: TableRef,
+    /// Query tabs: the SQL as it was when closed, and the saved query it edited.
+    #[serde(default)]
+    pub sql: Option<String>,
+    #[serde(default)]
+    pub saved: Option<u64>,
+    /// Table tabs opened filtered (e.g. from a foreign key).
+    #[serde(default)]
+    pub filter: Vec<(String, String)>,
 }
 
 /// Runs kept in the history.
@@ -153,6 +185,17 @@ impl Data {
     }
 
     /// Record a run, newest first, dropping the oldest past [`HISTORY_LIMIT`].
+    /// Put a closed tab at the top of the closed tabs, dropping an older copy of it.
+    /// Query text longer than the run history keeps isn't stored; that tab is left out.
+    pub fn remember_closed(&mut self, tab: ClosedTab) {
+        if tab.sql.as_ref().is_some_and(|s| s.len() > HISTORY_SQL_LIMIT) {
+            return;
+        }
+        self.closed_tabs.retain(|t| *t != tab);
+        self.closed_tabs.insert(0, tab);
+        self.closed_tabs.truncate(CLOSED_TABS_LIMIT);
+    }
+
     pub fn push_history(&mut self, mut entry: HistoryEntry) {
         if let Some((cut, _)) = entry.sql.char_indices().nth(HISTORY_SQL_LIMIT) {
             entry.sql.truncate(cut);
@@ -414,6 +457,36 @@ fn save_to(path: &Path, data: &Data) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_closed_tabs_newest_first() {
+        let tab = |name: &str| ClosedTab {
+            conn: 1,
+            kind: ClosedKind::Table,
+            table: TableRef { database: "db".into(), schema: None, name: name.into(), display: name.into() },
+            sql: None,
+            saved: None,
+            filter: Vec::new(),
+        };
+        let mut d = Data::default();
+        d.remember_closed(tab("a"));
+        d.remember_closed(tab("b"));
+        d.remember_closed(tab("a"));
+        let names: Vec<_> = d.closed_tabs.iter().map(|t| t.table.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"], "reclosing moves the tab to the top, once");
+        for i in 0..CLOSED_TABS_LIMIT + 5 {
+            d.remember_closed(tab(&i.to_string()));
+        }
+        assert_eq!(d.closed_tabs.len(), CLOSED_TABS_LIMIT);
+        let huge = ClosedTab { kind: ClosedKind::Query, sql: Some("x".repeat(HISTORY_SQL_LIMIT + 1)), ..tab("q") };
+        d.remember_closed(huge);
+        assert_ne!(d.closed_tabs[0].table.name, "q", "oversized SQL isn't kept");
+        // Round-trips, and files from before closed tabs existed still load.
+        let back: Data = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!(back.closed_tabs, d.closed_tabs);
+        let old: Data = serde_json::from_str(r#"{"connections": []}"#).unwrap();
+        assert!(old.closed_tabs.is_empty());
+    }
     use crate::db::Engine;
 
     fn temp_path(tag: &str) -> PathBuf {

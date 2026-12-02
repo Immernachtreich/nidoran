@@ -14,11 +14,8 @@ use dioxus_free_icons::{
     Icon,
 };
 
-use crate::{configimport::ImportConfigDialog, prefs::PrefsDialog};
 use crate::{
     app::{engine_icon, AppState, Collapse, SearchBox, COLORS},
-    export::ExportDialog,
-    querylog::QueryLogDialog,
     browser::{DatabaseList, ObjectsPanel},
     db::ConnConfig,
     store::Project,
@@ -186,10 +183,8 @@ pub fn Sidebar() -> Element {
     let conn_grow = grow(conn_open(), split());
     let objects_grow = grow(objects_open(), 1.0 - split());
 
-    let mut exporting = use_signal(|| false);
-    let mut logging = use_signal(|| false);
-    let mut prefs_open = use_signal(|| false);
-    let mut importing_config = use_signal(|| false);
+    // The dialogs themselves are rendered by `App`.
+    let AppState { export_open: mut exporting, log_open: mut logging, mut prefs_open, import_open: mut importing_config, .. } = state;
     // Checked once at startup; failures (offline, rate limit) just hide the button.
     let latest = use_resource(update::check);
     let mut updating = use_signal(|| false);
@@ -250,14 +245,14 @@ pub fn Sidebar() -> Element {
                         // Not a window drag.
                         onmousedown: move |e| e.stop_propagation(),
                         onclick: move |_| exporting.set(true),
-                        Icon { icon: LdDownload }
+                        Icon { icon: LdUpload }
                     }
                     button {
                         class: "icon-btn",
                         title: "Import connections (from Nidoran or DbGate)",
                         onmousedown: move |e| e.stop_propagation(),
                         onclick: move |_| importing_config.set(true),
-                        Icon { icon: LdUpload }
+                        Icon { icon: LdDownload }
                     }
                     button {
                         class: "icon-btn",
@@ -273,18 +268,6 @@ pub fn Sidebar() -> Element {
                         onclick: move |_| prefs_open.set(true),
                         Icon { icon: LdSettings2 }
                     }
-                }
-                if exporting() {
-                    ExportDialog { open: exporting }
-                }
-                if logging() {
-                    QueryLogDialog { open: logging }
-                }
-                if prefs_open() {
-                    PrefsDialog { open: prefs_open }
-                }
-                if importing_config() {
-                    ImportConfigDialog { open: importing_config }
                 }
             }
             div {
