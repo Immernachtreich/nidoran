@@ -3481,13 +3481,13 @@ th:hover .col-menu-btn,
 .compare-pick-head .section-label { margin: 0; }
 .compare-pick-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 0 12px; max-height: 240px; overflow-y: auto; }
 .compare-results { display: grid; grid-template-columns: minmax(280px, 1fr) minmax(320px, 1.3fr); gap: 12px; min-height: 260px; }
-.compare-groups, .compare-preview { display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow-y: auto; max-height: 60vh; }
+.compare-groups, .compare-preview { display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow-x: hidden; overflow-y: auto; max-height: 60vh; }
 .compare-group-head { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; }
-.compare-row { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: var(--radius); cursor: pointer; }
+.compare-row { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 4px 8px; border-radius: var(--radius); cursor: pointer; }
 .compare-row:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .compare-row.on { background: var(--selected); }
-.compare-row input { margin: 0; accent-color: var(--accent); }
-.compare-name { font-weight: 500; white-space: nowrap; }
+.compare-row input[type="checkbox"] { width: 13px; height: 13px; margin: 0; padding: 0; flex-shrink: 0; accent-color: var(--accent); }
+.compare-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; max-width: 60%; }
 .compare-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
 .compare-flag { display: flex; margin-left: auto; color: var(--peach); }
 .compare-flag.err { color: var(--err); }
