@@ -58,6 +58,7 @@ There is no `web` package; it was removed from the workspace.
   - `page()`: a table page with filters and sort.
   - `run()`: raw SQL.
   - Filter parsing (`parse_filter`, `where_clause`).
+- **`ssh.rs`**: SSH tunnels (`open`): a local port forwarded over russh, optionally through a bastion. Keepalives every 15 s; if the SSH session drops, the next connection through the tunnel opens a new one. Query-tab connections idle for 30 s or more are pinged before use (`SESSION_CHECK_AFTER`) and replaced if dead.
 - **`net.rs`**: `fastest_addr` (Happy Eyeballs). `db::connect` and the SSH tunnel resolve the host themselves and race its addresses, because tokio tries them one by one and an IPv6 address that goes nowhere (common on mobile data) would eat the whole connect timeout. Postgres pins the winner with `hostaddr` (TLS still uses the name); MySQL connects by IP unless it verifies the server name.
 - **`store.rs`** holds the following.
   - Persisted `Data`: projects, connections, pins, saved queries, run history (newest first, 200 max) and closed tabs.

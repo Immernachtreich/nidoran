@@ -1703,7 +1703,14 @@ struct SessionConn {
     /// Set while a run is in flight; still set at the next run means the last one was
     /// abandoned mid-stream, so the connection is in an unknown state and is replaced.
     busy: bool,
+    /// When the last run ended; a connection idle for longer is pinged before use.
+    used: std::time::Instant,
 }
+
+/// Idle time after which a query tab's connection is checked before running on it: it may
+/// have been closed by the server (`wait_timeout`, idle session timeouts) or lost with an
+/// SSH tunnel.
+const SESSION_CHECK_AFTER: Duration = Duration::from_secs(30);
 
 enum AnyConn {
     Postgres(PgConnection),
@@ -1794,7 +1801,26 @@ impl Pool {
     ) -> Result<QueryOutput, sqlx::Error> {
         use std::sync::atomic::Ordering;
         let mut guard = session.conn.lock().await;
-        let stale = guard.as_ref().is_some_and(|s| s.busy || (matches!(self, Self::Postgres(_)) && s.database != database));
+        let mut stale = guard.as_ref().is_some_and(|s| s.busy || (matches!(self, Self::Postgres(_)) && s.database != database));
+        if let Some(s) = guard.as_mut().filter(|s| !stale && s.used.elapsed() > SESSION_CHECK_AFTER) {
+            let alive = match &mut s.conn {
+                AnyConn::Postgres(c) => c.ping().await,
+                AnyConn::MySql(c) => c.ping().await,
+                AnyConn::Sqlite(c) => c.ping().await,
+            };
+            if alive.is_err() {
+                // An open transaction died with the connection; say so instead of quietly
+                // running the next statements outside it.
+                if session.in_transaction() {
+                    *guard = None;
+                    session.in_tx.store(false, Ordering::Relaxed);
+                    return Err(sqlx::Error::Protocol(
+                        "The connection was lost, and the open transaction with it (rolled back). Run again to reconnect.".into(),
+                    ));
+                }
+                stale = true;
+            }
+        }
         if stale {
             *guard = None;
             session.in_tx.store(false, Ordering::Relaxed);
@@ -1817,7 +1843,7 @@ impl Pool {
                 }
                 Self::Sqlite(p) => (AnyConn::Sqlite(SqliteConnection::connect_with(&p.connect_options()).await?), 0),
             };
-            *guard = Some(SessionConn { database: String::new(), conn, pid, busy: false });
+            *guard = Some(SessionConn { database: String::new(), conn, pid, busy: false, used: std::time::Instant::now() });
         }
         let s = guard.as_mut().expect("opened above");
         if let AnyConn::MySql(c) = &mut s.conn {
@@ -1834,6 +1860,13 @@ impl Pool {
             AnyConn::Sqlite(c) => collect_raw!(&mut *c, sql, limit, sqlite_cell),
         };
         s.busy = false;
+        s.used = std::time::Instant::now();
+        if matches!(out, Err(sqlx::Error::Io(_))) {
+            // The connection is gone (and any transaction on it); the next run opens a new one.
+            *guard = None;
+            session.in_tx.store(false, Ordering::Relaxed);
+            return out;
+        }
         // Postgres: inside a transaction block now() is its start, not this statement's;
         // an aborted transaction rejects the check, and is still open.
         let in_tx = match &mut s.conn {

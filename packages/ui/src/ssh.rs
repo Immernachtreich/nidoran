@@ -70,23 +70,43 @@ fn expand_home(path: &str) -> PathBuf {
     }
 }
 
-/// Open a tunnel to `target_host:target_port` as seen from the SSH server.
-pub async fn open(ssh: &SshConfig, target_host: &str, target_port: u16) -> Result<Tunnel, String> {
-    if ssh.host.trim().is_empty() {
-        return Err("SSH host is required".into());
+/// Seconds between SSH keepalives; idle tunnels otherwise get dropped by NAT, firewalls
+/// and the server's `ClientAliveInterval` without either side noticing.
+const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// An authenticated SSH session, plus the bastion session it runs through (kept alive
+/// with it).
+struct Ssh {
+    session: Handle<Client>,
+    _bastion: Option<Handle<Client>>,
+}
+
+impl Ssh {
+    fn is_closed(&self) -> bool {
+        self.session.is_closed()
     }
+}
+
+async fn session(ssh: &SshConfig) -> Result<Ssh, String> {
     let port: u16 = ssh.port.trim().parse().map_err(|_| format!("Invalid SSH port \"{}\"", ssh.port))?;
-    let config = Arc::new(client::Config { nodelay: true, ..Default::default() });
+    // After `keepalive_max` unanswered keepalives (about a minute) the session counts as
+    // dead and closes, so the next connection through the tunnel opens a new one.
+    let config = Arc::new(client::Config {
+        nodelay: true,
+        keepalive_interval: Some(KEEPALIVE),
+        keepalive_max: 4,
+        ..Default::default()
+    });
 
     // Through a bastion: SSH to it, then run the real SSH session over a forwarded channel.
     // shortcut: the bastion uses the same login and authentication as the SSH host.
-    let (bastion, session) = if ssh.bastion.trim().is_empty() {
+    if ssh.bastion.trim().is_empty() {
         let addr = crate::net::fastest_addr(ssh.host.trim(), port).await.map_err(err)?;
         let mut session = client::connect(config, addr, Client { host: ssh.host.trim().into(), port })
             .await
             .map_err(err)?;
         authenticate(&mut session, ssh).await?;
-        (None, session)
+        Ok(Ssh { session, _bastion: None })
     } else {
         let (jump_host, jump_port) = host_port(&ssh.bastion)?;
         let jump_addr = crate::net::fastest_addr(&jump_host, jump_port)
@@ -104,26 +124,54 @@ pub async fn open(ssh: &SshConfig, target_host: &str, target_port: u16) -> Resul
             .await
             .map_err(err)?;
         authenticate(&mut session, ssh).await?;
-        (Some(jump), session)
-    };
+        Ok(Ssh { session, _bastion: Some(jump) })
+    }
+}
 
+/// Open a tunnel to `target_host:target_port` as seen from the SSH server. If the SSH
+/// session drops (network change, sleep, server restart), the next connection through
+/// the tunnel opens a new one, so the pool recovers without reconnecting by hand.
+pub async fn open(ssh: &SshConfig, target_host: &str, target_port: u16) -> Result<Tunnel, String> {
+    if ssh.host.trim().is_empty() {
+        return Err("SSH host is required".into());
+    }
+    let first = session(ssh).await?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(err)?;
     let local_port = listener.local_addr().map_err(err)?.port();
-    let session = Arc::new(session);
-    let target_host = target_host.to_string();
+    let current = Arc::new(tokio::sync::Mutex::new(Some(Arc::new(first))));
+    let (ssh, target_host) = (ssh.clone(), target_host.to_string());
     let task = tokio::spawn(async move {
-        // Kept alive for as long as the tunnel runs.
-        let _bastion = bastion;
         while let Ok((mut socket, peer)) = listener.accept().await {
-            let session = session.clone();
-            let target_host = target_host.clone();
+            let (current, ssh, target_host) = (current.clone(), ssh.clone(), target_host.clone());
             tokio::spawn(async move {
-                let channel = session
-                    .channel_open_direct_tcpip(target_host, target_port as u32, peer.ip().to_string(), peer.port() as u32)
-                    .await;
-                if let Ok(channel) = channel {
-                    let mut stream = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                // Two tries: on the current session, then on a fresh one if that failed.
+                for attempt in 0..2 {
+                    let live = {
+                        let mut guard = current.lock().await;
+                        if attempt > 0 || guard.as_ref().is_none_or(|s| s.is_closed()) {
+                            *guard = None;
+                            match session(&ssh).await {
+                                Ok(s) => *guard = Some(Arc::new(s)),
+                                // The database client sees the socket close and reports it.
+                                Err(_) => return,
+                            }
+                        }
+                        guard.clone().expect("set above")
+                    };
+                    let channel = live
+                        .session
+                        .channel_open_direct_tcpip(target_host.clone(), target_port as u32, peer.ip().to_string(), peer.port() as u32)
+                        .await;
+                    match channel {
+                        Ok(channel) => {
+                            let mut stream = channel.into_stream();
+                            let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                            return;
+                        }
+                        // The server refused the target: a fresh session won't help.
+                        Err(russh::Error::ChannelOpenFailure(_)) => return,
+                        Err(_) => continue,
+                    }
                 }
             });
         }
