@@ -8,7 +8,7 @@
 use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
-        LdDownload, LdUpload, LdChevronRight, LdCircleAlert, LdDatabase, LdFolder, LdFolderOpen, LdFolderPlus,
+        LdDownload, LdUpload, LdChevronRight, LdCircleAlert, LdFolder, LdFolderOpen, LdFolderPlus,
         LdBan, LdCircleArrowUp, LdLoaderCircle, LdScrollText, LdSettings2, LdPalette, LdPencil, LdPlus, LdTrash2, LdUnplug,
     },
     Icon,
@@ -203,10 +203,13 @@ pub fn Sidebar() -> Element {
             onmouseleave: move |_| splitting.set(None),
             div { class: "sidebar-top",
                 div { class: "brand", onmousedown: move |_| drag_window(),
-                    span { class: "brand-mark",
-                        Icon { icon: LdDatabase }
+                    img {
+                        class: "brand-logo",
+                        src: crate::app::LOGO,
+                        alt: "Nidoran",
+                        title: "Nidoran",
+                        draggable: false,
                     }
-                    "Nidoran"
                     span { class: "spacer" }
                     if let Some(Ok(Some(release))) = latest() {
                         button {

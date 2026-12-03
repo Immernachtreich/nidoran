@@ -68,11 +68,6 @@ svg {
   flex-shrink: 0;
   stroke-width: 1.75;
 }
-.brand-mark svg {
-  width: 12px;
-  height: 12px;
-  stroke-width: 2.25;
-}
 .alert svg {
   margin-top: 1px;
 }
@@ -383,19 +378,11 @@ svg {
   letter-spacing: 0.01em;
 }
 
-.brand-mark {
-  display: grid;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 5px;
-  color: var(--on-accent);
-  background: linear-gradient(
-    135deg,
-    var(--plum),
-    var(--coral) 60%,
-    var(--peach)
-  );
+.brand-logo {
+  display: block;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
 }
 
 .section-head {
@@ -682,14 +669,9 @@ svg {
 .welcome .btn {
   margin-top: 10px;
 }
-.brand-mark.big {
-  width: 40px;
-  height: 40px;
-  border-radius: 10px;
-}
-.brand-mark.big svg {
-  width: 22px;
-  height: 22px;
+.brand-logo.big {
+  width: 64px;
+  height: 64px;
 }
 
 .dot {

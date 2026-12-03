@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use dioxus::prelude::*;
 use dioxus_free_icons::{
     icons::ld_icons::{
-        LdCircleAlert, LdCircleCheck, LdDatabase, LdEye, LdEyeOff, LdLink, LdLoaderCircle, LdPencil, LdPlug,
+        LdCircleAlert, LdCircleCheck, LdEye, LdEyeOff, LdLink, LdLoaderCircle, LdPencil, LdPlug,
         LdMenu, LdPlus, LdSave, LdCommand,
         LdSearch, LdSlidersHorizontal, LdTrash2, LdUnplug, LdX, LdZap,
     },
@@ -25,6 +25,8 @@ use crate::{
 };
 
 const APP_CSS: Asset = asset!("/assets/styling/app.css");
+/// The Nidoran logo (same art as the app icon, `icons/icon.svg`).
+pub(crate) const LOGO: Asset = asset!("/assets/logo.svg");
 const INTER_FONT: Asset = asset!("/assets/fonts/inter-latin-wght.woff2");
 
 /// An open connection. Stays open until Disconnect or the app exits.
@@ -1625,9 +1627,7 @@ fn Welcome() -> Element {
     let state = use_context::<AppState>();
     rsx! {
         div { class: "page welcome",
-            span { class: "brand-mark big",
-                Icon { icon: LdDatabase }
-            }
+            img { class: "brand-logo big", src: LOGO, alt: "Nidoran" }
             h1 { "No connection selected" }
             p { class: "muted",
                 "Click a saved connection in the sidebar to open it, or add a new one."

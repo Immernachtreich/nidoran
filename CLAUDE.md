@@ -10,7 +10,7 @@ Postgres, MySQL and SQLite. It is built on Dioxus 0.7.1 and sqlx 0.9.
 | Path | What |
 |------|------|
 | `packages/ui` | All app code and assets. `ui::App` is the root component. |
-| `packages/desktop` | Launcher: undecorated window, no menu bar. Enables `ui/desktop`. |
+| `packages/desktop` | Launcher: undecorated window, no menu bar. Enables `ui/desktop`. Runs on Wayland natively (`native_wayland`; dioxus would force XWayland, which makes wheel scrolling jump and ignores the cursor theme), with WebKit's DMA-BUF renderer off for NVIDIA. `NIDORAN_X11=1` forces XWayland. |
 | `packages/mobile` | Android launcher: `dioxus::launch(ui::App)`. |
 
 There is no `web` package; it was removed from the workspace.
