@@ -438,6 +438,29 @@ fn closed_tab(tab: Tab, text: Option<String>) -> Option<ClosedTab> {
 /// Ctrl/Cmd+S: sent to Rust to save the active structure tab.
 /// Ctrl/Cmd+Shift+P or F1: sent to Rust to open the command palette.
 const SHORTCUTS: &str = r#"
+// Pop-up menus open at the pointer; nudge them back inside the window (narrow phone screens).
+if (!window.__nidoranFit) {
+  window.__nidoranFit = true;
+  const fit = (m) => {
+    if (!m.isConnected || getComputedStyle(m).position !== 'fixed') return;
+    const r = m.getBoundingClientRect();
+    if (!r.width) return;
+    const k = r.width / (m.offsetWidth || r.width); // CSS zoom
+    let dx = 0, dy = 0;
+    if (r.right > innerWidth - 4) dx = innerWidth - 4 - r.right;
+    if (r.left + dx < 4) dx = 4 - r.left;
+    if (r.bottom > innerHeight - 4) dy = innerHeight - 4 - r.bottom;
+    if (r.top + dy < 4) dy = 4 - r.top;
+    const s = getComputedStyle(m);
+    if (dx) m.style.left = (parseFloat(s.left) + dx / k) + 'px';
+    if (dy) m.style.top = (parseFloat(s.top) + dy / k) + 'px';
+  };
+  new MutationObserver((muts) => {
+    for (const mu of muts) for (const n of mu.addedNodes) {
+      if (n.nodeType === 1 && n.matches('.menu, .swatches')) requestAnimationFrame(() => fit(n));
+    }
+  }).observe(document.body, { childList: true, subtree: true });
+}
 document.addEventListener('keydown', (e) => {
   if (e.key === 'F1' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
     e.preventDefault();

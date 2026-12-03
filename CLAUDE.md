@@ -19,7 +19,7 @@ There is no `web` package; it was removed from the workspace.
 - **`app.rs`** holds the following.
   - `AppState`: all shared state, as `Copy` signals provided via context.
   - `Tab`: if `query` is `Some`, it is a SQL tab; otherwise it is a table tab.
-  - The global shortcuts JS: Ctrl+P (table search), Ctrl+F (active tab's column search), Ctrl+B (hide/show the sidebar, `AppState.sidebar_hidden`; also the `SidebarToggle` button in grid corners), Ctrl+W, Ctrl+S, Ctrl+Shift+T (reopen the last closed tab).
+  - The global shortcuts JS: Ctrl+P (table search), Ctrl+F (active tab's column search), Ctrl+B (hide/show the sidebar, `AppState.sidebar_hidden`; the `ColumnsToggle` button in grid corners toggles the columns panel instead), Ctrl+W, Ctrl+S, Ctrl+Shift+T (reopen the last closed tab).
   - Closed tabs: `discard_tab` records each closed tab (not JSON tabs) in `Data.closed_tabs` (`store::ClosedTab`, newest first, 30 max, persisted); query tabs keep their live SQL via `AppState.query_texts`, which `QueryView` updates. `reopen_closed(i)` connects first if needed. Reopened from Ctrl+Shift+T, the tab bar's History menu (`TabBar`) and the command palette.
   - The connection form.
   - Shared widgets: `Collapse`, `SearchBox` and `Field`.

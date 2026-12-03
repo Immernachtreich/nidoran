@@ -515,7 +515,6 @@ fn is_browsable(kind: ObjectKind) -> bool {
 }
 
 /// Actions for a table or view, shown at the pointer.
-// shortcut: not clamped to the window, so near the bottom edge it can spill off-screen.
 #[component]
 fn ObjectMenu(
     x: f64,

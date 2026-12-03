@@ -169,7 +169,7 @@ pub fn ResultGrid(
                         tr {
                             th { class: "rownum",
                                 if on_row.is_none() {
-                                    crate::table::SidebarToggle {}
+                                    crate::table::ColumnsToggle {}
                                 }
                                 if active_filters > 0 {
                                     button {

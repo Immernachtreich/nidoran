@@ -1189,7 +1189,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                                     thead {
                                         tr {
                                             th { class: "rownum",
-                                                SidebarToggle {}
+                                                ColumnsToggle {}
                                                 if active_filters > 0 {
                                                     button {
                                                         class: "icon-btn",
@@ -2574,20 +2574,19 @@ mod tests {
     }
 }
 
-/// Hides or shows the connections sidebar (same as Ctrl+B); sits in a grid's row-number corner.
+/// Hides or shows the columns panel; sits in a grid's row-number corner.
 #[component]
-pub(crate) fn SidebarToggle() -> Element {
-    let state = use_context::<AppState>();
-    let mut hidden = state.sidebar_hidden;
+pub(crate) fn ColumnsToggle() -> Element {
+    let mut open = use_context::<AppState>().columns_panel_open;
     rsx! {
         button {
             class: "icon-btn sidebar-toggle",
-            title: if hidden() { "Show sidebar (Ctrl+B)" } else { "Hide sidebar (Ctrl+B)" },
-            onclick: move |_| hidden.toggle(),
-            if hidden() {
-                Icon { icon: LdPanelLeftOpen }
-            } else {
+            title: if open() { "Hide columns panel" } else { "Show columns panel" },
+            onclick: move |_| open.toggle(),
+            if open() {
                 Icon { icon: LdPanelLeftClose }
+            } else {
+                Icon { icon: LdPanelLeftOpen }
             }
         }
     }

@@ -1427,9 +1427,6 @@ select:focus {
   .resizer {
     display: none;
   }
-  .grid th.rownum .sidebar-toggle {
-    display: none;
-  }
   /* `.shell >`: outranks the base `display: none` further down. */
   .shell > .mobile-bar {
     display: flex;
@@ -3157,23 +3154,45 @@ th:hover .col-menu-btn,
 }
 
 @media (max-width: 640px) {
+  /* One row that scrolls sideways instead of wrapping, to leave room for the grid. */
   .table-head {
-    flex-wrap: wrap;
-    padding: 10px 12px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    padding: 8px 12px;
+  }
+  .table-head::-webkit-scrollbar {
+    display: none;
+  }
+  .table-head > * {
+    flex-shrink: 0;
   }
   .table-head .spacer {
     display: none;
   }
-  /* Title gets its own line; actions wrap below it. */
   .table-title {
-    flex: 1 1 calc(100% - 40px);
+    max-width: 60vw;
   }
-  .table-head .btn {
-    flex-shrink: 0;
+  /* The tab and top bar already name the connection. */
+  .table-title > .muted {
+    display: none;
+  }
+  .table-head .btn,
+  .table-head .num {
     white-space: nowrap;
   }
   .head-icons {
     margin-left: auto;
+  }
+  /* The scrolling head would clip an absolute pop-up; pin it to the window. */
+  .table-head .guide-pop {
+    position: fixed;
+    top: auto;
+    left: 12px;
+    right: 12px;
+    width: auto;
+    margin-top: 8px;
   }
 }
 
