@@ -10,7 +10,7 @@ use std::{
 use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
-        LdCalendarDays,
+        LdActivity, LdCalendarDays, LdLayoutList, LdDiff, LdTextSearch,
         LdBraces, LdGitCompareArrows, LdGroup, LdSigma, LdArrowDown, LdArrowUp, LdArrowUpRight, LdChevronDown, LdChevronLeft, LdChevronRight, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
         LdPanelLeftClose, LdPanelLeftOpen, LdUpload, LdPlus, LdRedo2, LdUndo2, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX, LdHistory, LdTrash2,
     },
@@ -21,9 +21,11 @@ use crate::store::ClosedKind;
 use crate::structure::ForeignKey;
 use crate::results::ResultGrid;
 use crate::{
+    store::Tool,
+    cellview::{CellView, CellViewer},
     datepicker::{is_date_type, DatePicker},
     app::{AppState, SearchBox, Session},
-    db::{editable, is_numeric, parse_filter, Agg, Column, Filter, FilterOp, QueryOutput, Sort, TableRef, FILTER_HELP},
+    db::{editable, is_numeric, parse_filter, Agg, Column, Filter, FilterOp, QueryOutput, Safety, Sort, TableRef, FILTER_HELP},
     dataexport::ExportDataDialog,
     json::{looks_like_json, JsonCell, JsonDoc},
     db::{save_preview, NewValue},
@@ -69,6 +71,8 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
     // Set while undo/redo/save writes the state, so that write isn't recorded as a new step.
     let mut replaying = use_signal(|| false);
     let mut exporting = use_signal(|| false);
+    // The cell open in the value viewer.
+    let mut viewing = use_signal(|| None::<CellView>);
     // Grouping: with columns to group by or aggregates, the top of the tab lists the groups
     // and the row grid below shows the rows of the selected group, by its key values (one per
     // grouped column). `split` is the row grid's share of the height, set by dragging the
@@ -128,12 +132,13 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
             applied.peek().iter().filter_map(|(col, input)| parse_filter(col, input)).collect();
         filters.extend(group_filters());
         let sort = sort.peek().clone();
+        let tiebreak = primary_key.peek().clone().flatten().unwrap_or_default();
         let offset = if append { rows.peek().len() } else { 0 };
         let id = *request.peek() + 1;
         request.set(id);
         loading.set(true);
         spawn(async move {
-            let result = pool.page(&table, offset, &filters, sort.as_ref()).await;
+            let result = pool.page(&table, offset, &filters, sort.as_ref(), &tiebreak).await;
             if *request.peek() != id {
                 return;
             }
@@ -222,7 +227,8 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
     };
     let mut panel_open = state.columns_panel_open;
     let engine = state.sessions.read().get(&conn).map(|s| s.config.engine);
-    let pk: Option<Vec<String>> = primary_key.read().clone().flatten();
+    let conn_read_only = state.sessions.read().get(&conn).is_some_and(|s| s.config.safety == Safety::ReadOnly);
+    let pk: Option<Vec<String>> = primary_key.read().clone().flatten().filter(|_| !conn_read_only);
     // Where each primary key column sits in the grid; None makes the table read-only.
     let pk_index: Option<Vec<usize>> = pk.as_ref().and_then(|pk| {
         pk.iter().map(|name| columns.read().iter().position(|c| &c.name == name)).collect()
@@ -263,7 +269,12 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
         let row = rows.peek().get(i).cloned()?;
         Some(idx.map(|idx| idx.iter().map(|&j| row.get(j).cloned().flatten()).collect()))
     };
+    // A read-only connection allows no edits at all.
+    let locked = move || state.sessions.peek().get(&conn).is_some_and(|s| s.config.safety == Safety::ReadOnly);
     let add_row = move || {
+        if locked() {
+            return;
+        }
         let (mut new_rows, mut next_new) = (new_rows, next_new);
         let id = next_new();
         next_new += 1;
@@ -284,6 +295,9 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
 
     let open_save = move || {
         let mut saving = saving;
+        if locked() {
+            return;
+        }
         if !edits.peek().is_empty() || !new_rows.peek().is_empty() || !deleted.peek().is_empty() {
             saving.set(Some(SaveState::default()));
         }
@@ -557,6 +571,27 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                     filter_text.write().clear();
                     apply();
                 }
+                // F3: the whole value, fetched again by primary key (the grid's is cut short).
+                "view" => {
+                    let (Some(ci), Some(col), Some(&i)) = (m.ci, column, m.rows.first()) else { continue };
+                    let loaded = rows.peek().get(i).and_then(|r| r.get(ci).cloned()).flatten();
+                    let title = format!("{} · row {}", col.name, i + 1);
+                    let pk = primary_key.peek().clone().flatten();
+                    let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone());
+                    match (pk, keys_of(i).flatten(), pool) {
+                        (Some(pk), Some(key), Some(pool)) => {
+                            viewing.set(Some(CellView { title: title.clone(), column: col.clone(), value: None }));
+                            let table = source.peek().clone();
+                            spawn(async move {
+                                let value = crate::cellview::fetch(&pool, &table, &col.name, &pk, &key).await;
+                                if let Some(v) = viewing.write().as_mut().filter(|v| v.title == title) {
+                                    v.value = Some(value);
+                                }
+                            });
+                        }
+                        _ => viewing.set(Some(CellView { title, column: col, value: Some(Ok(loaded)) })),
+                    }
+                }
                 // Double-click or Enter on a cell.
                 "edit" => {
                     let Some(ci) = m.ci else { continue };
@@ -815,7 +850,13 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                     }
                 }
                 span { class: "muted num", "{summary}" }
-                if read_only {
+                if conn_read_only {
+                    span {
+                        class: "tag",
+                        title: "This connection is set to read-only (Edit connection → Safety)",
+                        "Read-only connection"
+                    }
+                } else if read_only {
                     span {
                         class: "tag",
                         title: "Existing rows can only be edited or copied in tables with a primary key",
@@ -833,6 +874,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                 button {
                     class: "btn",
                     title: "Add a new row (saved only when you save)",
+                    hidden: conn_read_only,
                     disabled: columns.read().is_empty(),
                     onclick: move |_| add_row(),
                     Icon { icon: LdPlus }
@@ -983,6 +1025,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                 }
                 // Icon-only buttons stay together at the right edge.
                 div { class: "head-icons",
+                    CardsToggle {}
                     button {
                         class: if panel_open() { "icon-btn on" } else { "icon-btn" },
                         title: if panel_open() { "Hide columns panel" } else { "Show columns panel" },
@@ -1177,6 +1220,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                             }
                             div {
                                 class: "grid-wrap",
+                                class: if (state.cards)() { "cards" },
                                 hidden: form_row.is_some(),
                                 table {
                                     class: "grid",
@@ -1380,6 +1424,9 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                         }
                     }
                 }
+            }
+            if let Some(view) = viewing() {
+                CellViewer { view, on_close: move |_| viewing.set(None) }
             }
             if exporting() {
                 ExportDataDialog {
@@ -2173,8 +2220,9 @@ if (!window.__nidoranGridNav) {
   const SHORTCUTS = {
     '+f5': 'refresh', 'C+r': 'refresh', 'CS+r': 'autorefresh', '+f4': 'form', 'C+l': 'panel', 'C+delete': 'delete',
     '+insert': 'new', 'CS+c': 'clone', 'C+0': 'null', 'C+h': 'hide', 'CS+f': 'filter', 'CS+e': 'clearfilter',
+    '+f3': 'view',
   };
-  const CELL_ONLY = ['null', 'hide', 'filter'];
+  const CELL_ONLY = ['null', 'hide', 'filter', 'view'];
   document.addEventListener('keydown', (e) => {
     if (e.altKey) return;
     const combo = (e.ctrlKey || e.metaKey ? 'C' : '') + (e.shiftKey ? 'S' : '') + '+' + e.key.toLowerCase();
@@ -2253,6 +2301,7 @@ if (!window.__nidoranGridNav) {
       table && ['Clone row(s)', 'Ctrl+Shift+C', act('clone'), null, locked],
       table && ['Set NULL', 'Ctrl+0', act('null'), null, locked],
       '-',
+      ['View full value', 'F3', act('view')],
       ['Find column', 'Ctrl+F', () => findColumn(grid)],
       ['Hide column', 'Ctrl+H', act('hide')],
       ['Filter selected value', 'Ctrl+Shift+F', act('filter')],
@@ -2416,6 +2465,7 @@ pub fn TabBar() -> Element {
     use_effect(|| {
         let _ = document::eval(TRIM_GRID_COPY);
         let _ = document::eval(GRID_NAV);
+        let _ = document::eval(CARDS_JS);
     });
     let mut active_tab = state.active_tab;
     let sessions = state.sessions.read();
@@ -2424,124 +2474,160 @@ pub fn TabBar() -> Element {
 
     rsx! {
         div { class: "tab-strip",
-        div { class: "tab-bar", role: "tablist",
-            for tab in state.tabs.read().iter().cloned() {
-                div {
-                    key: "{tab.id}",
-                    class: if active_tab() == Some(tab.id) { "tab active" } else { "tab" },
-                    role: "tab",
-                    title: "{connection_name(&sessions, tab.conn)} / {tab.table.database} / {tab.table.display}",
-                    onclick: move |_| active_tab.set(Some(tab.id)),
-                    onmousedown: move |e| {
-                        if e.trigger_button() == Some(MouseButton::Auxiliary) {
-                            e.prevent_default();
-                            state.close_tab(tab.id);
-                        }
-                    },
-                    if tab.query.is_some() {
-                        span { class: "object-icon k-routine",
-                            Icon { icon: LdSquareTerminal }
-                        }
-                    } else if tab.compare {
-                        span { class: "object-icon k-routine",
-                            Icon { icon: LdGitCompareArrows }
-                        }
-                    } else if tab.structure {
-                        span { class: "object-icon k-table",
-                            Icon { icon: LdTableProperties }
-                        }
-                    } else if tab.json.is_some() {
-                        span { class: "object-icon k-view",
-                            Icon { icon: LdBraces }
-                        }
-                    } else {
-                        span { class: "object-icon k-table",
-                            Icon { icon: LdTable }
-                        }
-                    }
-                    if let Some(color) = state.data.read().color_of(tab.conn) {
-                        span { class: "color-dot", style: "background: {color}" }
-                    }
-                    span { class: "tab-name", "{tab.table.display}" }
-                    if state.dirty_tabs.read().contains(&tab.id) {
-                        span { class: "dirty-dot", title: "Unsaved changes" }
-                    }
-                    span { class: "tab-db", "{tab.table.database}" }
-                    button {
-                        class: "icon-btn tab-close",
-                        title: "Close tab (Ctrl+W)",
-                        onclick: move |e| {
-                            e.stop_propagation();
-                            state.close_tab(tab.id);
+            div { class: "tab-bar", role: "tablist",
+                for tab in state.tabs.read().iter().cloned() {
+                    div {
+                        key: "{tab.id}",
+                        class: if active_tab() == Some(tab.id) { "tab active" } else { "tab" },
+                        class: "safety-{safety_of(&sessions, tab.conn).key()}",
+                        role: "tab",
+                        title: "{connection_name(&sessions, tab.conn)} / {tab.table.database} / {tab.table.display}",
+                        onclick: move |_| active_tab.set(Some(tab.id)),
+                        onmousedown: move |e| {
+                            if e.trigger_button() == Some(MouseButton::Auxiliary) {
+                                e.prevent_default();
+                                state.close_tab(tab.id);
+                            }
                         },
-                        Icon { icon: LdX }
+                        if tab.query.is_some() {
+                            span { class: "object-icon k-routine",
+                                Icon { icon: LdSquareTerminal }
+                            }
+                        } else if let Some(tool) = tab.tool {
+                            span { class: "object-icon k-routine",
+                                match tool {
+                                    Tool::Activity => rsx! {
+                                        Icon { icon: LdActivity }
+                                    },
+                                    Tool::Search => rsx! {
+                                        Icon { icon: LdTextSearch }
+                                    },
+                                    Tool::DataCompare => rsx! {
+                                        Icon { icon: LdDiff }
+                                    },
+                                }
+                            }
+                        } else if tab.compare {
+                            span { class: "object-icon k-routine",
+                                Icon { icon: LdGitCompareArrows }
+                            }
+                        } else if tab.structure {
+                            span { class: "object-icon k-table",
+                                Icon { icon: LdTableProperties }
+                            }
+                        } else if tab.json.is_some() {
+                            span { class: "object-icon k-view",
+                                Icon { icon: LdBraces }
+                            }
+                        } else {
+                            span { class: "object-icon k-table",
+                                Icon { icon: LdTable }
+                            }
+                        }
+                        if let Some(color) = state.data.read().color_of(tab.conn) {
+                            span {
+                                class: "color-dot",
+                                style: "background: {color}",
+                            }
+                        }
+                        span { class: "tab-name", "{tab.table.display}" }
+                        if state.dirty_tabs.read().contains(&tab.id) {
+                            span { class: "dirty-dot", title: "Unsaved changes" }
+                        }
+                        span { class: "tab-db", "{tab.table.database}" }
+                        button {
+                            class: "icon-btn tab-close",
+                            title: "Close tab (Ctrl+W)",
+                            onclick: move |e| {
+                                e.stop_propagation();
+                                state.close_tab(tab.id);
+                            },
+                            Icon { icon: LdX }
+                        }
                     }
                 }
             }
-        }
-        button {
-            class: if history_open() { "icon-btn tab-history on" } else { "icon-btn tab-history" },
-            title: "Recently closed tabs (Ctrl+Shift+T reopens the last)",
-            disabled: closed.is_empty(),
-            onclick: move |_| history_open.toggle(),
-            Icon { icon: LdHistory }
-        }
-        if history_open() && !closed.is_empty() {
-            div { class: "menu-backdrop", onclick: move |_| history_open.set(false) }
-            div { class: "menu tab-history-menu", role: "menu",
-                div { class: "menu-title muted", "Recently closed" }
-                for (i, t) in closed.iter().enumerate() {
+            button {
+                class: if history_open() { "icon-btn tab-history on" } else { "icon-btn tab-history" },
+                title: "Recently closed tabs (Ctrl+Shift+T reopens the last)",
+                disabled: closed.is_empty(),
+                onclick: move |_| history_open.toggle(),
+                Icon { icon: LdHistory }
+            }
+            if history_open() && !closed.is_empty() {
+                div {
+                    class: "menu-backdrop",
+                    onclick: move |_| history_open.set(false),
+                }
+                div { class: "menu tab-history-menu", role: "menu",
+                    div { class: "menu-title muted", "Recently closed" }
+                    for (i, t) in closed.iter().enumerate() {
+                        button {
+                            key: "{i}",
+                            class: "menu-item closed-tab",
+                            role: "menuitem",
+                            title: "{closed_conn_name(state, t.conn)} / {t.table.database} / {t.table.display}",
+                            onclick: move |_| {
+                                history_open.set(false);
+                                state.reopen_closed(i);
+                            },
+                            match t.kind {
+                                ClosedKind::Query => rsx! {
+                                    span { class: "object-icon k-routine",
+                                        Icon { icon: LdSquareTerminal }
+                                    }
+                                },
+                                ClosedKind::Compare => rsx! {
+                                    span { class: "object-icon k-routine",
+                                        Icon { icon: LdGitCompareArrows }
+                                    }
+                                },
+                                ClosedKind::Structure => rsx! {
+                                    span { class: "object-icon k-table",
+                                        Icon { icon: LdTableProperties }
+                                    }
+                                },
+                                ClosedKind::Table => rsx! {
+                                    span { class: "object-icon k-table",
+                                        Icon { icon: LdTable }
+                                    }
+                                },
+                                ClosedKind::Tool(tool) => rsx! {
+                                    span { class: "object-icon k-routine",
+                                        match tool {
+                                            Tool::Activity => rsx! {
+                                                Icon { icon: LdActivity }
+                                            },
+                                            Tool::Search => rsx! {
+                                                Icon { icon: LdTextSearch }
+                                            },
+                                            Tool::DataCompare => rsx! {
+                                                Icon { icon: LdDiff }
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                            span { class: "closed-name", "{t.table.display}" }
+                            if i == 0 {
+                                span { class: "menu-key", "Ctrl+Shift+T" }
+                            } else {
+                                span { class: "menu-key", "{t.table.database}" }
+                            }
+                        }
+                    }
+                    div { class: "menu-sep" }
                     button {
-                        key: "{i}",
-                        class: "menu-item closed-tab",
-                        role: "menuitem",
-                        title: "{closed_conn_name(state, t.conn)} / {t.table.database} / {t.table.display}",
+                        class: "menu-item",
                         onclick: move |_| {
                             history_open.set(false);
-                            state.reopen_closed(i);
+                            state.update(|d| d.closed_tabs.clear());
                         },
-                        match t.kind {
-                            ClosedKind::Query => rsx! {
-                                span { class: "object-icon k-routine",
-                                    Icon { icon: LdSquareTerminal }
-                                }
-                            },
-                            ClosedKind::Compare => rsx! {
-                                span { class: "object-icon k-routine",
-                                    Icon { icon: LdGitCompareArrows }
-                                }
-                            },
-                            ClosedKind::Structure => rsx! {
-                                span { class: "object-icon k-table",
-                                    Icon { icon: LdTableProperties }
-                                }
-                            },
-                            ClosedKind::Table => rsx! {
-                                span { class: "object-icon k-table",
-                                    Icon { icon: LdTable }
-                                }
-                            },
-                        }
-                        span { class: "closed-name", "{t.table.display}" }
-                        if i == 0 {
-                            span { class: "menu-key", "Ctrl+Shift+T" }
-                        } else {
-                            span { class: "menu-key", "{t.table.database}" }
-                        }
+                        Icon { icon: LdTrash2 }
+                        "Clear history"
                     }
                 }
-                div { class: "menu-sep" }
-                button {
-                    class: "menu-item",
-                    onclick: move |_| {
-                        history_open.set(false);
-                        state.update(|d| d.closed_tabs.clear());
-                    },
-                    Icon { icon: LdTrash2 }
-                    "Clear history"
-                }
             }
-        }
         }
     }
 }
@@ -2549,6 +2635,10 @@ pub fn TabBar() -> Element {
 /// A saved connection's name; closed tabs may be on connections that aren't open.
 fn closed_conn_name(state: AppState, conn: u64) -> String {
     state.data.read().connections.iter().find(|c| c.id == conn).map(|c| c.display_name()).unwrap_or_default()
+}
+
+fn safety_of(sessions: &HashMap<u64, Session>, conn: u64) -> Safety {
+    sessions.get(&conn).map(|s| s.config.safety).unwrap_or_default()
 }
 
 fn connection_name(sessions: &HashMap<u64, Session>, conn: u64) -> String {
@@ -2573,6 +2663,96 @@ mod tests {
         assert_eq!(group_key(&out, &["gone".to_string()], 0), None);
     }
 }
+
+/// Switches rows between the grid and cards (one card per row; phones start with cards).
+#[component]
+pub(crate) fn CardsToggle() -> Element {
+    let mut cards = use_context::<AppState>().cards;
+    rsx! {
+        button {
+            class: if cards() { "icon-btn on" } else { "icon-btn" },
+            title: if cards() { "Show rows as a grid" } else { "Show rows as cards" },
+            onclick: move |_| cards.toggle(),
+            Icon { icon: LdLayoutList }
+        }
+    }
+}
+
+/// Card layout helpers: labels each card line with its column name (cells copy their
+/// header's name into `data-label`), and touch swipes on table rows: right opens the row
+/// in the form view, left shows its actions (form, clone, delete).
+const CARDS_JS: &str = r#"
+(() => {
+  if (window.__nidoranCards) return;
+  window.__nidoranCards = true;
+  const label = (wrap) => {
+    const table = wrap.querySelector('table.grid');
+    if (!table || !table.tHead || !table.tBodies[0]) return;
+    const names = Array.from(table.tHead.rows[0].cells).map((th) => th.querySelector('.col-name')?.textContent || '');
+    for (const tr of table.tBodies[0].rows) {
+      for (const td of tr.cells) {
+        const n = names[td.cellIndex] || '';
+        if (td.dataset.label !== n) td.dataset.label = n;
+      }
+    }
+  };
+  let queued = false;
+  const all = () => document.querySelectorAll('.grid-wrap.cards').forEach(label);
+  new MutationObserver(() => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; all(); });
+  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+  all();
+
+  const closeSheet = () => document.querySelectorAll('.swipe-sheet, .swipe-backdrop').forEach((n) => n.remove());
+  const sheet = (tr, send) => {
+    closeSheet();
+    const back = Object.assign(document.createElement('div'), { className: 'swipe-backdrop' });
+    back.addEventListener('click', closeSheet);
+    const box = Object.assign(document.createElement('div'), { className: 'swipe-sheet' });
+    box.append(Object.assign(document.createElement('div'), { className: 'swipe-title', textContent: 'Row ' + (Number(tr.dataset.row) + 1) }));
+    const locked = tr.closest('[data-editable]')?.dataset.editable !== 'true';
+    for (const [text, a, off] of [['Open in form', 'form'], ['Clone row', 'clone', locked], [tr.classList.contains('deleted') ? 'Keep row' : 'Delete row', 'delete', locked]]) {
+      const b = Object.assign(document.createElement('button'), { className: 'btn' + (a === 'delete' ? ' btn-danger' : ''), textContent: text, disabled: !!off });
+      b.addEventListener('click', () => { closeSheet(); send(a); });
+      box.append(b);
+    }
+    const cancel = Object.assign(document.createElement('button'), { className: 'btn', textContent: 'Cancel' });
+    cancel.addEventListener('click', closeSheet);
+    box.append(cancel);
+    document.body.append(back, box);
+  };
+  let start = null;
+  document.addEventListener('touchstart', (e) => {
+    const tr = e.target.closest('.grid-wrap.cards [data-kind="table"] tbody tr[data-row]');
+    start = tr && e.touches.length === 1 ? { tr, x: e.touches[0].clientX, y: e.touches[0].clientY, dx: 0 } : null;
+  }, { passive: true });
+  document.addEventListener('touchmove', (e) => {
+    if (!start) return;
+    const dx = e.touches[0].clientX - start.x;
+    const dy = e.touches[0].clientY - start.y;
+    if (Math.abs(dy) > Math.abs(dx) && Math.abs(start.dx) < 10) {
+      start.tr.style.transform = '';
+      start = null;
+      return;
+    }
+    start.dx = dx;
+    start.tr.style.transform = 'translateX(' + Math.max(-90, Math.min(90, dx)) + 'px)';
+  }, { passive: true });
+  document.addEventListener('touchend', () => {
+    if (!start) return;
+    const { tr, dx } = start;
+    start = null;
+    tr.style.transform = '';
+    if (Math.abs(dx) < 70) return;
+    const grid = tr.closest('[data-grid]')?.dataset.grid;
+    const send = (a) => window.__nidoranGrids?.[grid]?.({ a, rows: [Number(tr.dataset.row)], news: [], ci: null });
+    if (dx > 0) send('form');
+    else sheet(tr, send);
+  });
+})();
+"#;
 
 /// Hides or shows the columns panel; sits in a grid's row-number corner.
 #[component]

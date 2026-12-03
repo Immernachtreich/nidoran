@@ -10,14 +10,16 @@ use std::{
 use dioxus::prelude::*;
 use dioxus_free_icons::{
     icons::ld_icons::{
-        LdCalendarDays,LdArrowDown, LdArrowUp, LdChevronDown, LdColumns3, LdFilterX},
+        LdCalendarDays,LdArrowDown, LdArrowUp, LdChevronDown, LdBarChart3, LdColumns3, LdFilterX},
     Icon,
 };
 
 use crate::{
     datepicker::{is_date_type, DatePicker},
     app::AppState,
-    db::{parse_filter, Column, Filter, FilterOp, QueryOutput, Sort, QUERY_ROW_LIMIT},
+    cellview::{CellView, CellViewer},
+    chart::ResultChart,
+    db::{parse_filter, Column, Filter, FilterOp, QueryOutput, Sort},
     json::{looks_like_json, JsonCell, JsonDoc},
     table::{filter_for, FilterInput, grid_channel, ColumnMenu, ColumnsPanel, GridAction, FLASH, NEXT_GRID_ID},
 };
@@ -102,6 +104,9 @@ pub fn ResultGrid(
     // Actions from the right-click menu and shortcuts (`GRID_NAV`); row edits don't apply here.
     let values = use_signal(|| out.rows.clone());
     let names = use_signal(|| out.columns.clone());
+    let types = use_signal(|| out.types.iter().map(|t| t.to_lowercase()).collect::<Vec<_>>());
+    let viewing = use_signal(|| None::<CellView>);
+    let mut chart_open = use_signal(|| false);
     use_future(move || async move {
         let mut channel = grid_channel(grid_id);
         while let Ok(m) = channel.recv::<GridAction>().await {
@@ -128,6 +133,18 @@ pub fn ResultGrid(
                     filter_text.write().clear();
                     apply();
                 }
+                // Query results hold what was fetched (long values cut at 500 characters).
+                ("view", Some(name)) => {
+                    let (Some(&r), Some(ci)) = (m.rows.first(), m.ci) else { continue };
+                    let value = values.peek().get(r).and_then(|row| row.get(ci).cloned()).flatten();
+                    let data_type = types.peek().get(ci).cloned().unwrap_or_default();
+                    let mut viewing = viewing;
+                    viewing.set(Some(CellView {
+                        title: format!("{name} · row {}", r + 1),
+                        column: Column { name, data_type },
+                        value: Some(Ok(value)),
+                    }));
+                }
                 _ => {}
             }
         }
@@ -138,15 +155,37 @@ pub fn ResultGrid(
     let flashing = flash.read().clone();
     let shown_rows = if active_filters > 0 { format!(" · {} shown", order.len()) } else { String::new() };
 
+    let mut viewing = viewing;
+    let chart_rows: Vec<Vec<Option<String>>> =
+        if chart_open() { order.iter().map(|&r| out.rows[r].clone()).collect() } else { Vec::new() };
     rsx! {
+        if let Some(view) = viewing() {
+            CellViewer { view, on_close: move |_| viewing.set(None) }
+        }
         div { class: "result-bar muted num",
             span { "{summary}{shown_rows}" }
             span { class: "spacer" }
+            crate::table::CardsToggle {}
+            button {
+                class: if chart_open() { "icon-btn on" } else { "icon-btn" },
+                title: if chart_open() { "Hide chart" } else { "Chart these rows" },
+                disabled: !numeric.iter().any(|n| *n),
+                onclick: move |_| chart_open.toggle(),
+                Icon { icon: LdBarChart3 }
+            }
             button {
                 class: if panel_open() { "icon-btn on" } else { "icon-btn" },
                 title: if panel_open() { "Hide columns panel" } else { "Show columns panel" },
                 onclick: move |_| panel_open.toggle(),
                 Icon { icon: LdColumns3 }
+            }
+        }
+        if chart_open() {
+            ResultChart {
+                columns: columns.clone(),
+                rows: chart_rows,
+                numeric: numeric.clone(),
+                on_close: move |_| chart_open.set(false),
             }
         }
         div { class: "table-body",
@@ -160,6 +199,7 @@ pub fn ResultGrid(
             }
             div {
                 class: "grid-wrap",
+                class: if (state.cards)() { "cards" },
                 "data-grid": "{grid_id}",
                 "data-kind": "result",
                 "data-track-row": on_row.is_some().then_some("true"),
@@ -321,7 +361,7 @@ pub fn ResultGrid(
                 }
                 if out.truncated {
                     p { class: "empty table-empty",
-                        "Only the first {QUERY_ROW_LIMIT} rows were fetched; sorting and filters apply to those. Add a LIMIT, ORDER BY or WHERE to the query to see others."
+                        "Only the first {out.rows.len()} rows were fetched; sorting and filters apply to those. Add a LIMIT, ORDER BY or WHERE to the query to see others."
                     }
                 }
             }

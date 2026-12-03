@@ -41,6 +41,43 @@ pub struct Data {
     /// Recently closed tabs, newest first, at most [`CLOSED_TABS_LIMIT`]; Ctrl+Shift+T and
     /// the tab bar's history menu reopen them.
     pub closed_tabs: Vec<ClosedTab>,
+    /// The user's SQL snippets, offered by autocomplete with the built-in ones.
+    pub snippets: Vec<Snippet>,
+}
+
+/// A SQL snippet: typing its name in the editor offers its body; `{{placeholders}}` in
+/// the body are selected in turn with Tab.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Snippet {
+    pub name: String,
+    pub body: String,
+}
+
+/// Snippets every editor has; the user's own come first and can shadow these by name.
+pub const BUILTIN_SNIPPETS: &[(&str, &str)] = &[
+    ("sel", "SELECT {{columns}}\nFROM {{table}}\nWHERE {{condition}};"),
+    ("selc", "SELECT COUNT(*)\nFROM {{table}}\nWHERE {{condition}};"),
+    ("ins", "INSERT INTO {{table}} ({{columns}})\nVALUES ({{values}});"),
+    ("upd", "UPDATE {{table}}\nSET {{column}} = {{value}}\nWHERE {{condition}};"),
+    ("del", "DELETE FROM {{table}}\nWHERE {{condition}};"),
+    ("join", "SELECT *\nFROM {{table}} a\nJOIN {{other}} b ON b.{{key}} = a.{{key}};"),
+    ("grp", "SELECT {{column}}, COUNT(*)\nFROM {{table}}\nGROUP BY {{column}}\nORDER BY 2 DESC;"),
+    ("cte", "WITH {{name}} AS (\n  {{query}}\n)\nSELECT *\nFROM {{name}};"),
+    ("dup", "SELECT {{column}}, COUNT(*)\nFROM {{table}}\nGROUP BY {{column}}\nHAVING COUNT(*) > 1;"),
+];
+
+impl Data {
+    /// The user's snippets, then the built-in ones they don't shadow, as (name, body).
+    pub fn all_snippets(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self.snippets.iter().map(|s| (s.name.clone(), s.body.clone())).collect();
+        for (name, body) in BUILTIN_SNIPPETS {
+            if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                out.push((name.to_string(), body.to_string()));
+            }
+        }
+        out
+    }
 }
 
 /// Closed tabs kept for reopening.
@@ -54,6 +91,26 @@ pub enum ClosedKind {
     Structure,
     Query,
     Compare,
+    Tool(Tool),
+}
+
+/// Tabs that aren't about one table or query: server activity, database-wide search and
+/// data compare. `table.database` is their starting database.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Tool {
+    Activity,
+    Search,
+    DataCompare,
+}
+
+impl Tool {
+    pub fn title(self) -> &'static str {
+        match self {
+            Tool::Activity => "Server activity",
+            Tool::Search => "Search database",
+            Tool::DataCompare => "Data compare",
+        }
+    }
 }
 
 /// A closed tab, enough to open it again. For a query tab, `table.display` is its title.
@@ -329,7 +386,7 @@ impl Data {
 #[serde(untagged)]
 enum OnDisk {
     Legacy(Vec<ConnConfig>),
-    Current(Data),
+    Current(Box<Data>),
 }
 
 /// `~/.config/nidoran` on Linux, `%APPDATA%\nidoran` on Windows, the app's private files dir
@@ -374,7 +431,7 @@ pub fn save(data: &Data) -> Result<(), String> {
 /// A config file's contents, in the current or the legacy layout, repaired.
 pub fn parse(bytes: &[u8]) -> Result<Data, serde_json::Error> {
     let mut data = match serde_json::from_slice(bytes)? {
-        OnDisk::Current(data) => data,
+        OnDisk::Current(data) => *data,
         OnDisk::Legacy(connections) => Data { connections, ..Default::default() },
     };
     data.repair();

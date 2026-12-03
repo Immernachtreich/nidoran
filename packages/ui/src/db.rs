@@ -83,6 +83,40 @@ pub struct ConnConfig {
     pub color: Option<String>,
     pub ssh: SshConfig,
     pub ssl: SslConfig,
+    /// Guard against changing data by mistake.
+    pub safety: Safety,
+}
+
+/// How careful to be with a connection's data.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Safety {
+    #[default]
+    Off,
+    /// Production: confirm every statement that can change data; tabs are marked.
+    Confirm,
+    /// Writes are refused, by the server too (read-only sessions).
+    ReadOnly,
+}
+
+impl Safety {
+    pub const ALL: [Safety; 3] = [Safety::Off, Safety::Confirm, Safety::ReadOnly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Safety::Off => "Normal",
+            Safety::Confirm => "Production: confirm changes",
+            Safety::ReadOnly => "Read-only",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Safety::Off => "off",
+            Safety::Confirm => "confirm",
+            Safety::ReadOnly => "readonly",
+        }
+    }
 }
 
 /// How to log in to the SSH server.
@@ -159,6 +193,7 @@ impl Default for ConnConfig {
             color: None,
             ssh: SshConfig::default(),
             ssl: SslConfig::default(),
+            safety: Safety::Off,
         }
     }
 }
@@ -346,7 +381,8 @@ pub async fn connect(c: &ConnConfig) -> Result<(Pool, String, Option<crate::ssh:
             _ => (opts, None),
         };
         let opts = if c.ssl.enabled { opts.with_ssl(&c.ssl, tunneled) } else { opts };
-        let (pool, version) = open(opts).await?;
+        let read_only = c.safety == Safety::ReadOnly;
+        let (pool, version) = open(opts.read_only(read_only), read_only).await?;
         Ok((pool, version, tunnel))
     };
     tokio::time::timeout(CONNECT_TIMEOUT, attempt)
@@ -361,6 +397,15 @@ impl Options {
             Self::Postgres(o) => Some((o.get_host().to_string(), o.get_port())),
             Self::MySql(o) => Some((o.get_host().to_string(), o.get_port())),
             Self::Sqlite(_) => None,
+        }
+    }
+
+    /// Make every session read-only on the server (MySQL: see [`open`]).
+    fn read_only(self, on: bool) -> Self {
+        match self {
+            Self::Postgres(o) if on => Self::Postgres(o.options([("default_transaction_read_only", "on")])),
+            Self::Sqlite(o) if on => Self::Sqlite(o.read_only(true)),
+            s => s,
         }
     }
 
@@ -428,7 +473,11 @@ impl Options {
     }
 }
 
-async fn open(opts: Options) -> Result<(Pool, String), String> {
+/// MySQL has no connect option for it, so a read-only connection runs this on each new
+/// session (pool connections and query tabs alike).
+pub(crate) const MYSQL_READ_ONLY: &str = "SET SESSION TRANSACTION READ ONLY";
+
+async fn open(opts: Options, read_only: bool) -> Result<(Pool, String), String> {
     let err = |e: sqlx::Error| e.to_string();
     match opts {
         Options::Postgres(opts) => {
@@ -450,9 +499,13 @@ async fn open(opts: Options) -> Result<(Pool, String), String> {
                 .await
                 .map_err(err)?;
             let _ = conn.close().await;
-            let pool = MySqlPoolOptions::new()
-                .max_connections(MAX_CONNECTIONS)
-                .connect_lazy_with(opts);
+            let mut pool = MySqlPoolOptions::new().max_connections(MAX_CONNECTIONS);
+            if read_only {
+                pool = pool.after_connect(|conn, _| {
+                    Box::pin(async move { sqlx::raw_sql(MYSQL_READ_ONLY).execute(conn).await.map(drop) })
+                });
+            }
+            let pool = pool.connect_lazy_with(opts);
             Ok((Pool::MySql(pool), format!("MySQL {version}")))
         }
         Options::Sqlite(opts) => {
@@ -869,8 +922,17 @@ pub struct Page {
 
 impl Pool {
     /// Up to [`page_rows`] rows of `table` matching every filter, starting at row `offset`.
-    pub async fn page(&self, table: &TableRef, offset: usize, filters: &[Filter], sort: Option<&Sort>) -> Result<Page, String> {
-        tokio::time::timeout(BROWSE_TIMEOUT, self.page_inner(table, offset, filters, sort))
+    /// When sorted, `tiebreak` (the primary key) orders rows with equal sort values, so pages
+    /// neither repeat nor skip rows.
+    pub async fn page(
+        &self,
+        table: &TableRef,
+        offset: usize,
+        filters: &[Filter],
+        sort: Option<&Sort>,
+        tiebreak: &[String],
+    ) -> Result<Page, String> {
+        tokio::time::timeout(BROWSE_TIMEOUT, self.page_inner(table, offset, filters, sort, tiebreak))
             .await
             .map_err(|_| format!("Timed out after {}s", BROWSE_TIMEOUT.as_secs()))?
             .map_err(|e| e.to_string())
@@ -882,14 +944,18 @@ impl Pool {
         offset: usize,
         filters: &[Filter],
         sort: Option<&Sort>,
+        tiebreak: &[String],
     ) -> Result<Page, sqlx::Error> {
         use sqlx::Row;
-        // shortcut: unsorted (or sorted by a non-unique column), paging relies on the engine's
-        // natural order, which is stable for an unchanged table in practice. Add the primary key
-        // as a tiebreaker once known.
+        // Unsorted, paging relies on the engine's natural order, which is stable for an
+        // unchanged table in practice.
         // Sorts by the column itself, not its text cast, so numbers and dates order properly.
         let order = |quote: fn(&str) -> String| match sort {
-            Some(s) => format!(" ORDER BY {} {}", quote(&s.column), if s.descending { "DESC" } else { "ASC" }),
+            Some(s) => {
+                let mut keys = vec![format!("{} {}", quote(&s.column), if s.descending { "DESC" } else { "ASC" })];
+                keys.extend(tiebreak.iter().filter(|k| **k != s.column).map(|k| quote(k)));
+                format!(" ORDER BY {}", keys.join(", "))
+            }
             None => String::new(),
         };
         let window = |columns: usize| format!("LIMIT {} OFFSET {offset}", page_rows(columns) + 1);
@@ -1140,7 +1206,7 @@ impl Pool {
         let truncated = rows.len() > QUERY_ROW_LIMIT;
         rows.truncate(QUERY_ROW_LIMIT);
         let types = vec![String::new(); columns.len()];
-        Ok(QueryOutput { columns, types, rows, truncated, affected: 0, statements: 1 })
+        Ok(QueryOutput { columns, types, rows, truncated, affected: 0, statements: 1, sets: Vec::new() })
     }
 }
 
@@ -1490,21 +1556,48 @@ impl Pool {
 pub const QUERY_ROW_LIMIT: usize = 1000;
 
 /// What a raw query returned. With several statements, `columns`/`rows` are the last
-/// result set that had rows and `affected` sums every statement.
+/// result set that had rows (also the last of `sets`) and `affected` sums every statement.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct QueryOutput {
     pub columns: Vec<String>,
     /// Type of each column as the server reports it, e.g. `INT4` or `VARCHAR`.
     pub types: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
-    /// More rows existed past [`QUERY_ROW_LIMIT`].
+    /// More rows existed past the row limit.
     pub truncated: bool,
     pub affected: u64,
     pub statements: usize,
+    /// Every result set that had columns, in order.
+    pub sets: Vec<ResultSet>,
+}
+
+/// One statement's rows.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ResultSet {
+    pub columns: Vec<String>,
+    pub types: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub truncated: bool,
+}
+
+impl QueryOutput {
+    /// Result set `i` as an output of its own, for the grid.
+    pub fn set(&self, i: usize) -> QueryOutput {
+        let Some(s) = self.sets.get(i) else { return self.clone() };
+        QueryOutput {
+            columns: s.columns.clone(),
+            types: s.types.clone(),
+            rows: s.rows.clone(),
+            truncated: s.truncated,
+            affected: self.affected,
+            statements: self.statements,
+            sets: Vec::new(),
+        }
+    }
 }
 
 /// A table or view with its columns, for autocomplete.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct SchemaTable {
     pub schema: Option<String>,
     pub name: String,
@@ -1514,12 +1607,11 @@ pub struct SchemaTable {
 /// schema, table, column, type
 type ColumnRow = (Option<String>, String, String, String);
 
-/// Run `sql` through the text protocol and collect the rows as text.
+/// Run `sql` through the text protocol and collect the rows as text, at most `$limit`
+/// per result set. The stream is read to the end, so every statement runs.
 /// `$cell` reads column `i` of a row as display text.
-// shortcut: stops reading at QUERY_ROW_LIMIT rows, so statements after a huge result set
-// don't run. Drain the stream instead if multi-statement scripts need it.
 macro_rules! collect_raw {
-    ($executor:expr, $sql:expr, $cell:expr) => {{
+    ($executor:expr, $sql:expr, $limit:expr, $cell:expr) => {{
         use futures_util::StreamExt;
         use sqlx::{Column as _, Either, Row as _, TypeInfo as _};
         let mut out = QueryOutput::default();
@@ -1534,21 +1626,95 @@ macro_rules! collect_raw {
                 }
                 Either::Right(row) => {
                     if new_set {
-                        out.columns = row.columns().iter().map(|c| c.name().to_string()).collect();
-                        out.types = row.columns().iter().map(|c| c.type_info().name().to_string()).collect();
-                        out.rows.clear();
+                        out.sets.push(ResultSet {
+                            columns: row.columns().iter().map(|c| c.name().to_string()).collect(),
+                            types: row.columns().iter().map(|c| c.type_info().name().to_string()).collect(),
+                            ..Default::default()
+                        });
                         new_set = false;
                     }
-                    if out.rows.len() == QUERY_ROW_LIMIT {
-                        out.truncated = true;
-                        break;
+                    let set = out.sets.last_mut().expect("pushed above");
+                    if set.rows.len() >= $limit {
+                        set.truncated = true;
+                    } else {
+                        set.rows.push((0..row.len()).map(|i| $cell(&row, i)).collect());
                     }
-                    out.rows.push((0..row.len()).map(|i| $cell(&row, i)).collect());
                 }
             }
         }
+        if let Some(last) = out.sets.last() {
+            out.columns = last.columns.clone();
+            out.types = last.types.clone();
+            out.rows = last.rows.clone();
+            out.truncated = last.truncated;
+        }
         Ok::<_, sqlx::Error>(out)
     }};
+}
+
+/// Reads column `i` of a Postgres text-protocol row.
+fn pg_cell(row: &sqlx::postgres::PgRow, i: usize) -> Option<String> {
+    use sqlx::{Row, ValueRef};
+    let value = row.try_get_raw(i).ok()?;
+    if value.is_null() { None } else { value.as_str().ok().map(clip) }
+}
+
+/// Reads column `i` of a MySQL text-protocol row; non-UTF-8 bytes become a hex preview.
+fn mysql_cell(row: &sqlx::mysql::MySqlRow, i: usize) -> Option<String> {
+    use sqlx::Row;
+    let bytes: Vec<u8> = row.try_get_unchecked::<Option<Vec<u8>>, _>(i).ok()??;
+    Some(match String::from_utf8(bytes) {
+        Ok(s) => clip(&s),
+        Err(e) => hex_preview(e.as_bytes()),
+    })
+}
+
+/// Reads column `i` of a SQLite row by the value's storage class.
+fn sqlite_cell(row: &sqlx::sqlite::SqliteRow, i: usize) -> Option<String> {
+    use sqlx::{Row, TypeInfo, ValueRef};
+    let value = row.try_get_raw(i).ok()?;
+    if value.is_null() {
+        return None;
+    }
+    let kind = value.type_info().name().to_string();
+    match kind.as_str() {
+        "INTEGER" => row.try_get_unchecked::<i64, _>(i).ok().map(|v| v.to_string()),
+        "REAL" => row.try_get_unchecked::<f64, _>(i).ok().map(|v| v.to_string()),
+        "BLOB" => row.try_get_unchecked::<Vec<u8>, _>(i).ok().map(|b| hex_preview(&b)),
+        _ => row.try_get_unchecked::<String, _>(i).ok().map(|s| clip(&s)),
+    }
+}
+
+/// A query tab's own connection, kept between runs so `SET`, temporary tables and open
+/// transactions carry over. Opened on the first run; closed (rolling back anything
+/// uncommitted) when the last handle is dropped. Clones share the connection.
+#[derive(Clone, Default)]
+pub struct QuerySession {
+    conn: std::sync::Arc<tokio::sync::Mutex<Option<SessionConn>>>,
+    /// Whether a transaction is open, as far as can be told (see [`Pool::run_session`]).
+    in_tx: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct SessionConn {
+    database: String,
+    conn: AnyConn,
+    /// Server-side connection id, for [`Pool::cancel`].
+    pid: u64,
+    /// Set while a run is in flight; still set at the next run means the last one was
+    /// abandoned mid-stream, so the connection is in an unknown state and is replaced.
+    busy: bool,
+}
+
+enum AnyConn {
+    Postgres(PgConnection),
+    MySql(MySqlConnection),
+    Sqlite(SqliteConnection),
+}
+
+impl QuerySession {
+    pub fn in_transaction(&self) -> bool {
+        self.in_tx.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// Server-side id of the connection running a query (0 until known), for [`Pool::cancel`].
@@ -1564,15 +1730,7 @@ pub struct RunError {
 impl Pool {
     /// Run `sql` (one or more statements) in `database`.
     pub async fn run(&self, database: &str, sql: &str) -> Result<QueryOutput, String> {
-        self.run_inner(database, sql, None).await.map_err(|e| e.to_string())
-    }
-
-    /// Like [`Pool::run`], recording the connection id in `id` so the query can be
-    /// cancelled, and reporting where in `sql` it failed.
-    pub async fn run_query(&self, database: &str, sql: &str, id: &RunId) -> Result<QueryOutput, RunError> {
-        self.run_inner(database, sql, Some(id))
-            .await
-            .map_err(|e| RunError { line: error_line(&e, sql), message: e.to_string() })
+        self.run_inner(database, sql).await.map_err(|e| e.to_string())
     }
 
     /// Ask the server to stop the query running on connection `id` (see [`RunId`]).
@@ -1585,24 +1743,13 @@ impl Pool {
         result.map_err(|e| e.to_string())
     }
 
-    async fn run_inner(&self, database: &str, sql: &str, id: Option<&RunId>) -> Result<QueryOutput, sqlx::Error> {
-        use sqlx::ValueRef;
-        use std::sync::atomic::Ordering;
+    async fn run_inner(&self, database: &str, sql: &str) -> Result<QueryOutput, sqlx::Error> {
         match self {
             Self::Postgres(p) => {
-                // shortcut: a fresh connection per run, so session state (SET, temp tables,
-                // open transactions) doesn't carry over between runs. Keep one per tab if needed.
                 let opts = (*p.connect_options()).clone().database(database);
                 let mut conn = PgConnection::connect_with(&opts).await?;
-                if let Some(id) = id {
-                    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut conn).await?;
-                    id.store(pid as u64, Ordering::Relaxed);
-                }
                 // The simple query protocol sends every value as text.
-                let out = collect_raw!(&mut conn, sql, |row: &sqlx::postgres::PgRow, i| {
-                    let value = row.try_get_raw(i).ok()?;
-                    if value.is_null() { None } else { value.as_str().ok().map(clip) }
-                });
+                let out = collect_raw!(&mut conn, sql, QUERY_ROW_LIMIT, pg_cell);
                 let _ = conn.close().await;
                 out
             }
@@ -1611,35 +1758,258 @@ impl Pool {
                 sqlx::raw_sql(sqlx::AssertSqlSafe(format!("USE {}", quote_mysql(database))))
                     .execute(&mut *conn)
                     .await?;
-                if let Some(id) = id {
-                    let conn_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut *conn).await?;
-                    id.store(conn_id, Ordering::Relaxed);
-                }
                 // The text protocol sends every value as text, so raw bytes decode anything.
-                collect_raw!(&mut *conn, sql, |row: &sqlx::mysql::MySqlRow, i| {
-                    let bytes: Vec<u8> = row.try_get_unchecked::<Option<Vec<u8>>, _>(i).ok()??;
-                    Some(match String::from_utf8(bytes) {
-                        Ok(s) => clip(&s),
-                        Err(e) => hex_preview(e.as_bytes()),
-                    })
-                })
+                collect_raw!(&mut *conn, sql, QUERY_ROW_LIMIT, mysql_cell)
             }
-            Self::Sqlite(p) => collect_raw!(p, sql, |row: &sqlx::sqlite::SqliteRow, i| {
-                use sqlx::TypeInfo;
-                // SQLite types are per value: read each by its storage class.
-                let value = row.try_get_raw(i).ok()?;
-                if value.is_null() {
-                    return None;
-                }
-                let kind = value.type_info().name().to_string();
-                match kind.as_str() {
-                    "INTEGER" => row.try_get_unchecked::<i64, _>(i).ok().map(|v| v.to_string()),
-                    "REAL" => row.try_get_unchecked::<f64, _>(i).ok().map(|v| v.to_string()),
-                    "BLOB" => row.try_get_unchecked::<Vec<u8>, _>(i).ok().map(|b| hex_preview(&b)),
-                    _ => row.try_get_unchecked::<String, _>(i).ok().map(|s| clip(&s)),
-                }
-            }),
+            Self::Sqlite(p) => collect_raw!(p, sql, QUERY_ROW_LIMIT, sqlite_cell),
         }
+    }
+
+    /// Run `sql` on the query tab's own connection (opened, or replaced when the
+    /// Postgres database changed or the last run was abandoned), keeping up to `limit`
+    /// rows per result set. Records the server connection id in `id` for cancelling, and
+    /// whether a transaction is left open.
+    pub async fn run_session(
+        &self,
+        session: &QuerySession,
+        database: &str,
+        sql: &str,
+        id: &RunId,
+        limit: usize,
+        read_only: bool,
+    ) -> Result<QueryOutput, RunError> {
+        let to_run = if matches!(self, Self::MySql(_)) { crate::sql::strip_delimiters(sql) } else { sql.to_string() };
+        let result = self.run_session_inner(session, database, &to_run, id, limit, read_only).await;
+        result.map_err(|e| RunError { line: error_line(&e, &to_run), message: e.to_string() })
+    }
+
+    async fn run_session_inner(
+        &self,
+        session: &QuerySession,
+        database: &str,
+        sql: &str,
+        id: &RunId,
+        limit: usize,
+        read_only: bool,
+    ) -> Result<QueryOutput, sqlx::Error> {
+        use std::sync::atomic::Ordering;
+        let mut guard = session.conn.lock().await;
+        let stale = guard.as_ref().is_some_and(|s| s.busy || (matches!(self, Self::Postgres(_)) && s.database != database));
+        if stale {
+            *guard = None;
+            session.in_tx.store(false, Ordering::Relaxed);
+        }
+        if guard.is_none() {
+            let (conn, pid) = match self {
+                Self::Postgres(p) => {
+                    let opts = (*p.connect_options()).clone().database(database);
+                    let mut conn = PgConnection::connect_with(&opts).await?;
+                    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut conn).await?;
+                    (AnyConn::Postgres(conn), pid as u64)
+                }
+                Self::MySql(p) => {
+                    let mut conn = MySqlConnection::connect_with(&p.connect_options()).await?;
+                    let pid: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut conn).await?;
+                    if read_only {
+                        sqlx::raw_sql(MYSQL_READ_ONLY).execute(&mut conn).await?;
+                    }
+                    (AnyConn::MySql(conn), pid)
+                }
+                Self::Sqlite(p) => (AnyConn::Sqlite(SqliteConnection::connect_with(&p.connect_options()).await?), 0),
+            };
+            *guard = Some(SessionConn { database: String::new(), conn, pid, busy: false });
+        }
+        let s = guard.as_mut().expect("opened above");
+        if let AnyConn::MySql(c) = &mut s.conn {
+            if s.database != database {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("USE {}", quote_mysql(database)))).execute(&mut *c).await?;
+            }
+        }
+        s.database = database.to_string();
+        id.store(s.pid, Ordering::Relaxed);
+        s.busy = true;
+        let out = match &mut s.conn {
+            AnyConn::Postgres(c) => collect_raw!(&mut *c, sql, limit, pg_cell),
+            AnyConn::MySql(c) => collect_raw!(&mut *c, sql, limit, mysql_cell),
+            AnyConn::Sqlite(c) => collect_raw!(&mut *c, sql, limit, sqlite_cell),
+        };
+        s.busy = false;
+        // Postgres: inside a transaction block now() is its start, not this statement's;
+        // an aborted transaction rejects the check, and is still open.
+        let in_tx = match &mut s.conn {
+            // Simple protocol: a prepared statement's separate round trips skew the times.
+            AnyConn::Postgres(c) => sqlx::raw_sql("SELECT now() <> statement_timestamp()")
+                .fetch_one(&mut *c)
+                .await
+                .and_then(|r| sqlx::Row::try_get::<bool, _>(&r, 0))
+                .unwrap_or(true),
+            _ => {
+                let engine = if matches!(s.conn, AnyConn::MySql(_)) { Engine::MySql } else { Engine::Sqlite };
+                crate::sql::transaction_effect(sql, engine).unwrap_or(session.in_transaction())
+            }
+        };
+        session.in_tx.store(in_tx, Ordering::Relaxed);
+        out
+    }
+
+    /// Sessions on the server and what they run, newest activity first. The first column
+    /// is the id [`Pool::kill`] takes; `idle` is whether the session runs nothing.
+    pub async fn activity(&self) -> Result<(QueryOutput, Vec<bool>), String> {
+        let sql = match self {
+            Self::Postgres(_) => {
+                "SELECT pid::text AS id, usename::text AS \"user\", datname::text AS database, \
+                 COALESCE(client_addr::text, 'local') AS client, state, \
+                 to_char(now() - COALESCE(query_start, backend_start), 'HH24:MI:SS') AS running_for, \
+                 COALESCE(wait_event_type || ': ' || wait_event, '') AS waiting, backend_type, query \
+                 FROM pg_stat_activity WHERE pid <> pg_backend_pid() \
+                 ORDER BY state = 'active' DESC, query_start DESC NULLS LAST"
+            }
+            Self::MySql(_) => {
+                "SELECT CAST(ID AS CHAR) AS id, CAST(USER AS CHAR) AS user, CAST(DB AS CHAR) AS `database`, \
+                 CAST(HOST AS CHAR) AS client, CAST(COMMAND AS CHAR) AS command, CAST(TIME AS CHAR) AS seconds, \
+                 CAST(STATE AS CHAR) AS state, CAST(INFO AS CHAR) AS query \
+                 FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() \
+                 ORDER BY COMMAND = 'Sleep', TIME DESC"
+            }
+            Self::Sqlite(_) => return Err("SQLite has no server, so there are no other sessions to show.".into()),
+        };
+        let out = tokio::time::timeout(BROWSE_TIMEOUT, async {
+            match self {
+                Self::Postgres(p) => collect_raw!(p, sql, 5000, pg_cell),
+                Self::MySql(p) => collect_raw!(p, sql, 5000, mysql_cell),
+                Self::Sqlite(_) => unreachable!("returned above"),
+            }
+        })
+        .await
+        .map_err(|_| format!("Timed out after {}s", BROWSE_TIMEOUT.as_secs()))?
+        .map_err(|e| e.to_string())?;
+        // Postgres `state`, MySQL `command`.
+        let state_col = 4;
+        let idle = out
+            .rows
+            .iter()
+            .map(|r| {
+                let v = r.get(state_col).cloned().flatten().unwrap_or_default();
+                v == "idle" || v == "Sleep" || v.is_empty() && matches!(self, Self::Postgres(_))
+            })
+            .collect();
+        Ok((out, idle))
+    }
+
+    /// Stop what session `id` runs (`connection`: also close the session).
+    pub async fn kill(&self, id: u64, connection: bool) -> Result<(), String> {
+        let result = match self {
+            Self::Postgres(p) => {
+                let f = if connection { "pg_terminate_backend" } else { "pg_cancel_backend" };
+                sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!("SELECT {f}($1)")))
+                    .bind(id as i32)
+                    .fetch_one(p)
+                    .await
+                    .map(|ok| if ok { Ok(()) } else { Err("The server didn't stop it (it may have ended already, or you lack the permission)".to_string()) })
+            }
+            Self::MySql(p) => {
+                let what = if connection { "KILL" } else { "KILL QUERY" };
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("{what} {id}"))).execute(p).await.map(|_| Ok(()))
+            }
+            Self::Sqlite(_) => return Err("SQLite has no server sessions".into()),
+        };
+        result.map_err(|e| e.to_string())?
+    }
+
+    /// Look for `term` in every column of each of `tables` (in `database`): contains,
+    /// ignoring case, on text columns; equals on numeric ones (only when `term` is a
+    /// number). Binary columns are skipped. Calls `found` once per table, in order, with
+    /// each column that matched and its number of matching rows.
+    pub async fn search(
+        &self,
+        database: &str,
+        tables: &[SchemaTable],
+        term: &str,
+        mut found: impl FnMut(usize, Result<Vec<(String, i64)>, String>),
+    ) -> Result<(), String> {
+        let engine = match self {
+            Self::Postgres(_) => Engine::Postgres,
+            Self::MySql(_) => Engine::MySql,
+            Self::Sqlite(_) => Engine::Sqlite,
+        };
+        let number = term.trim().parse::<f64>().is_ok();
+        let pattern = format!("%{}%", like_escape(term));
+        // Postgres browses each database on its own connection.
+        let mut pg = match self {
+            Self::Postgres(p) => {
+                let opts = (*p.connect_options()).clone().database(database);
+                Some(PgConnection::connect_with(&opts).await.map_err(|e| e.to_string())?)
+            }
+            _ => None,
+        };
+        for (i, t) in tables.iter().enumerate() {
+            let cols: Vec<&Column> = t
+                .columns
+                .iter()
+                .filter(|c| !is_binary(&c.data_type) && (number || !is_numeric(engine, &c.data_type)))
+                .collect();
+            if cols.is_empty() {
+                found(i, Ok(Vec::new()));
+                continue;
+            }
+            let table = TableRef { database: database.into(), schema: t.schema.clone(), name: t.name.clone(), display: String::new() };
+            let mut binds: Vec<String> = Vec::new();
+            let counts: Vec<String> = cols
+                .iter()
+                .map(|c| {
+                    let numeric = is_numeric(engine, &c.data_type);
+                    let (expr, value) = match engine {
+                        Engine::Postgres => {
+                            let e = format!("CAST({} AS text)", quote_ident(&c.name));
+                            if numeric { (format!("{e} = $2"), None) } else { (format!("{e} ILIKE $1"), None) }
+                        }
+                        Engine::MySql => {
+                            let e = format!("CAST({} AS CHAR)", quote_mysql(&c.name));
+                            if numeric { (format!("{e} = ?"), Some(term.trim().to_string())) } else { (format!("{e} LIKE ?"), Some(pattern.clone())) }
+                        }
+                        Engine::Sqlite => {
+                            let e = format!("CAST({} AS TEXT)", quote_ident(&c.name));
+                            if numeric { (format!("{e} = ?2"), None) } else { (format!("{e} LIKE ?1 ESCAPE '\\'"), None) }
+                        }
+                    };
+                    binds.extend(value);
+                    format!("COUNT(CASE WHEN {expr} THEN 1 END)")
+                })
+                .collect();
+            let sql = format!("SELECT {} FROM {}", counts.join(", "), relation(engine, &table));
+            if engine != Engine::MySql {
+                binds = vec![pattern.clone(), term.trim().to_string()];
+            }
+            macro_rules! counts {
+                ($executor:expr) => {{
+                    use sqlx::Row;
+                    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.clone()));
+                    for b in &binds {
+                        query = query.bind(b.clone());
+                    }
+                    let row = query.fetch_one($executor).await?;
+                    (0..cols.len()).map(|j| row.try_get::<i64, _>(j)).collect::<Result<Vec<i64>, sqlx::Error>>()
+                }};
+            }
+            let run = async {
+                match (self, pg.as_mut()) {
+                    (_, Some(conn)) => counts!(&mut *conn),
+                    (Self::MySql(p), _) => counts!(p),
+                    (Self::Sqlite(p), _) => counts!(p),
+                    (Self::Postgres(_), None) => unreachable!("connected above"),
+                }
+            };
+            let result = tokio::time::timeout(BROWSE_TIMEOUT, run)
+                .await
+                .map_err(|_| format!("Timed out after {}s", BROWSE_TIMEOUT.as_secs()))
+                .and_then(|r| r.map_err(|e| e.to_string()))
+                .map(|n| cols.iter().zip(n).filter(|(_, n)| *n > 0).map(|(c, n)| (c.name.clone(), n)).collect());
+            found(i, result);
+        }
+        if let Some(conn) = pg {
+            let _ = conn.close().await;
+        }
+        Ok(())
     }
 
     /// Every table and view of `database` with its columns, for autocomplete.
@@ -2553,6 +2923,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn searches_every_column_of_every_table() {
+        let path = std::env::temp_dir().join(format!("nidoran-search-{}.db", std::process::id()));
+        std::fs::File::create(&path).unwrap();
+        let c = ConnConfig { engine: Engine::Sqlite, database: path.display().to_string(), ..Default::default() };
+        let (pool, _, _) = connect(&c).await.unwrap();
+        pool.run("main", "CREATE TABLE a (id INTEGER, name TEXT, note TEXT, raw BLOB); \
+            INSERT INTO a VALUES (1, 'Abby', 'x', x'00'), (5, 'bob', 'tab', NULL), (7, NULL, NULL, NULL); \
+            CREATE TABLE b (n INTEGER, label TEXT); INSERT INTO b VALUES (5, '5%')").await.unwrap();
+        let tables = pool.columns("main").await.unwrap();
+        let mut found = Vec::new();
+        pool.search("main", &tables, "ab", |i, r| found.push((tables[i].name.clone(), r.unwrap()))).await.unwrap();
+        assert_eq!(found, [("a".into(), vec![("name".into(), 1), ("note".into(), 1)]), ("b".into(), vec![])]);
+        let mut found = Vec::new();
+        pool.search("main", &tables, "5", |i, r| found.push((tables[i].name.clone(), r.unwrap()))).await.unwrap();
+        assert_eq!(found, [("a".into(), vec![("id".into(), 1)]), ("b".into(), vec![("n".into(), 1), ("label".into(), 1)])]);
+        let mut found = Vec::new();
+        pool.search("main", &tables, "%", |i, r| found.push((tables[i].name.clone(), r.unwrap()))).await.unwrap();
+        assert_eq!(found[1].1, [("label".to_string(), 1)], "% is literal");
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn read_only_connections_refuse_writes() {
+        let path = std::env::temp_dir().join(format!("nidoran-ro-{}.db", std::process::id()));
+        std::fs::File::create(&path).unwrap();
+        let mut c = ConnConfig { engine: Engine::Sqlite, database: path.display().to_string(), ..Default::default() };
+        let (pool, _, _) = connect(&c).await.unwrap();
+        pool.run("main", "CREATE TABLE t (a INTEGER)").await.unwrap();
+        pool.close().await;
+        c.safety = Safety::ReadOnly;
+        let (pool, _, _) = connect(&c).await.unwrap();
+        assert!(pool.run("main", "SELECT * FROM t").await.is_ok());
+        assert!(pool.run("main", "INSERT INTO t VALUES (1)").await.is_err());
+        let session = QuerySession::default();
+        let id = RunId::default();
+        assert!(pool.run_session(&session, "main", "INSERT INTO t VALUES (1)", &id, 10, true).await.is_err());
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn pages_sqlite_rows_as_text() {
         let path = std::env::temp_dir().join(format!("nidoran-page-{}.db", std::process::id()));
         std::fs::File::create(&path).unwrap();
@@ -2568,7 +2980,7 @@ mod tests {
         let table = objects[0].table_ref("main");
         assert_eq!(table.name, r#"odd "name""#);
 
-        let first = pool.page(&table, 0, &[], None).await.unwrap();
+        let first = pool.page(&table, 0, &[], None, &[]).await.unwrap();
         let names: Vec<&str> = first.columns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["id", "price", "note", "raw"]);
         assert_eq!(first.columns[1].data_type, "REAL");
@@ -2578,7 +2990,7 @@ mod tests {
         let filtered = |input: &str, col: &str| {
             let filter = parse_filter(col, input).unwrap();
             let (pool, table) = (pool.clone(), table.clone());
-            async move { pool.page(&table, 0, &[filter], None).await.unwrap().rows }
+            async move { pool.page(&table, 0, &[filter], None, &[]).await.unwrap().rows }
         };
         assert_eq!(filtered("=7,9", "id").await.len(), 2);
         assert_eq!(filtered(">240", "id").await.len(), 10, "numeric compare, not text");
@@ -2587,18 +2999,27 @@ mod tests {
         assert_eq!(filtered("!=1", "id").await.len(), PAGE_SIZE);
         assert_eq!(filtered("NULL", "note").await.len(), PAGE_SIZE);
         assert!(filtered("!NULL", "note").await.is_empty());
-        let not_a_number = pool.page(&table, 0, &[parse_filter("price", "%").unwrap()], None).await;
+        let not_a_number = pool.page(&table, 0, &[parse_filter("price", "%").unwrap()], None, &[]).await;
         assert_eq!(not_a_number.unwrap_err(), r#""price" is a numeric column; "%" is not a number"#);
 
-        let rest = pool.page(&table, PAGE_SIZE, &[], None).await.unwrap();
+        let rest = pool.page(&table, PAGE_SIZE, &[], None, &[]).await.unwrap();
         assert_eq!((rest.rows.len(), rest.has_more), (50, false));
         assert_eq!(rest.rows[49][0].as_deref(), Some("250"));
 
         // Sorted by the numeric value (250 first), not its text ("99" would win).
         let desc = Sort { column: "id".into(), descending: true };
-        let sorted = pool.page(&table, 0, &[parse_filter("id", ">5").unwrap()], Some(&desc)).await.unwrap();
+        let sorted = pool.page(&table, 0, &[parse_filter("id", ">5").unwrap()], Some(&desc), &[]).await.unwrap();
         assert_eq!(sorted.rows[0][0].as_deref(), Some("250"));
         assert_eq!(sorted.rows[1][0].as_deref(), Some("249"));
+
+        // Ties on the sort column are ordered by the tiebreak column.
+        let by_note = Sort { column: "note".into(), descending: false };
+        let tied = pool.page(&table, 0, &[], Some(&by_note), &["id".into()]).await.unwrap();
+        let ids: Vec<_> = tied.rows.iter().take(3).map(|r| r[0].as_deref()).collect();
+        assert_eq!(ids, [Some("1"), Some("2"), Some("3")]);
+        let desc_ties = Sort { column: "note".into(), descending: true };
+        let rest = pool.page(&table, PAGE_SIZE, &[], Some(&desc_ties), &["id".into()]).await.unwrap();
+        assert_eq!(rest.rows[49][0].as_deref(), Some("250"));
 
         pool.close().await;
         std::fs::remove_file(&path).unwrap();
@@ -2793,6 +3214,99 @@ mod tests {
         assert_eq!(connect(&bad_port).await.err().as_deref(), Some("Invalid port \"abc\""));
     }
 
+    /// Query-tab sessions, transactions, result sets, EXPLAIN, activity, search and
+    /// read-only connections on real servers (same env vars as `browses_real_servers`;
+    /// creates and drops its own tables).
+    #[tokio::test]
+    #[ignore = "needs NIDORAN_TEST_PG / NIDORAN_TEST_MYSQL"]
+    async fn runs_sessions_on_real_servers() {
+        for (var, db) in [("NIDORAN_TEST_PG", "postgres"), ("NIDORAN_TEST_MYSQL", "shop")] {
+            let Ok(url) = std::env::var(var) else { continue };
+            let mut c = ConnConfig { use_url: true, url, ..Default::default() };
+            let (pool, _, _) = connect(&c).await.unwrap();
+            let engine = if var.ends_with("PG") { Engine::Postgres } else { Engine::MySql };
+            pool.run(db, "DROP TABLE IF EXISTS nid_s").await.unwrap();
+            pool.run(db, "CREATE TABLE nid_s (id INT PRIMARY KEY, name VARCHAR(20))").await.unwrap();
+            pool.run(db, "INSERT INTO nid_s VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')").await.unwrap();
+
+            let session = QuerySession::default();
+            let id = RunId::default();
+            let run = |sql: &'static str| {
+                let (pool, session, id) = (pool.clone(), session.clone(), id.clone());
+                async move { pool.run_session(&session, db, sql, &id, 2, false).await }
+            };
+            // Session state carries over between runs.
+            let set = if engine == Engine::Postgres { "SET application_name = 'nid'" } else { "SET @nid = 'kept'" };
+            run(set).await.unwrap();
+            let get = if engine == Engine::Postgres { "SELECT current_setting('application_name')" } else { "SELECT @nid" };
+            let out = run(get).await.unwrap();
+            assert_eq!(out.rows[0][0].as_deref(), Some(if engine == Engine::Postgres { "nid" } else { "kept" }), "{var}");
+            assert!(id.load(std::sync::atomic::Ordering::Relaxed) > 0);
+
+            // Transactions: open, visible only here, rolled back.
+            run("BEGIN").await.unwrap();
+            assert!(session.in_transaction(), "{var}");
+            run("DELETE FROM nid_s WHERE id = 3").await.unwrap();
+            assert!(session.in_transaction(), "{var}: still open after a statement");
+            assert_eq!(pool.run(db, "SELECT COUNT(*) FROM nid_s").await.unwrap().rows[0][0].as_deref(), Some("3"));
+            run("ROLLBACK").await.unwrap();
+            assert!(!session.in_transaction(), "{var}");
+            if engine == Engine::Postgres {
+                // An error inside a transaction leaves it open (aborted) until rolled back.
+                run("BEGIN").await.unwrap();
+                assert!(run("SELECT * FROM missing_table").await.is_err());
+                assert!(session.in_transaction());
+                run("ROLLBACK").await.unwrap();
+                assert!(!session.in_transaction());
+            }
+
+            // Every result set, each up to the limit (2), and later statements still run.
+            let out = run("SELECT id FROM nid_s ORDER BY id; SELECT name FROM nid_s WHERE id = 1; UPDATE nid_s SET name = 'b' WHERE id = 2").await.unwrap();
+            assert_eq!(out.sets.len(), 2, "{var}");
+            assert!(out.sets[0].truncated && out.sets[0].rows.len() == 2);
+            assert_eq!(out.rows, [[Some("alpha".to_string())]]);
+            assert_eq!(pool.run(db, "SELECT name FROM nid_s WHERE id = 2").await.unwrap().rows[0][0].as_deref(), Some("b"));
+
+            // EXPLAIN parses.
+            let sql = crate::plan::explain_sql(engine, "SELECT * FROM nid_s WHERE name = 'x'", false);
+            let out = pool.run_session(&session, db, &sql, &id, 100, false).await.unwrap();
+            let plan = crate::plan::parse(engine, &out).unwrap();
+            assert!(!plan.root.label.is_empty(), "{var}: {plan:?}");
+            if engine == Engine::Postgres {
+                let sql = crate::plan::explain_sql(engine, "SELECT * FROM nid_s", true);
+                let out = pool.run_session(&session, db, &sql, &id, 100, false).await.unwrap();
+                assert_eq!(crate::plan::parse(engine, &out).unwrap().unit, "ms");
+            }
+
+            // The session shows up in the activity list, and can be cancelled / ended.
+            let (activity, idle) = pool.activity().await.unwrap();
+            let me = id.load(std::sync::atomic::Ordering::Relaxed).to_string();
+            assert!(activity.rows.iter().any(|r| r[0].as_deref() == Some(me.as_str())), "{var}: {:?}", activity.rows);
+            assert_eq!(idle.len(), activity.rows.len());
+            pool.kill(me.parse().unwrap(), true).await.unwrap();
+            // Its connection is gone; the next run fails, then a fresh one opens.
+            let _ = run("SELECT 1").await;
+
+            // Search.
+            let tables: Vec<SchemaTable> = pool.columns(db).await.unwrap().into_iter().filter(|t| t.name == "nid_s").collect();
+            let mut found = Vec::new();
+            pool.search(db, &tables, "AMM", |_, r| found.extend(r.unwrap())).await.unwrap();
+            assert_eq!(found, [("name".to_string(), 1)], "{var}: case-insensitive contains");
+
+            // Read-only connections refuse writes, on the server.
+            c.safety = Safety::ReadOnly;
+            let (ro, _, _) = connect(&c).await.unwrap();
+            assert!(ro.run(db, "SELECT COUNT(*) FROM nid_s").await.is_ok());
+            assert!(ro.run(db, "DELETE FROM nid_s").await.is_err(), "{var}");
+            let ro_session = QuerySession::default();
+            assert!(ro.run_session(&ro_session, db, "DELETE FROM nid_s", &id, 10, true).await.is_err(), "{var}");
+            ro.close().await;
+
+            pool.run(db, "DROP TABLE nid_s").await.unwrap();
+            pool.close().await;
+        }
+    }
+
     /// Runs against real servers when NIDORAN_TEST_PG / NIDORAN_TEST_MYSQL hold
     /// connection URLs to disposable databases seeded like the comments below.
     #[tokio::test]
@@ -2831,7 +3345,7 @@ mod tests {
             assert!(users.detail.starts_with("1,000 rows, "), "{}", users.detail);
             assert!(pool.objects("analytics").await.unwrap().is_empty(), "other database browses separately");
             let filters = [parse_filter("id", ">=990").unwrap(), parse_filter("name", "U99").unwrap()];
-            let page = pool.page(&users.table_ref("postgres"), 0, &filters, None).await.unwrap();
+            let page = pool.page(&users.table_ref("postgres"), 0, &filters, None, &[]).await.unwrap();
             assert_eq!(page.rows.len(), 10, "u990..u999, matched case-insensitively: {:?}", page.rows);
             let out = pool.run("postgres", "select id, now()::date > '2000-01-01' as recent, null as n from users order by id limit 2").await.unwrap();
             assert_eq!(out.columns, ["id", "recent", "n"]);
@@ -2904,13 +3418,13 @@ mod tests {
             pool.export_rows(&users_ref, &filters, Some(&desc), Some(&["name".into()]), &mut some).await.unwrap();
             assert_eq!(some.1, vec![vec![Some("u3".into())], vec![Some("u2".into())], vec![Some("u1".into())]]);
             let desc = Sort { column: "id".into(), descending: true };
-            let sorted = pool.page(&users.table_ref("postgres"), 0, &[], Some(&desc)).await.unwrap();
+            let sorted = pool.page(&users.table_ref("postgres"), 0, &[], Some(&desc), &[]).await.unwrap();
             assert_eq!(sorted.rows[0][0].as_deref(), Some("1000"));
-            let page = pool.page(&users.table_ref("postgres"), 0, &[], None).await.unwrap();
+            let page = pool.page(&users.table_ref("postgres"), 0, &[], None, &[]).await.unwrap();
             assert_eq!(page.columns[0].data_type, "integer");
             assert_eq!((page.rows.len(), page.has_more), (PAGE_SIZE, true));
             let invoices = objects.iter().find(|o| o.name == "billing.invoices").unwrap();
-            assert!(pool.page(&invoices.table_ref("postgres"), 0, &[], None).await.unwrap().rows.is_empty());
+            assert!(pool.page(&invoices.table_ref("postgres"), 0, &[], None, &[]).await.unwrap().rows.is_empty());
             pool.close().await;
         }
 
@@ -2941,7 +3455,7 @@ mod tests {
             assert_eq!(trigger.detail, "before insert on users");
             assert!(!pool.objects("information_schema").await.unwrap().is_empty());
             let filters = [parse_filter("name", "!=a,b").unwrap(), parse_filter("id", "<10").unwrap()];
-            let page = pool.page(&users.table_ref("shop"), 0, &filters, None).await.unwrap();
+            let page = pool.page(&users.table_ref("shop"), 0, &filters, None, &[]).await.unwrap();
             assert_eq!(page.rows.len(), 1);
             let out = pool.run("shop", "select id, 1.5 as x, x'00ff' as b from users order by id limit 1").await.unwrap();
             assert_eq!(out.rows, vec![vec![Some("1".into()), Some("1.5".into()), Some("0x00FF".into())]]);
@@ -2991,9 +3505,9 @@ mod tests {
             // Full binary value, not the grid's 32-byte preview.
             assert_eq!(rows.0[0][1].as_ref().map(String::len), Some(2 + 1200));
             let desc = Sort { column: "name".into(), descending: true };
-            let sorted = pool.page(&users.table_ref("shop"), 0, &[], Some(&desc)).await.unwrap();
+            let sorted = pool.page(&users.table_ref("shop"), 0, &[], Some(&desc), &[]).await.unwrap();
             assert_eq!(sorted.rows[0][1].as_deref(), Some("c"));
-            let page = pool.page(&users.table_ref("shop"), 0, &[], None).await.unwrap();
+            let page = pool.page(&users.table_ref("shop"), 0, &[], None, &[]).await.unwrap();
             assert_eq!(page.columns[1].data_type, "varchar(50)");
             assert_eq!(page.rows.len(), 3);
             assert!(!page.has_more);

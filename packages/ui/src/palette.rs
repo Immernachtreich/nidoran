@@ -5,7 +5,7 @@
 use dioxus::prelude::*;
 use dioxus_free_icons::{icons::ld_icons::LdSearch, Icon};
 
-use crate::app::AppState;
+use crate::{app::AppState, store::Tool};
 
 /// What a palette entry does.
 #[derive(Clone, Copy, PartialEq)]
@@ -24,6 +24,7 @@ enum Action {
     ImportConnections,
     ExportConfig,
     QueryLog,
+    OpenTool(Tool),
     GoToTab(u64),
     Connect(u64),
 }
@@ -85,6 +86,12 @@ fn commands(state: AppState) -> Vec<Command> {
         Command::new("Export config", "", Action::ExportConfig),
         Command::new("Query log", "", Action::QueryLog),
     ];
+    for tool in [Tool::Activity, Tool::Search, Tool::DataCompare] {
+        list.push(
+            Command::new(tool.title(), query_db.as_ref().map_or("", |(_, db)| db.as_str()), Action::OpenTool(tool))
+                .unless(query_db.is_none(), "Pick a database first"),
+        );
+    }
     for tab in tabs.iter().filter(|t| Some(t.id) != active || form_open) {
         let conn = sessions.get(&tab.conn).map(|s| s.config.display_name()).unwrap_or_default();
         list.push(Command::new(
@@ -139,6 +146,11 @@ fn run(state: AppState, action: Action) {
         Action::ImportConnections => open(state.import_open),
         Action::ExportConfig => open(state.export_open),
         Action::QueryLog => open(state.log_open),
+        Action::OpenTool(tool) => {
+            if let Some((conn, db)) = state.selected_db.peek().clone() {
+                state.open_tool(conn, db, tool);
+            }
+        }
         Action::GoToTab(id) => {
             active_tab.set(Some(id));
             form_open.set(false);

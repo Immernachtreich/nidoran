@@ -18,7 +18,8 @@ There is no `web` package; it was removed from the workspace.
 ### `packages/ui/src`
 - **`app.rs`** holds the following.
   - `AppState`: all shared state, as `Copy` signals provided via context.
-  - `Tab`: if `query` is `Some`, it is a SQL tab; otherwise it is a table tab.
+  - `Tab`: if `query` is `Some`, it is a SQL tab; if `tool` is `Some` (`store::Tool`: Activity, Search, DataCompare; opened with `open_tool`, one Activity tab per connection) it is a tool tab; otherwise it is a table tab.
+  - `AppState.cards`: grids show rows as cards (on by default on phones, `CardsToggle` in grid corners; swipe right opens the form, left an action sheet).
   - The global shortcuts JS: Ctrl+P (table search), Ctrl+F (active tab's column search), Ctrl+B (hide/show the sidebar, `AppState.sidebar_hidden`; the `ColumnsToggle` button in grid corners toggles the columns panel instead), Ctrl+W, Ctrl+S, Ctrl+Shift+T (reopen the last closed tab).
   - Closed tabs: `discard_tab` records each closed tab (not JSON tabs) in `Data.closed_tabs` (`store::ClosedTab`, newest first, 30 max, persisted); query tabs keep their live SQL via `AppState.query_texts`, which `QueryView` updates. `reopen_closed(i)` connects first if needed. Reopened from Ctrl+Shift+T, the tab bar's History menu (`TabBar`) and the command palette.
   - The connection form.
@@ -36,12 +37,19 @@ There is no `web` package; it was removed from the workspace.
   - Grouping (column menu: Group by / aggregates): the tab's top pane lists the groups (`Pool::aggregate` in a `ResultGrid` with `on_row`), and the row grid moves to the bottom pane, showing the selected group's rows (its key values become `=`/`IS NULL` filters added in `load`). The first group is selected automatically; click or arrow keys pick another (`data-track-row` in `GRID_NAV`).
   - `ColumnsPanel`.
   - The grid JS (`GRID_NAV`), shared by `ResultGrid`: arrow keys, cell-range selection (Shift+click/drag/Shift+arrows, row numbers and column headers select rows/columns, Ctrl+A, Shift/Ctrl+Space; `td[data-sel]`, whole rows also `tr[data-selected]`) with a count/sum/avg/min/max box (`.sel-stats`; sums columns whose header has `data-num="true"`), Ctrl+C of the selected cells, the right-click menu and the grid shortcuts (F5/Ctrl+R, Ctrl+Shift+R auto refresh, F4 form view, Ctrl+L, Ctrl+Delete, Insert, Ctrl+Shift+C, Ctrl+0, Ctrl+H, Ctrl+Shift+F/E). Actions go to Rust through `window.__nidoranGrids[data-grid]` (`grid_channel`, `GridAction`) as row indices (`data-row`), new row ids (`data-new`) and the column (`data-ci`). Also the copy-trim JS.
-- **`query.rs`**: `QueryView`. The SQL editor is a transparent `<textarea>` over a highlighted `<pre>`, with a marks `<pre>` underneath (find matches, bracket pair, current statement, error line) and a line-number gutter. A JS bridge sends `{t: state|key|run|runall|format|complete|find|replace|goto}`; Ctrl+/ toggles comments in JS. Running: selection, else statement at caret (Ctrl+Enter), or all (Ctrl+Shift+Enter) → params dialog → risky-statement confirm → `run_limited` (timeout, server-side cancel via `Pool::cancel`). Runs go to `Data.history`; Ctrl+S saves to `Data.queries`.
+- **`query.rs`**: `QueryView`. The SQL editor is a transparent `<textarea>` over a highlighted `<pre>`, with a marks `<pre>` underneath (find matches, bracket pair, current statement, error line) and a line-number gutter. A JS bridge sends `{t: state|key|run|runall|format|complete|find|replace|goto}`; Ctrl+/ toggles comments in JS. Running: selection, else statement at caret (Ctrl+Enter), or all (Ctrl+Shift+Enter) → params dialog → risky-statement confirm → connection safety (`Safety` Off/Confirm/ReadOnly on `ConnConfig`: Confirm lists writes in the confirm, ReadOnly refuses them and the connection is opened read-only on the server) → `run_limited` (timeout, server-side cancel via `Pool::cancel`). Each query tab keeps one connection (`db::QuerySession`, `Pool::run_session`), so `SET`, temp tables and transactions persist; an open transaction shows a Commit/Rollback badge. Every result set comes back (`QueryOutput.sets`, tabs above the grid), each up to 1000 rows; Fetch more reruns read-only SQL with 10× the limit (100k max). Explain (split button, Analyze on Postgres) shows `plan::PlanView`. Snippets (`Data.snippets` + `store::BUILTIN_SNIPPETS`, edited in `snippets::SnippetsDialog`) are offered by autocomplete; Tab jumps between `{{placeholders}}`. Runs go to `Data.history`; Ctrl+S saves to `Data.queries`.
 - **`results.rs`**: `ResultGrid`, the query result grid. Sort/filter/hide happen in memory on the fetched rows; it reuses `ColumnsPanel`, `ColumnMenu` and the filter syntax from `table.rs`.
 - **`prefs.rs`**: `Prefs` (in `Data.prefs`): theme preset, per-token colour overrides and text size, plus `PrefsDialog` (sidebar gear). `Prefs::css()` emits a `<style>` whose `:root` overrides app.css tokens; text size is webview zoom on desktop, CSS `zoom` elsewhere. Keep colours in app.css as tokens (`color-mix(in srgb, var(--x) N%, transparent)` for tints) so presets, including the light one, apply.
 - **`configimport.rs`**: `ImportConfigDialog` (sidebar upload button): adds connections and projects from a Nidoran export (`store::parse`) or a DbGate export zip (`connections.jsonl`; `crypt:` secrets decrypted with the key in `config.jsonl`, itself under DbGate's built-in key; `simple-encryptor` format). Same-named projects merge; already-saved connections are skipped.
 - **`schemacompare.rs`**: schema compare tab (`CompareView`, opened from the objects pane; `Tab.compare`). Picks a source and a target (connection + database, same engine), lists the tables of both, then plans per table: `plan_create` (MySQL `SHOW CREATE TABLE` / SQLite `sqlite_master` via `Pool::create_ddl`; built from `Structure` for Postgres), `plan_alter` (columns matched by name and passed to `structure::alter_sql`; indexes and foreign keys by name; primary key differences only noted), `plan_drop`. `script` orders statements by `Phase` (drop FKs, drop indexes, create, alter, add indexes, add FKs, drop tables; new tables after the new tables they reference). Runs one statement at a time on the target, stopping at the first error; drops are unticked by default.
-- **`palette.rs`**: `CommandPalette` (Ctrl+Shift+P / F1, the ⌘ button on phones): app commands plus open tabs and saved connections, filtered by every typed word. Commands that can't run show why (`Command::unless`). "Reopen closed tab" is a placeholder until closed-tab history exists. The sidebar's export/import/log/preferences dialogs are opened through `AppState` flags (`export_open`, …) and rendered by `App`, so the palette can open them while the sidebar is hidden.
+- **`plan.rs`**: EXPLAIN SQL per engine (`explain_sql`), parsing Postgres/MySQL JSON and SQLite `EXPLAIN QUERY PLAN` into `Plan`, and `PlanView` (tree, costly nodes highlighted).
+- **`activity.rs`**: `ActivityView` tool tab: `Pool::activity` sessions (refreshed every 3 s while active), cancel query / end session via `Pool::kill`. Not for SQLite.
+- **`dbsearch.rs`**: `SearchView` tool tab: `Pool::search` counts matches per column in every table (text: case-insensitive contains; numbers: equality); a hit opens the table filtered (`AppState::open_filtered`).
+- **`datacompare.rs`**: `DataCompareView` tool tab: rows of one table on two sides matched by primary key (`diff`), sync script (`sync_sql`) applied in one transaction.
+- **`cellview.rs`**: `CellViewer` (F3 / "View full value"): fetches a whole cell by primary key (`fetch`), shows text/JSON, images, or a hex dump; copy or save.
+- **`chart.rs`**: `ResultChart`, SVG bar/line chart of a result grid's numeric columns (toggle in `ResultGrid`). Series colours are the `--series-N` tokens.
+- **`dump.rs`**: `DumpDialog` (objects menu): dump tables (schema and/or data as INSERTs, FKs last) to a .sql file, or restore one in a transaction.
+- **`palette.rs`**: `CommandPalette` (Ctrl+Shift+P / F1, the ⌘ button on phones): app commands plus open tabs and saved connections, filtered by every typed word. Commands that can't run show why (`Command::unless`). The sidebar's export/import/log/preferences dialogs are opened through `AppState` flags (`export_open`, …) and rendered by `App`, so the palette can open them while the sidebar is hidden.
 - **`saved.rs`**: `SavedQueries`, the saved queries of the selected database in the objects pane (open, rename with F2/double-click, delete with a second click).
 - **`sql.rs`**: tokenizer for highlighting, autocomplete (`complete()`, alias-aware), `format()` (via the `sqlformat` crate), and UTF-16↔byte offset helpers.
 - **`db.rs`** holds the following.
@@ -73,7 +81,7 @@ docker run -d --rm --name nidoran-pg -e POSTGRES_PASSWORD=pw -p 127.0.0.1:55432:
 docker run -d --rm --name nidoran-my -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=shop -p 127.0.0.1:53306:3306 mysql:8.0
 NIDORAN_TEST_PG='postgres://postgres:pw@127.0.0.1:55432/postgres' \
 NIDORAN_TEST_MYSQL='mysql://root:pw@127.0.0.1:53306/shop' \
-cargo test -p ui browses_real_servers -- --ignored
+cargo test -p ui real_servers -- --ignored --test-threads=1   # parallel runs see each other's tables
 ```
 
 The expected fixtures (tables, views, routines, triggers, events) are listed in comments in `browses_real_servers` in `db.rs`.
@@ -84,6 +92,7 @@ The expected fixtures (tables, views, routines, triggers, events) are listed in 
   - Rebind any signal the closure writes inside it: `let mut x = x;`.
   - Keep non-Copy data in a `use_signal`.
   - Never hold `.peek()`/`.read()` across `.await`; clippy flags it.
+- **`dx fmt` can drop the `;` after a struct literal in a `{ let …; rsx! {} }` block inside an rsx loop.** Check that it still compiles after formatting.
 - **rsx `key`s must be format strings, and only on the first node of a loop body.**
 - **Repeated `class:` attributes merge only if each is a format string or an `if` expression.**
 - **Values reach the UI as text.**
@@ -109,12 +118,9 @@ The expected fixtures (tables, views, routines, triggers, events) are listed in 
 
 - Dragging connections and projects in the sidebar does not work reliably. The user deferred it.
 - Raw queries:
-  - Postgres runs each one on a fresh connection, so `SET`, temp tables and transactions don't persist.
-  - Results stop at 1000 rows; later statements in the script don't run.
+  - Postgres transaction state is detected with `now() <> statement_timestamp()` (simple protocol); MySQL/SQLite infer it from the statements run.
   - Cancel and timeouts stop the query on the server for Postgres (`pg_cancel_backend`) and MySQL (`KILL QUERY`). SQLite can't be interrupted: the UI stops waiting but the query finishes in the background.
-  - Statement splitting is token-based: `;` inside Postgres `$$` bodies or after MySQL `DELIMITER` splits wrongly.
   - Parameters are substituted as literals client-side (numbers and NULL bare, everything else quoted), not bound.
-- Paging has no primary-key tiebreaker, so sorting on a non-unique column can repeat or skip rows across pages.
 - Pins are keyed by the table's display name, so renaming a table drops its pin.
 - The Android build is untested recently.
 

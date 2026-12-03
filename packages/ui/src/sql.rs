@@ -79,6 +79,20 @@ fn is_keyword(word: &str) -> bool {
     KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(word))
 }
 
+/// Length of the dollar-quoted string `rest` starts with (`$$…$$` or `$tag$…$tag$`),
+/// to the end of the text when unterminated.
+fn dollar_quoted(rest: &str) -> Option<usize> {
+    let body = rest.strip_prefix('$')?;
+    let tag_len = body.find('$')?;
+    let tag = &body[..tag_len];
+    if !tag.chars().enumerate().all(|(i, c)| if i == 0 { is_ident_start(c) } else { c.is_alphanumeric() || c == '_' }) {
+        return None;
+    }
+    let open = tag_len + 2;
+    let close = &rest[..open];
+    Some(rest[open..].find(close).map_or(rest.len(), |i| open + i + close.len()))
+}
+
 /// Split `sql` into tokens covering every byte. Unterminated strings and comments
 /// run to the end, which is what the user sees while typing them.
 pub fn tokenize(sql: &str) -> Vec<Token> {
@@ -115,6 +129,10 @@ pub fn tokenize(sql: &str) -> Vec<Token> {
                 }
             }
             if c == '\'' { Kind::Str } else { Kind::Quoted }
+        } else if let Some(len) = dollar_quoted(rest) {
+            // Postgres `$$ … $$` / `$tag$ … $tag$`: a string, `;` inside doesn't split.
+            while chars.next_if(|&(i, _)| i < start + len).is_some() {}
+            Kind::Str
         } else if c.is_ascii_digit() || (c == '.' && rest[1..].starts_with(|n: char| n.is_ascii_digit())) {
             while chars.next_if(|&(_, c)| c.is_ascii_alphanumeric() || c == '.').is_some() {}
             Kind::Number
@@ -155,6 +173,8 @@ pub enum ItemKind {
     Table,
     Column,
     Keyword,
+    /// A snippet (name, body); `{{placeholders}}` in its body are stops for Tab.
+    Snippet,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -179,7 +199,14 @@ const MAX_ITEMS: usize = 60;
 /// Suggest tables, columns and keywords for the word being typed at byte `cursor`.
 /// After `alias.` or `table.` only that table's columns are offered. `force`
 /// (Ctrl+Space) also suggests with nothing typed yet.
-pub fn complete(sql: &str, cursor: usize, tables: &[SchemaTable], engine: Engine, force: bool) -> Option<Completion> {
+pub fn complete(
+    sql: &str,
+    cursor: usize,
+    tables: &[SchemaTable],
+    engine: Engine,
+    force: bool,
+    snippets: &[(String, String)],
+) -> Option<Completion> {
     let tokens = tokenize(sql);
     // No suggestions inside strings or comments.
     let inside = tokens.iter().any(|t| {
@@ -231,6 +258,13 @@ pub fn complete(sql: &str, cursor: usize, tables: &[SchemaTable], engine: Engine
         let wants_table = before
             .last()
             .is_some_and(|t| t.kind == Kind::Keyword && TABLE_CONTEXT.iter().any(|k| k.eq_ignore_ascii_case(&sql[t.start..t.end])));
+        // Snippets first, by name, where a statement can start.
+        if !wants_table && !prefix.is_empty() {
+            for (name, body) in snippets.iter().filter(|(n, _)| n.to_lowercase().starts_with(&lower)) {
+                let detail = body.lines().next().unwrap_or_default().to_string();
+                items.push(Item { label: name.clone(), insert: body.clone(), detail, kind: ItemKind::Snippet });
+            }
+        }
         let qualify = tables.iter().filter_map(|t| t.schema.as_deref()).any(|s| s != "public");
         let table_items = tables.iter().filter(|t| matches(&t.name)).map(|t| table_item(t, engine, qualify));
         if wants_table {
@@ -387,32 +421,156 @@ pub fn byte_to_utf16(s: &str, b: usize) -> usize {
 
 /// Byte ranges of the statements in `sql`, split at `;` outside strings and comments.
 /// Each range is trimmed and keeps its `;`; blank or comment-only pieces are left out.
-// shortcut: a `;` inside a Postgres $$ function body or after a MySQL DELIMITER splits too.
+/// Postgres `$$` bodies are strings, so their `;` don't split. In a `CREATE` statement,
+/// `;` between `BEGIN`/`CASE` and their `END` don't split either (MySQL routines, SQLite
+/// triggers). A MySQL `DELIMITER x` line changes the delimiter: those lines are left out,
+/// and so is the custom delimiter (see [`strip_delimiters`]).
 pub fn statements(sql: &str) -> Vec<std::ops::Range<usize>> {
     let tokens = tokenize(sql);
     let mut out = Vec::new();
-    let mut start = 0;
     let mut has_code = false;
-    let mut first_code = None;
-    for t in &tokens {
-        let is_semi = t.kind == Kind::Punct && &sql[t.start..t.end] == ";";
-        if !matches!(t.kind, Kind::Space | Kind::Comment) && !is_semi {
-            has_code = true;
-            first_code.get_or_insert(t.start);
+    let mut first_code: Option<usize> = None;
+    // Words of the current statement, upper-cased, for the BEGIN … END depth.
+    let mut first_word: Option<String> = None;
+    let mut depth = 0usize;
+    let mut delimiter = ";".to_string();
+    let mut skip_to = 0usize;
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i];
+        i += 1;
+        if t.start < skip_to {
+            continue;
         }
-        if is_semi {
-            if has_code {
-                out.push(first_code.unwrap_or(start)..t.end);
+        let word = &sql[t.start..t.end];
+        // `DELIMITER x` at the start of a statement, up to the end of its line.
+        if !has_code && word.eq_ignore_ascii_case("delimiter") {
+            let line_end = sql[t.end..].find('\n').map_or(sql.len(), |n| t.end + n);
+            let value = sql[t.end..line_end].trim();
+            if !value.is_empty() {
+                delimiter = value.to_string();
+                skip_to = line_end;
+                continue;
             }
-            start = t.end;
+        }
+        // A custom delimiter can be several tokens (`//`, `$$`): match it in the text.
+        let at_delimiter = if delimiter == ";" {
+            t.kind == Kind::Punct && word == ";"
+        } else {
+            !matches!(t.kind, Kind::Str | Kind::Comment | Kind::Quoted) && sql[t.start..].starts_with(delimiter.as_str())
+        };
+        if at_delimiter && depth == 0 {
+            if has_code {
+                let end = if delimiter == ";" { t.end } else { sql[..t.start].trim_end().len() };
+                out.push(first_code.unwrap_or(t.start)..end);
+            }
+            skip_to = t.start + delimiter.len();
             has_code = false;
             first_code = None;
+            first_word = None;
+            continue;
+        }
+        if matches!(t.kind, Kind::Space | Kind::Comment) {
+            continue;
+        }
+        has_code = true;
+        first_code.get_or_insert(t.start);
+        if matches!(t.kind, Kind::Keyword | Kind::Ident) {
+            let upper = word.to_ascii_uppercase();
+            if first_word.is_none() {
+                first_word = Some(upper.clone());
+            }
+            if first_word.as_deref() == Some("CREATE") {
+                match upper.as_str() {
+                    "BEGIN" | "CASE" => depth += 1,
+                    "END" => {
+                        // END IF / END LOOP … close blocks that weren't counted.
+                        let next = tokens[i..]
+                            .iter()
+                            .find(|n| !matches!(n.kind, Kind::Space | Kind::Comment))
+                            .map(|n| sql[n.start..n.end].to_ascii_uppercase());
+                        if !matches!(next.as_deref(), Some("IF" | "LOOP" | "WHILE" | "REPEAT" | "FOR")) {
+                            depth = depth.saturating_sub(1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     if has_code {
-        out.push(first_code.unwrap_or(start)..sql.trim_end().len());
+        out.push(first_code.unwrap_or(0)..sql.trim_end().len());
     }
     out
+}
+
+/// `sql` without MySQL `DELIMITER` lines, each custom delimiter turned into `;`. Byte
+/// offsets and lines stay the same (blanked with spaces), so error lines still match.
+/// The server parses compound statements itself; `DELIMITER` is only for clients.
+pub fn strip_delimiters(sql: &str) -> String {
+    if !sql.lines().any(|l| l.trim_start().get(..10).is_some_and(|w| w.eq_ignore_ascii_case("delimiter "))) {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut delimiter = ";".to_string();
+    for line in sql.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let trimmed = body.trim_start();
+        if trimmed.get(..10).is_some_and(|w| w.eq_ignore_ascii_case("delimiter ")) && !trimmed[10..].trim().is_empty() {
+            delimiter = trimmed[10..].trim().to_string();
+            out.push_str(&" ".repeat(body.len()));
+            out.push_str(&line[body.len()..]);
+            continue;
+        }
+        if delimiter == ";" {
+            out.push_str(line);
+            continue;
+        }
+        // Replace the delimiter outside strings and comments.
+        let tokens = tokenize(line);
+        let mut last = 0;
+        let mut skip_to = 0;
+        for t in &tokens {
+            if t.start < skip_to || matches!(t.kind, Kind::Str | Kind::Comment | Kind::Quoted) {
+                continue;
+            }
+            if line[t.start..].starts_with(delimiter.as_str()) {
+                out.push_str(&line[last..t.start]);
+                out.push(';');
+                out.push_str(&" ".repeat(delimiter.len() - 1));
+                last = t.start + delimiter.len();
+                skip_to = last;
+            }
+        }
+        out.push_str(&line[last..]);
+    }
+    out
+}
+
+/// Whether running `sql` opens (`Some(true)`) or ends (`Some(false)`) a transaction, by
+/// its last transaction statement: BEGIN / START TRANSACTION, COMMIT / END / ROLLBACK
+/// (not ROLLBACK TO a savepoint). On MySQL, DDL also commits implicitly.
+pub fn transaction_effect(sql: &str, engine: Engine) -> Option<bool> {
+    let mut effect = None;
+    for range in statements(sql) {
+        let text = &sql[range];
+        let words: Vec<String> = tokenize(text)
+            .iter()
+            .filter(|t| matches!(t.kind, Kind::Keyword | Kind::Ident))
+            .take(3)
+            .map(|t| text[t.start..t.end].to_ascii_uppercase())
+            .collect();
+        let w = |i: usize| words.get(i).map(String::as_str);
+        let rollback_to = w(1) == Some("TO") || w(2) == Some("TO");
+        match (w(0), w(1)) {
+            (Some("BEGIN"), _) | (Some("START"), Some("TRANSACTION")) => effect = Some(true),
+            (Some("ROLLBACK"), _) if rollback_to => {}
+            (Some("COMMIT" | "ROLLBACK" | "END" | "ABORT"), _) => effect = Some(false),
+            (Some("CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME"), _) if engine == Engine::MySql => effect = Some(false),
+            _ => {}
+        }
+    }
+    effect
 }
 
 /// The statement the caret is in, or the one just before it when it sits between two.
@@ -506,6 +664,57 @@ pub fn risky(sql: &str) -> Vec<String> {
     out
 }
 
+/// Statements of `sql` that change data or schema, as their first few words.
+pub fn writes(sql: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for range in statements(sql) {
+        let text = &sql[range];
+        let words: Vec<String> = tokenize(text)
+            .iter()
+            .filter(|t| matches!(t.kind, Kind::Keyword | Kind::Ident | Kind::Quoted))
+            .map(|t| text[t.start..t.end].to_string())
+            .collect();
+        let Some(first) = words.first().map(|w| w.to_ascii_uppercase()) else { continue };
+        let modifies_in_cte = first == "WITH"
+            && words.iter().any(|w| matches!(w.to_ascii_uppercase().as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE"));
+        let writes = modifies_in_cte
+            || matches!(
+                first.as_str(),
+                "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" | "UPSERT" | "CREATE" | "ALTER" | "DROP" | "TRUNCATE"
+                    | "RENAME" | "GRANT" | "REVOKE" | "CALL" | "DO" | "COPY" | "LOAD" | "VACUUM" | "REINDEX" | "CLUSTER"
+                    | "COMMENT" | "IMPORT" | "ATTACH" | "DETACH"
+            );
+        if writes {
+            out.push(words.iter().take(4).cloned().collect::<Vec<_>>().join(" "));
+        }
+    }
+    out
+}
+
+/// Whether `sql` only reads: every statement is a SELECT, SHOW, EXPLAIN… with no
+/// INSERT/UPDATE/DELETE inside (a Postgres CTE can modify data). Such a query is safe
+/// to run again, e.g. to fetch more rows.
+pub fn read_only(sql: &str) -> bool {
+    let all = statements(sql);
+    !all.is_empty()
+        && all.into_iter().all(|range| {
+            let text = &sql[range];
+            let words: Vec<String> = tokenize(text)
+                .iter()
+                .filter(|t| matches!(t.kind, Kind::Keyword | Kind::Ident))
+                .map(|t| text[t.start..t.end].to_ascii_uppercase())
+                .collect();
+            let reads = matches!(
+                words.first().map(String::as_str),
+                Some("SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" | "PRAGMA" | "VALUES" | "TABLE")
+            );
+            reads
+                && !words.iter().any(|w| {
+                    matches!(w.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "INTO" | "ANALYZE" | "ANALYSE")
+                })
+        })
+}
+
 /// Whether `sql` may change tables or columns, so autocomplete should reload.
 pub fn changes_schema(sql: &str) -> bool {
     statements(sql).into_iter().any(|r| {
@@ -592,7 +801,7 @@ mod tests {
     fn labels(sql: &str, force: bool) -> Vec<String> {
         let cursor = sql.find('|').expect("cursor marker");
         let sql = sql.replace('|', "");
-        complete(&sql, cursor, &schema(), Engine::Postgres, force)
+        complete(&sql, cursor, &schema(), Engine::Postgres, force, &[])
             .map(|c| c.items.into_iter().map(|i| i.insert).collect())
             .unwrap_or_default()
     }
@@ -678,6 +887,70 @@ mod tests {
         assert_eq!(&sql[statement_at(sql, 10).unwrap()], "SELECT 1;", "between statements: the previous one");
         assert_eq!(&sql[statement_at(sql, sql.len()).unwrap()], "UPDATE t SET a = 1");
         assert_eq!(statement_at("  ", 1), None);
+    }
+
+    #[test]
+    fn keeps_routine_bodies_in_one_statement() {
+        let pg = "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;\nSELECT f();";
+        let all: Vec<&str> = statements(pg).into_iter().map(|r| &pg[r]).collect();
+        assert_eq!(all.len(), 2, "{all:?}");
+        let tagged = "DO $body$ BEGIN PERFORM 1; END $body$; SELECT 2";
+        assert_eq!(statements(tagged).len(), 2);
+        assert_eq!(params("SELECT $1, $$x$$", Engine::Postgres), ["$1"]);
+
+        let trigger = "CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1; SELECT CASE WHEN 1 THEN 2 END; END;\nSELECT 3;";
+        let all: Vec<&str> = statements(trigger).into_iter().map(|r| &trigger[r]).collect();
+        assert_eq!(all, [&trigger[..trigger.find('\n').unwrap()], "SELECT 3;"]);
+
+        let my = "DELIMITER //\nCREATE PROCEDURE p() BEGIN IF 1 THEN SELECT 1; END IF; END//\nDELIMITER ;\nCALL p();";
+        let all: Vec<&str> = statements(my).into_iter().map(|r| &my[r]).collect();
+        assert_eq!(all, ["CREATE PROCEDURE p() BEGIN IF 1 THEN SELECT 1; END IF; END", "CALL p();"]);
+        let stripped = strip_delimiters(my);
+        assert_eq!(stripped.len(), my.len());
+        assert_eq!(stripped.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>(), [
+            "CREATE PROCEDURE p() BEGIN IF 1 THEN SELECT 1; END IF; END; ",
+            "CALL p();"
+        ]);
+        assert_eq!(strip_delimiters("SELECT 1"), "SELECT 1");
+    }
+
+    #[test]
+    fn offers_snippets_by_name() {
+        let snippets = vec![("sel".to_string(), "SELECT {{c}} FROM {{t}};".to_string())];
+        let c = complete("se", 2, &[], Engine::Sqlite, false, &snippets).unwrap();
+        assert_eq!(c.items[0].kind, ItemKind::Snippet);
+        assert_eq!(c.items[0].insert, "SELECT {{c}} FROM {{t}};");
+        let c = complete("SELECT * FROM se", 16, &[], Engine::Sqlite, false, &snippets);
+        assert!(c.is_none_or(|c| c.items.iter().all(|i| i.kind != ItemKind::Snippet)), "not where a table goes");
+    }
+
+    #[test]
+    fn lists_writing_statements() {
+        assert_eq!(writes("select 1; update t set a = 1 where b; CREATE TABLE x (a int)"), ["update t set a", "CREATE TABLE x a"]);
+        assert_eq!(writes("WITH d AS (DELETE FROM t) SELECT 1"), ["WITH d AS DELETE"]);
+        assert!(writes("SELECT 1; BEGIN; COMMIT; SET search_path = x").is_empty());
+    }
+
+    #[test]
+    fn tells_read_only_queries() {
+        assert!(read_only("SELECT 1; show tables"));
+        assert!(!read_only("SELECT 1; DELETE FROM t"));
+        assert!(!read_only("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d"));
+        assert!(!read_only("SELECT * INTO copy FROM t"));
+        assert!(!read_only("EXPLAIN ANALYZE DELETE FROM t"));
+        assert!(!read_only(""));
+    }
+
+    #[test]
+    fn tracks_transaction_statements() {
+        assert_eq!(transaction_effect("BEGIN; UPDATE t SET a = 1 WHERE b", Engine::Postgres), Some(true));
+        assert_eq!(transaction_effect("start transaction", Engine::MySql), Some(true));
+        assert_eq!(transaction_effect("BEGIN; COMMIT;", Engine::Sqlite), Some(false));
+        assert_eq!(transaction_effect("ROLLBACK TO SAVEPOINT s", Engine::Postgres), None);
+        assert_eq!(transaction_effect("ROLLBACK", Engine::Postgres), Some(false));
+        assert_eq!(transaction_effect("BEGIN; CREATE TABLE x (a int)", Engine::MySql), Some(false));
+        assert_eq!(transaction_effect("BEGIN; CREATE TABLE x (a int)", Engine::Postgres), Some(true));
+        assert_eq!(transaction_effect("SELECT 1", Engine::Postgres), None);
     }
 
     #[test]

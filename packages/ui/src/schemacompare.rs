@@ -381,7 +381,7 @@ use dioxus_free_icons::{
 use crate::{app::AppState, db::ObjectKind, querylog::LogEntry};
 
 /// One side of the comparison: connection id and database.
-type Side = Option<(u64, String)>;
+pub(crate) type Side = Option<(u64, String)>;
 
 /// A table in either database: where it is in the source and in the target.
 #[derive(Clone, PartialEq, Debug)]
@@ -875,7 +875,7 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
 
 /// A connection and database picker. Picking a connection connects to it.
 #[component]
-fn SidePicker(label: String, side: Signal<Side>, on_change: EventHandler<()>) -> Element {
+pub(crate) fn SidePicker(label: String, side: Signal<Side>, on_change: EventHandler<()>) -> Element {
     let state = use_context::<AppState>();
     let mut side = side;
     let conn = side().map(|(c, _)| c);

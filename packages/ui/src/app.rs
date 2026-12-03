@@ -11,9 +11,10 @@ use dioxus_free_icons::{
 };
 
 use crate::schemacompare::CompareView;
+use crate::{activity::ActivityView, datacompare::DataCompareView, dbsearch::SearchView, store::Tool};
 use crate::{configimport::ImportConfigDialog, export::ExportDialog, palette::CommandPalette, prefs::PrefsDialog, querylog::QueryLogDialog};
 use crate::{
-    db::{self, ConnConfig, Engine, Pool, SshAuth, TableRef},
+    db::{self, ConnConfig, Engine, Pool, Safety, SshAuth, TableRef},
     json::{JsonDoc, JsonModal, JsonTab},
     query::QueryView,
     querylog::{self, LogEntry},
@@ -67,6 +68,9 @@ pub(crate) struct AppState {
     pub sidebar_hidden: Signal<bool>,
     /// Whether table tabs show the columns/filters panel (shared by all tabs).
     pub columns_panel_open: Signal<bool>,
+    /// Rows shown as cards (one per row, a line per column) instead of a grid; on by
+    /// default on phones.
+    pub cards: Signal<bool>,
     /// Bumped by Ctrl+S; the active structure tab opens its save preview.
     pub save_request: Signal<u64>,
     /// Bumped by Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) outside text fields; the active table tab
@@ -126,6 +130,8 @@ pub(crate) struct Tab {
     pub filter: Vec<(String, String)>,
     /// A schema compare tab; `conn` and `table.database` are its starting source.
     pub compare: bool,
+    /// A tool tab (activity, search, data compare).
+    pub tool: Option<Tool>,
 }
 
 impl AppState {
@@ -201,7 +207,7 @@ impl AppState {
             .map(|t| t.id);
         let id = existing.unwrap_or_else(|| {
             let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
-            self.tabs.write().push(Tab { id, conn, table, query: None, structure, json: None, saved: None, filter: Vec::new(), compare: false });
+            self.tabs.write().push(Tab { id, conn, table, query: None, structure, json: None, saved: None, filter: Vec::new(), compare: false, tool: None });
             id
         });
         self.active_tab.set(Some(id));
@@ -211,7 +217,25 @@ impl AppState {
     /// Open `table`'s rows in a new tab with `filter` applied (column, filter input).
     pub fn open_filtered(mut self, conn: u64, table: TableRef, filter: Vec<(String, String)>) {
         let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
-        self.tabs.write().push(Tab { id, conn, table, query: None, structure: false, json: None, saved: None, filter, compare: false });
+        self.tabs.write().push(Tab { id, conn, table, query: None, structure: false, json: None, saved: None, filter, compare: false, tool: None });
+        self.active_tab.set(Some(id));
+        self.form_open.set(false);
+    }
+
+    /// Open a tool tab for `database` on `conn`; server activity is one per connection.
+    pub fn open_tool(mut self, conn: u64, database: String, tool: Tool) {
+        if tool == Tool::Activity {
+            let open = self.tabs.peek().iter().find(|t| t.conn == conn && t.tool == Some(tool)).map(|t| t.id);
+            if let Some(id) = open {
+                self.active_tab.set(Some(id));
+                self.form_open.set(false);
+                return;
+            }
+        }
+        let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        let table = TableRef { display: tool.title().into(), database, schema: None, name: String::new() };
+        let tab = Tab { id, conn, table, query: None, structure: false, json: None, saved: None, filter: Vec::new(), compare: false, tool: Some(tool) };
+        self.tabs.write().push(tab);
         self.active_tab.set(Some(id));
         self.form_open.set(false);
     }
@@ -220,7 +244,7 @@ impl AppState {
     pub fn open_compare(mut self, conn: u64, database: String) {
         let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
         let table = TableRef { display: "Schema compare".into(), database, schema: None, name: String::new() };
-        self.tabs.write().push(Tab { id, conn, table, query: None, structure: false, json: None, saved: None, filter: Vec::new(), compare: true });
+        self.tabs.write().push(Tab { id, conn, table, query: None, structure: false, json: None, saved: None, filter: Vec::new(), compare: true, tool: None });
         self.active_tab.set(Some(id));
         self.form_open.set(false);
     }
@@ -229,7 +253,7 @@ impl AppState {
     pub fn open_query(mut self, conn: u64, database: String, sql: String) {
         let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
         let table = TableRef { display: format!("Query {id}"), database, schema: None, name: String::new() };
-        self.tabs.write().push(Tab { id, conn, table, query: Some(sql), structure: false, json: None, saved: None, filter: Vec::new(), compare: false });
+        self.tabs.write().push(Tab { id, conn, table, query: Some(sql), structure: false, json: None, saved: None, filter: Vec::new(), compare: false, tool: None });
         self.active_tab.set(Some(id));
         self.form_open.set(false);
     }
@@ -246,7 +270,7 @@ impl AppState {
         let id = existing.unwrap_or_else(|| {
             let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
             let table = TableRef { display: title, database, schema: None, name: String::new() };
-            self.tabs.write().push(Tab { id, conn, table, query: Some(sql), structure: false, json: None, saved: None, filter: Vec::new(), compare: false });
+            self.tabs.write().push(Tab { id, conn, table, query: Some(sql), structure: false, json: None, saved: None, filter: Vec::new(), compare: false, tool: None });
             id
         });
         self.active_tab.set(Some(id));
@@ -259,7 +283,7 @@ impl AppState {
         let id = existing.unwrap_or_else(|| {
             let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
             let table = TableRef { display: q.name, database: q.database, schema: None, name: String::new() };
-            self.tabs.write().push(Tab { id, conn: q.conn, table, query: Some(q.sql), structure: false, json: None, saved: Some(q.id), filter: Vec::new(), compare: false });
+            self.tabs.write().push(Tab { id, conn: q.conn, table, query: Some(q.sql), structure: false, json: None, saved: Some(q.id), filter: Vec::new(), compare: false, tool: None });
             id
         });
         self.active_tab.set(Some(id));
@@ -296,7 +320,7 @@ impl AppState {
     pub fn open_json(mut self, doc: JsonDoc) {
         let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
         let table = TableRef { display: doc.title, database: doc.database, schema: None, name: String::new() };
-        self.tabs.write().push(Tab { id, conn: doc.conn, table, query: None, structure: false, json: Some(doc.text), saved: None, filter: Vec::new(), compare: false });
+        self.tabs.write().push(Tab { id, conn: doc.conn, table, query: None, structure: false, json: Some(doc.text), saved: None, filter: Vec::new(), compare: false, tool: None });
         self.active_tab.set(Some(id));
         self.form_open.set(false);
     }
@@ -374,6 +398,7 @@ impl AppState {
             ClosedKind::Table => self.open_filtered(conn, table, filter),
             ClosedKind::Structure => self.open_tab(conn, table, true),
             ClosedKind::Compare => self.open_compare(conn, table.database),
+            ClosedKind::Tool(tool) => self.open_tool(conn, table.database, tool),
             ClosedKind::Query => {
                 // A saved query that's open already: just switch to it.
                 let saved = saved.filter(|s| self.data.peek().queries.iter().any(|q| q.id == *s));
@@ -382,7 +407,7 @@ impl AppState {
                     let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
                     let table = TableRef { schema: None, name: String::new(), ..table };
                     let query = Some(sql.unwrap_or_default());
-                    self.tabs.write().push(Tab { id, conn, table, query, structure: false, json: None, saved, filter: Vec::new(), compare: false });
+                    self.tabs.write().push(Tab { id, conn, table, query, structure: false, json: None, saved, filter: Vec::new(), compare: false, tool: None });
                     id
                 });
                 self.active_tab.set(Some(id));
@@ -416,6 +441,8 @@ fn closed_tab(tab: Tab, text: Option<String>) -> Option<ClosedTab> {
     }
     let kind = if tab.query.is_some() {
         ClosedKind::Query
+    } else if let Some(tool) = tab.tool {
+        ClosedKind::Tool(tool)
     } else if tab.compare {
         ClosedKind::Compare
     } else if tab.structure {
@@ -638,6 +665,7 @@ pub fn App() -> Element {
             active_tab: Signal::new(None),
             // Collapsed until asked for (the columns button in the tab header, or Ctrl+L / Ctrl+F).
             columns_panel_open: Signal::new(false),
+            cards: Signal::new(false),
             save_request: Signal::new(0),
             undo_request: Signal::new(0),
             redo_request: Signal::new(0),
@@ -668,6 +696,12 @@ pub fn App() -> Element {
     let focused = state.focused.read().filter(|id| state.sessions.read().contains_key(id));
 
     use_future(move || async move {
+        // Phones start with rows as cards.
+        let narrow = document::eval("return matchMedia('(max-width: 640px)').matches").await;
+        if narrow.ok().and_then(|v| v.as_bool()) == Some(true) {
+            let mut cards = state.cards;
+            cards.set(true);
+        }
         let mut keys = document::eval(SHORTCUTS);
         while let Ok(command) = keys.recv::<String>().await {
             if command == "save" {
@@ -853,6 +887,33 @@ pub fn App() -> Element {
                                 database: tab.table.database,
                                 initial,
                                 visible: (state.active_tab)() == Some(tab.id),
+                            }
+                        } else if let Some(tool) = tab.tool {
+                            match tool {
+                                Tool::Activity => rsx! {
+                                    ActivityView {
+                                        key: "{tab.id}",
+                                        id: tab.id,
+                                        conn: tab.conn,
+                                        visible: (state.active_tab)() == Some(tab.id),
+                                    }
+                                },
+                                Tool::Search => rsx! {
+                                    SearchView {
+                                        key: "{tab.id}",
+                                        conn: tab.conn,
+                                        database: tab.table.database,
+                                        visible: (state.active_tab)() == Some(tab.id),
+                                    }
+                                },
+                                Tool::DataCompare => rsx! {
+                                    DataCompareView {
+                                        key: "{tab.id}",
+                                        conn: tab.conn,
+                                        database: tab.table.database,
+                                        visible: (state.active_tab)() == Some(tab.id),
+                                    }
+                                },
                             }
                         } else if tab.compare {
                             CompareView {
@@ -1264,6 +1325,26 @@ fn ConnectionForm() -> Element {
                                         selected: project == Some(p.id),
                                         "{p.name}"
                                     }
+                                }
+                            }
+                        }
+                    }
+                    label { class: "field",
+                        span { class: "field-label", "Safety" }
+                        select {
+                            title: "Production asks before every change; read-only refuses changes, on the server too",
+                            onchange: move |e| {
+                                let picked = Safety::ALL
+                                    .into_iter()
+                                    .find(|s| s.key() == e.value())
+                                    .unwrap_or_default();
+                                draft.write().safety = picked;
+                            },
+                            for s in Safety::ALL {
+                                option {
+                                    value: "{s.key()}",
+                                    selected: draft.read().safety == s,
+                                    "{s.label()}"
                                 }
                             }
                         }

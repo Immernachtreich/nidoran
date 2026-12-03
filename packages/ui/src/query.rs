@@ -20,7 +20,7 @@ use std::{
 use dioxus::{core::Task, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
-        LdArrowDown, LdArrowUp, LdCaseSensitive, LdCircleAlert, LdColumns3, LdHistory, LdLoaderCircle, LdPlay,
+        LdArrowDown, LdArrowUp, LdCaseSensitive, LdCheck, LdCode, LdListTree, LdTimer, LdUndo2, LdCircleAlert, LdColumns3, LdHistory, LdLoaderCircle, LdPlay,
         LdRefreshCw, LdReplace, LdSave, LdSquare, LdSquareTerminal, LdTable, LdTriangleAlert, LdWandSparkles, LdX,
     },
     Icon,
@@ -29,7 +29,9 @@ use serde::Deserialize;
 
 use crate::{
     app::AppState,
-    db::{Engine, Pool, QueryOutput, RunError, RunId, QUERY_ROW_LIMIT},
+    db::{Engine, Pool, QueryOutput, QuerySession, Safety, RunError, RunId, QUERY_ROW_LIMIT},
+    plan::{Plan, PlanView},
+    snippets::SnippetsDialog,
     results::ResultGrid,
     sql::{self, Completion, ItemKind},
     querylog::LogEntry,
@@ -86,6 +88,19 @@ window.nidoranReveal ??= (id, at) => {
   if (y < editor.scrollTop || y + lh > editor.scrollTop + editor.clientHeight) {
     editor.scrollTop = Math.max(0, y - editor.clientHeight / 2);
   }
+};
+// Select the next `{{placeholder}}` at or after UTF-16 offset `from`; false if none.
+window.nidoranNextPlaceholder ??= (id, from) => {
+  const ta = document.getElementById(id);
+  if (!ta) return false;
+  const re = /\{\{[^{}\n]*\}\}/g;
+  re.lastIndex = from;
+  const m = re.exec(ta.value);
+  if (!m) return false;
+  ta.focus();
+  ta.setSelectionRange(m.index, m.index + m[0].length);
+  ta.dispatchEvent(new KeyboardEvent('keyup'));
+  return true;
 };
 window.nidoranSelect ??= (id, from, to) => {
   const ta = document.getElementById(id);
@@ -150,7 +165,10 @@ ta.addEventListener('keydown', (e) => {
     dioxus.send({ t: 'key', k: e.key });
   } else if (!mod && e.key === 'Tab') {
     e.preventDefault();
-    document.execCommand('insertText', false, '  ');
+    // Jump to the next snippet placeholder, else indent.
+    if (e.shiftKey || !window.nidoranNextPlaceholder(ID, ta.selectionEnd)) {
+      document.execCommand('insertText', false, '  ');
+    }
   }
 });
 state(false);
@@ -159,6 +177,8 @@ state(false);
 /// Choices for how long a query may run, in seconds (0: no limit).
 const TIMEOUTS: [(u64, &str); 5] = [(0, "No time limit"), (30, "30 s limit"), (60, "1 min limit"), (300, "5 min limit"), (900, "15 min limit")];
 const DEFAULT_TIMEOUT: u64 = 300;
+/// Rows per result set "Fetch more" goes up to.
+const MAX_ROWS: usize = 100_000;
 /// Search matches marked at most; more are counted but not drawn.
 const MAX_MARKS: usize = 2000;
 
@@ -183,11 +203,22 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Run `sql`, giving up after `limit` seconds (0: never). On timeout the server is asked to
-/// stop the query; waiting for the call to wind down then releases its connection cleanly.
-async fn run_limited(pool: &Pool, database: &str, sql: &str, id: &RunId, limit: u64) -> Result<QueryOutput, RunError> {
+/// Run `sql` on the tab's `session`, keeping up to `rows` rows per result set and giving up
+/// after `limit` seconds (0: never). On timeout the server is asked to stop the query;
+/// waiting for the call to wind down then leaves its connection usable.
+#[allow(clippy::too_many_arguments)]
+async fn run_limited(
+    pool: &Pool,
+    session: &QuerySession,
+    database: &str,
+    sql: &str,
+    id: &RunId,
+    limit: u64,
+    rows: usize,
+    read_only: bool,
+) -> Result<QueryOutput, RunError> {
     use futures_util::future::{select, Either};
-    let run = std::pin::pin!(pool.run_query(database, sql, id));
+    let run = std::pin::pin!(pool.run_session(session, database, sql, id, rows, read_only));
     if limit == 0 {
         return run.await;
     }
@@ -265,6 +296,17 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     let mut ac_suppress = use_signal(|| false);
 
     let result = use_signal(|| None::<Result<QueryOutput, RunError>>);
+    // The tab's own connection, so session state and transactions last between runs;
+    // whether a transaction is open on it.
+    let conn_session = use_signal(QuerySession::default);
+    let tx_open = use_signal(|| false);
+    // Rows kept per result set, raised by "Fetch more"; the last run (text, offset), to repeat it.
+    let row_limit = use_signal(|| QUERY_ROW_LIMIT);
+    // The last EXPLAIN's plan, and whether it is shown instead of the results.
+    let plan = use_signal(|| None::<Result<Plan, String>>);
+    let mut show_plan = use_signal(|| false);
+    let mut analyze = use_signal(|| false);
+    let last_run = use_signal(|| None::<(String, usize)>);
     // Bumped per finished run, so each result gets a fresh grid (sort, filters…).
     let run_seq = use_signal(|| 0u64);
     let elapsed = use_signal(|| 0u64);
@@ -284,6 +326,7 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     let mut db = use_signal(|| database.clone());
     let mut editing_title = use_signal(|| None::<String>);
     let mut history_open = use_signal(|| false);
+    let mut snippets_open = use_signal(|| false);
 
     // Find bar: Some(show replace) while open.
     let mut find = use_signal(|| None::<bool>);
@@ -293,8 +336,8 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     let mut find_index = use_signal(|| 0usize);
     let mut goto = use_signal(|| None::<String>);
 
-    let session = state.sessions.read().get(&conn).map(|s| (s.config.engine, s.config.display_name()));
-    let Some((engine, conn_name)) = session else {
+    let session = state.sessions.read().get(&conn).map(|s| (s.config.engine, s.config.display_name(), s.config.safety));
+    let Some((engine, conn_name, safety)) = session else {
         return rsx! {};
     };
     let pool = move || state.sessions.peek().get(&conn).map(|s| s.pool.clone());
@@ -319,7 +362,10 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
         let (start, end) = selection();
         let tables = schema.read();
         (start == end)
-            .then(|| sql::complete(&sql.read(), end, tables.as_deref().unwrap_or_default(), engine, ac_force()))
+            .then(|| {
+                let snippets = state.data.read().all_snippets();
+                sql::complete(&sql.read(), end, tables.as_deref().unwrap_or_default(), engine, ac_force(), &snippets)
+            })
             .flatten()
     } else {
         None
@@ -352,11 +398,18 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
         }
     };
 
-    // Send `text` (found at byte `offset` of the editor) to the server.
-    let execute = move |text: String, offset: usize| {
+    // Send `text` (found at byte `offset` of the editor) to the server, keeping up to
+    // `rows` rows per result set.
+    let execute_with = move |text: String, offset: usize, rows: usize| {
         let (mut running, mut cancelling, mut result, mut elapsed, mut err_line, mut task, mut run_id, mut run_seq) =
             (running, cancelling, result, elapsed, err_line, task, run_id, run_seq);
+        let (mut tx_open, mut row_limit, mut last_run) = (tx_open, row_limit, last_run);
         let Some(pool) = pool() else { return };
+        let session = conn_session.peek().clone();
+        let mut show_plan = show_plan;
+        show_plan.set(false);
+        row_limit.set(rows);
+        last_run.set(Some((text.clone(), offset)));
         let database = db.peek().clone();
         let cell = RunId::default();
         run_id.set(cell.clone());
@@ -367,8 +420,9 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
         let line_base = sql.peek().get(..offset).map_or(0, |s| s.matches('\n').count());
         let handle = spawn(async move {
             let started = Instant::now();
-            let out = run_limited(&pool, &database, &text, &cell, limit).await;
+            let out = run_limited(&pool, &session, &database, &text, &cell, limit, rows, safety == Safety::ReadOnly).await;
             let millis = started.elapsed().as_millis() as u64;
+            tx_open.set(session.in_transaction());
             elapsed.set(millis);
             running.set(false);
             cancelling.set(false);
@@ -392,9 +446,84 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
         });
         task.set(Some(handle));
     };
-    // Ask before statements that can lose data.
+    let execute = move |text: String, offset: usize| execute_with(text, offset, QUERY_ROW_LIMIT);
+    // Show the plan of the selection, else of the statement at the caret. With `analyze`
+    // (Postgres) the statement also runs, so only read-only ones are allowed.
+    let explain = move |analyze: bool| {
+        let (mut plan, mut show_plan, mut running, mut task, mut run_id, mut tx_open) =
+            (plan, show_plan, running, task, run_id, tx_open);
+        if running() {
+            return;
+        }
+        let text = sql.peek().clone();
+        let (start, end) = *selection.peek();
+        let chosen = if start < end {
+            text[start..end].to_string()
+        } else {
+            match sql::statement_at(&text, end) {
+                Some(r) => text[r].to_string(),
+                None => return,
+            }
+        };
+        if analyze && !sql::read_only(&chosen) {
+            plan.set(Some(Err("EXPLAIN ANALYZE runs the statement, so it is only offered for read-only queries.".into())));
+            show_plan.set(true);
+            return;
+        }
+        let Some(pool) = pool() else { return };
+        let session = conn_session.peek().clone();
+        let database = db.peek().clone();
+        let cell = RunId::default();
+        run_id.set(cell.clone());
+        running.set(true);
+        let limit = *timeout_secs.peek();
+        let statement = crate::plan::explain_sql(engine, &chosen, analyze);
+        let handle = spawn(async move {
+            let out = run_limited(&pool, &session, &database, &statement, &cell, limit, QUERY_ROW_LIMIT, safety == Safety::ReadOnly).await;
+            running.set(false);
+            task.set(None);
+            tx_open.set(session.in_transaction());
+            plan.set(Some(out.map_err(|e| e.message).and_then(|o| crate::plan::parse(engine, &o))));
+            show_plan.set(true);
+        });
+        task.set(Some(handle));
+    };
+    // Repeat the last run keeping ten times as many rows.
+    let fetch_more = move || {
+        let Some((text, offset)) = last_run.peek().clone() else { return };
+        if !running() {
+            execute_with(text, offset, row_limit.peek().saturating_mul(10).min(MAX_ROWS));
+        }
+    };
+    // End the open transaction (COMMIT or ROLLBACK) on the tab's connection.
+    let finish_tx = move |statement: &'static str| {
+        if !running() {
+            execute(statement.to_string(), 0);
+        }
+    };
+    // Ask before statements that can lose data (on a production connection: that can
+    // change anything). A read-only connection refuses changes outright.
     let check = move |text: String, offset: usize| {
-        let reasons = sql::risky(&text);
+        let mut reasons = sql::risky(&text);
+        match safety {
+            Safety::ReadOnly if !sql::writes(&text).is_empty() => {
+                let mut result = result;
+                let list = sql::writes(&text).join("\n");
+                result.set(Some(Err(RunError {
+                    message: format!("This is a read-only connection; these statements change data:\n{list}"),
+                    line: None,
+                })));
+                return;
+            }
+            Safety::Confirm => {
+                for w in sql::writes(&text) {
+                    if !reasons.iter().any(|r| r.starts_with(&w)) {
+                        reasons.push(w);
+                    }
+                }
+            }
+            _ => {}
+        }
         if reasons.is_empty() {
             execute(text, offset);
         } else {
@@ -447,6 +576,9 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
             running.set(false);
             cancelling.set(false);
             result.set(Some(Err(RunError { message, line: None })));
+            // The abandoned run leaves the connection unusable; the next run opens a new one.
+            let mut tx_open = tx_open;
+            tx_open.set(false);
         };
         if engine != Engine::Sqlite && pid != 0 {
             // The run then ends with the server's "cancelled" error.
@@ -490,7 +622,8 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     let suggestions = move || {
         let (_, cursor) = *selection.peek();
         let tables = schema.peek();
-        sql::complete(&sql.peek(), cursor, tables.as_deref().unwrap_or_default(), engine, *ac_force.peek())
+        let snippets = state.data.peek().all_snippets();
+        sql::complete(&sql.peek(), cursor, tables.as_deref().unwrap_or_default(), engine, *ac_force.peek(), &snippets)
     };
     // Accept suggestion `index` of the list computed from the current text.
     let accept = move |index: usize| {
@@ -499,7 +632,13 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
         let found = suggestions();
         if let Some(item) = found.as_ref().and_then(|c| c.items.get(index)) {
             ac_suppress.set(true);
-            insert(found.as_ref().map_or(cursor, |c| c.start), cursor, item.insert.clone());
+            let start = found.as_ref().map_or(cursor, |c| c.start);
+            insert(start, cursor, item.insert.clone());
+            // A snippet: select its first placeholder.
+            if item.kind == ItemKind::Snippet && item.insert.contains("{{") {
+                let at = sql::byte_to_utf16(&sql.peek(), start);
+                eval(format!("window.nidoranNextPlaceholder({:?}, {at})", editor_id(id)));
+            }
         }
         ac_open.set(false);
         ac_force.set(false);
@@ -697,7 +836,8 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                     span { class: "muted", "{conn_name} /" }
                     select {
                         class: "db-picker",
-                        title: "Database the query runs in",
+                        title: if tx_open() { "Commit or roll back the open transaction first" } else { "Database the query runs in" },
+                        disabled: tx_open(),
                         onchange: move |e| {
                             let value = e.value();
                             db.set(value.clone());
@@ -721,6 +861,30 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                     }
                 }
                 span { class: "spacer" }
+                if tx_open() {
+                    span {
+                        class: "tx-badge",
+                        title: "A transaction is open on this tab's connection. Its changes are visible only here until committed; closing the tab rolls it back.",
+                        span { class: "tx-dot" }
+                        "Transaction open"
+                    }
+                    button {
+                        class: "btn btn-primary",
+                        title: "COMMIT",
+                        disabled: running(),
+                        onclick: move |_| finish_tx("COMMIT"),
+                        Icon { icon: LdCheck }
+                        "Commit"
+                    }
+                    button {
+                        class: "btn btn-danger",
+                        title: "ROLLBACK",
+                        disabled: running(),
+                        onclick: move |_| finish_tx("ROLLBACK"),
+                        Icon { icon: LdUndo2 }
+                        "Rollback"
+                    }
+                }
                 select {
                     class: "timeout-picker",
                     title: "Stop a query that runs longer than this",
@@ -795,6 +959,13 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                 }
                 button {
                     class: "btn",
+                    title: "SQL snippets: type a name in the editor to insert one",
+                    onclick: move |_| snippets_open.set(true),
+                    Icon { icon: LdCode }
+                    "Snippets"
+                }
+                button {
+                    class: "btn",
                     title: "Format (Ctrl+Shift+F)",
                     onclick: move |_| format_all(),
                     Icon { icon: LdWandSparkles }
@@ -831,6 +1002,27 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                             onclick: move |_| run(true),
                             Icon { icon: LdPlay }
                             "Run all"
+                        }
+                    }
+                    span { class: "split-btn",
+                        button {
+                            class: "btn",
+                            title: if analyze() { "Run the statement and show its plan with real timings (EXPLAIN ANALYZE)" } else { "Show how the database will run the statement (EXPLAIN)" },
+                            onclick: move |_| explain(analyze()),
+                            Icon { icon: LdListTree }
+                            if analyze() {
+                                "Explain analyze"
+                            } else {
+                                "Explain"
+                            }
+                        }
+                        if engine == Engine::Postgres {
+                            button {
+                                class: if analyze() { "btn split-toggle on" } else { "btn split-toggle" },
+                                title: "Toggle ANALYZE: run the statement to measure real times",
+                                onclick: move |_| analyze.toggle(),
+                                Icon { icon: LdTimer }
+                            }
                         }
                     }
                     button {
@@ -1060,15 +1252,81 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                     }
                 }
             }
-            Results {
-                result: result(),
-                seq: run_seq(),
-                elapsed: elapsed(),
-                running: running(),
-                err_line: err_line(),
-                on_goto: goto_line,
-                conn,
-                database: db(),
+            // Phones: the main actions as large buttons under the editor (the head scrolls).
+            div { class: "query-touchbar",
+                if running() {
+                    button {
+                        class: "btn btn-danger",
+                        disabled: cancelling(),
+                        onclick: move |_| cancel(),
+                        Icon { icon: LdSquare }
+                        "Cancel"
+                    }
+                } else {
+                    button {
+                        class: "btn btn-primary",
+                        onclick: move |_| run(false),
+                        Icon { icon: LdPlay }
+                        "{run_label}"
+                    }
+                    if statement_count > 1 && !has_selection {
+                        button { class: "btn", onclick: move |_| run(true),
+                            Icon { icon: LdPlay }
+                            "All"
+                        }
+                    }
+                }
+                button { class: "btn", onclick: move |_| explain(false),
+                    Icon { icon: LdListTree }
+                    "Explain"
+                }
+                button { class: "btn", onclick: move |_| format_all(),
+                    Icon { icon: LdWandSparkles }
+                    "Format"
+                }
+                button { class: "btn", onclick: move |_| snippets_open.set(true),
+                    Icon { icon: LdCode }
+                    "Snippets"
+                }
+            }
+            if snippets_open() {
+                SnippetsDialog { on_close: move |_| snippets_open.set(false) }
+            }
+            if show_plan() {
+                div { class: "result-bar muted plan-bar-head",
+                    span { class: "section-label", "Query plan" }
+                    span { class: "spacer" }
+                    button { class: "btn", onclick: move |_| show_plan.set(false), "Back to results" }
+                }
+                match plan() {
+                    Some(Ok(p)) => rsx! {
+                        PlanView { plan: p }
+                    },
+                    Some(Err(e)) => rsx! {
+                        div { class: "alert err table-note",
+                            Icon { icon: LdCircleAlert }
+                            span { class: "pre-wrap", "{e}" }
+                        }
+                    },
+                    None => rsx! {},
+                }
+            } else {
+                Results {
+                    result: result(),
+                    seq: run_seq(),
+                    elapsed: elapsed(),
+                    running: running(),
+                    err_line: err_line(),
+                    on_goto: goto_line,
+                    on_more: move |_| fetch_more(),
+                    can_fetch_more: row_limit() < MAX_ROWS
+                        && last_run
+                            .read()
+                            .as_ref()
+                            .is_some_and(|(t, _)| sql::risky(t).is_empty() && sql::read_only(t)),
+                    conn,
+                    database: db(),
+                }
             }
             match pending() {
                 Some(Pending::Params { sql: text, offset, names }) => rsx! {
@@ -1149,7 +1407,11 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                         div { class: "guide-head",
                             span { class: "modal-title warn-title",
                                 Icon { icon: LdTriangleAlert }
-                                "This can delete data"
+                                if safety == Safety::Confirm {
+                                    "Production connection: this changes data"
+                                } else {
+                                    "This can delete data"
+                                }
                             }
                         }
                         ul { class: "risk-list",
@@ -1179,7 +1441,7 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
 }
 
 
-/// Below the editor: what the last run returned.
+/// Below the editor: what the last run returned, one tab per result set.
 #[component]
 fn Results(
     result: Option<Result<QueryOutput, RunError>>,
@@ -1188,9 +1450,22 @@ fn Results(
     running: bool,
     err_line: Option<usize>,
     on_goto: EventHandler<usize>,
+    on_more: EventHandler<()>,
+    can_fetch_more: bool,
     conn: u64,
     database: String,
 ) -> Element {
+    let mut picked = use_signal(|| 0usize);
+    // A new run shows its last result set.
+    let mut seen = use_signal(|| seq);
+    if *seen.peek() != seq {
+        seen.set(seq);
+        let last = match &result {
+            Some(Ok(out)) => out.sets.len().saturating_sub(1),
+            _ => 0,
+        };
+        picked.set(last);
+    }
     let out = match result {
         None if running => {
             return rsx! {
@@ -1222,27 +1497,57 @@ fn Results(
         }
         Some(Ok(out)) => out,
     };
+    let set_count = out.sets.len();
+    let current = picked().min(set_count.saturating_sub(1));
+    let shown = if set_count > 1 { out.set(current) } else { out.clone() };
     let statements = if out.statements > 1 { format!(" · {} statements", out.statements) } else { String::new() };
     let rerun = if running { " · running again…" } else { "" };
-    let summary = if out.columns.is_empty() {
+    let summary = if shown.columns.is_empty() {
         format!("{} rows affected{statements} · {elapsed} ms{rerun}", out.affected)
-    } else if out.truncated {
-        format!("First {QUERY_ROW_LIMIT} rows{statements} · {elapsed} ms{rerun}")
+    } else if shown.truncated {
+        format!("First {} rows{statements} · {elapsed} ms{rerun}", shown.rows.len())
     } else {
-        format!("{} rows{statements} · {elapsed} ms{rerun}", out.rows.len())
+        format!("{} rows{statements} · {elapsed} ms{rerun}", shown.rows.len())
     };
-    if out.columns.is_empty() {
-        return rsx! {
-            div { class: "result-bar muted num", "{summary}" }
-        };
-    }
+    let truncated = shown.truncated;
     rsx! {
-        ResultGrid {
-            key: "{seq}",
-            out,
-            summary,
-            conn,
-            database,
+        if set_count > 1 {
+            div { class: "result-sets", role: "tablist",
+                for i in 0..set_count {
+                    button {
+                        key: "{i}",
+                        class: if i == current { "result-set on" } else { "result-set" },
+                        role: "tab",
+                        title: "{out.sets[i].columns.join(\", \")}",
+                        onclick: move |_| picked.set(i),
+                        "Result {i + 1}"
+                        span { class: "muted num", " {out.sets[i].rows.len()}" }
+                    }
+                }
+            }
+        }
+        if shown.columns.is_empty() {
+            div { class: "result-bar muted num", "{summary}" }
+        } else {
+            ResultGrid {
+                key: "{seq}-{current}",
+                out: shown,
+                summary,
+                conn,
+                database,
+            }
+            if truncated && can_fetch_more {
+                div { class: "result-bar muted fetch-more",
+                    span { "More rows exist than were kept." }
+                    button {
+                        class: "btn",
+                        disabled: running,
+                        title: "Run the query again, keeping ten times as many rows",
+                        onclick: move |_| on_more.call(()),
+                        "Fetch more"
+                    }
+                }
+            }
         }
     }
 }
@@ -1277,6 +1582,9 @@ fn Popup(completion: Option<Completion>, selected: usize, on_pick: EventHandler<
                             ItemKind::Keyword => rsx! {
                                 span { class: "ac-kw", "K" }
                             },
+                            ItemKind::Snippet => rsx! {
+                                Icon { icon: LdCode }
+                            },
                         }
                     }
                     span { class: "ac-label", "{item.label}" }
@@ -1306,16 +1614,38 @@ mod tests {
         let opts: sqlx::sqlite::SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
         let pool = Pool::Sqlite(sqlx::sqlite::SqlitePoolOptions::new().max_connections(2).connect_with(opts).await.unwrap());
         let id = RunId::default();
+        let session = QuerySession::default();
 
-        let out = run_limited(&pool, "main", "SELECT 1 AS n, 'x' AS s", &id, 0).await.unwrap();
+        let out = run_limited(&pool, &session, "main", "SELECT 1 AS n, 'x' AS s", &id, 0, QUERY_ROW_LIMIT, false).await.unwrap();
         assert_eq!(out.columns, ["n", "s"]);
         assert_eq!(out.types.len(), 2);
 
-        let err = run_limited(&pool, "main", "SELECT 1;\n\nSELEC 2", &id, 0).await.unwrap_err();
+        let err = run_limited(&pool, &session, "main", "SELECT 1;\n\nSELEC 2", &id, 0, QUERY_ROW_LIMIT, false).await.unwrap_err();
         assert_eq!(err.line, Some(2), "{}", err.message);
 
         let slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000000) SELECT count(*) FROM c";
-        let err = run_limited(&pool, "main", slow, &id, 1).await.unwrap_err();
+        let err = run_limited(&pool, &session, "main", slow, &id, 1, QUERY_ROW_LIMIT, false).await.unwrap_err();
         assert_eq!(err.message, "Timed out after 1 s");
+
+        // The session keeps temp tables and transactions between runs; every result set
+        // is returned, each up to the row limit, and later statements still run.
+        let session = QuerySession::default();
+        let run = |sql: &'static str, rows: usize| {
+            let (pool, session, id) = (pool.clone(), session.clone(), id.clone());
+            async move { run_limited(&pool, &session, "main", sql, &id, 0, rows, false).await }
+        };
+        run("CREATE TEMP TABLE t (a INTEGER); INSERT INTO t VALUES (1), (2), (3)", 10).await.unwrap();
+        let out = run("SELECT a FROM t ORDER BY a; SELECT 'x' AS b; INSERT INTO t VALUES (4)", 2).await.unwrap();
+        assert_eq!(out.sets.len(), 2);
+        assert_eq!((out.sets[0].rows.len(), out.sets[0].truncated), (2, true));
+        assert_eq!(out.columns, ["b"], "the last set is also the output's own");
+        assert_eq!(out.set(0).columns, ["a"]);
+        assert!(!session.in_transaction());
+        run("BEGIN; DELETE FROM t", 10).await.unwrap();
+        assert!(session.in_transaction());
+        run("ROLLBACK", 10).await.unwrap();
+        assert!(!session.in_transaction());
+        let out = run("SELECT count(*) FROM t", 10).await.unwrap();
+        assert_eq!(out.rows, [[Some("4".to_string())]]);
     }
 }

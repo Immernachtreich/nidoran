@@ -219,8 +219,21 @@ fn json_value(v: Option<&str>, numeric: bool) -> serde_json::Value {
     }
 }
 
+/// A value as read by `Pool::export_rows`, written back as a SQL literal.
+pub(crate) fn literal(engine: Engine, v: Option<&str>, numeric: bool, binary: bool) -> String {
+    let Some(v) = v else { return "NULL".to_string() };
+    let hex = v.strip_prefix("0x").filter(|h| h.chars().all(|c| c.is_ascii_hexdigit()));
+    match hex {
+        _ if numeric && v.parse::<f64>().is_ok() => v.to_string(),
+        // Binary values arrive as 0x… hex; Postgres bytea arrives as \x… text, which it reads back as is.
+        Some(h) if binary && engine != Engine::Postgres => format!("X'{h}'"),
+        _ if engine == Engine::MySql => format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''")),
+        _ => format!("'{}'", v.replace('\'', "''")),
+    }
+}
+
 /// `INSERT INTO table (…) VALUES (…);` for one row, in the source engine's dialect.
-fn insert_sql(
+pub(crate) fn insert_sql(
     engine: Engine,
     table: &TableRef,
     columns: &[Column],
@@ -233,17 +246,7 @@ fn insert_sql(
     let literals: Vec<String> = values
         .iter()
         .enumerate()
-        .map(|(i, v)| {
-            let Some(v) = v else { return "NULL".to_string() };
-            let hex = v.strip_prefix("0x").filter(|h| h.chars().all(|c| c.is_ascii_hexdigit()));
-            match (numeric.get(i), binary.get(i), hex) {
-                (Some(true), _, _) if v.parse::<f64>().is_ok() => v.clone(),
-                // Binary values arrive as 0x… hex; Postgres bytea arrives as \x… text, which it reads back as is.
-                (_, Some(true), Some(h)) if engine != Engine::Postgres => format!("X'{h}'"),
-                _ if engine == Engine::MySql => format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''")),
-                _ => format!("'{}'", v.replace('\'', "''")),
-            }
-        })
+        .map(|(i, v)| literal(engine, v.as_deref(), numeric.get(i) == Some(&true), binary.get(i) == Some(&true)))
         .collect();
     format!("INSERT INTO {} ({}) VALUES ({});\n", relation(engine, table), names.join(", "), literals.join(", "))
 }
