@@ -11,7 +11,8 @@ use dioxus_free_icons::{
 };
 
 use crate::schemacompare::CompareView;
-use crate::{activity::ActivityView, datacompare::DataCompareView, dbsearch::SearchView, store::Tool};
+use crate::{activity::ActivityView, datacompare::DataCompareView, dbsearch::SearchView, health::HealthView, store::Tool};
+use crate::history::HistoryDialog;
 use crate::{configimport::ImportConfigDialog, export::ExportDialog, palette::CommandPalette, prefs::PrefsDialog, querylog::QueryLogDialog};
 use crate::{
     db::{self, ConnConfig, Engine, Pool, Safety, SshAuth, TableRef},
@@ -94,6 +95,7 @@ pub(crate) struct AppState {
     pub export_open: Signal<bool>,
     pub import_open: Signal<bool>,
     pub log_open: Signal<bool>,
+    pub history_open: Signal<bool>,
     pub prefs_open: Signal<bool>,
     /// Current SQL of each query tab, by tab id, kept by `QueryView` so a closed query tab
     /// is remembered with what was typed. Only read when a tab closes.
@@ -226,8 +228,14 @@ impl AppState {
 
     /// Open a tool tab for `database` on `conn`; server activity is one per connection.
     pub fn open_tool(mut self, conn: u64, database: String, tool: Tool) {
-        if tool == Tool::Activity {
-            let open = self.tabs.peek().iter().find(|t| t.conn == conn && t.tool == Some(tool)).map(|t| t.id);
+        // One activity tab per connection, one health tab per database.
+        if matches!(tool, Tool::Activity | Tool::Health) {
+            let open = self
+                .tabs
+                .peek()
+                .iter()
+                .find(|t| t.conn == conn && t.tool == Some(tool) && (tool == Tool::Activity || t.table.database == database))
+                .map(|t| t.id);
             if let Some(id) = open {
                 self.active_tab.set(Some(id));
                 self.form_open.set(false);
@@ -258,6 +266,20 @@ impl AppState {
         self.tabs.write().push(Tab { id, conn, table, query: Some(sql), structure: false, json: None, saved: None, filter: Vec::new(), compare: false, tool: None });
         self.active_tab.set(Some(id));
         self.form_open.set(false);
+    }
+
+    /// Open a new query tab on `conn`, connecting first if it isn't open.
+    pub fn open_query_on(self, conn: u64, database: String, sql: String) {
+        if self.sessions.peek().contains_key(&conn) {
+            self.open_query(conn, database, sql);
+            return;
+        }
+        let Some(config) = self.data.peek().connections.iter().find(|c| c.id == conn).cloned() else { return };
+        spawn(async move {
+            if self.connect(config).await.is_ok() {
+                self.open_query(conn, database, sql);
+            }
+        });
     }
 
     /// Show `sql`, an object's definition, in a query tab titled `title`; switches to an
@@ -416,6 +438,59 @@ impl AppState {
                 self.form_open.set(false);
             }
         }
+    }
+
+    /// Reopen the tabs that were open when the app last ran, connecting first (all at
+    /// once) to whatever they need. Tabs whose connection fails or was deleted are skipped.
+    pub async fn restore_open_tabs(mut self) {
+        let (tabs, active) = {
+            let data = self.data.peek();
+            if !data.prefs.restore_tabs {
+                return;
+            }
+            (data.open_tabs.clone(), data.active_open)
+        };
+        let mut conns: Vec<ConnConfig> = Vec::new();
+        for tab in &tabs {
+            if conns.iter().any(|c| c.id == tab.conn) {
+                continue;
+            }
+            if let Some(c) = self.data.peek().connections.iter().find(|c| c.id == tab.conn) {
+                conns.push(c.clone());
+            }
+        }
+        futures_util::future::join_all(conns.into_iter().map(|c| self.connect(c))).await;
+        let mut active_id = None;
+        for (i, tab) in tabs.into_iter().enumerate() {
+            if !self.sessions.peek().contains_key(&tab.conn) {
+                continue;
+            }
+            self.open_closed(tab);
+            if Some(i) == active {
+                active_id = *self.active_tab.peek();
+            }
+        }
+        if active_id.is_some() {
+            self.active_tab.set(active_id);
+        }
+    }
+
+    /// The open tabs as [`Data::open_tabs`] keeps them, and the active one's place among them.
+    fn open_snapshot(self) -> (Vec<ClosedTab>, Option<usize>) {
+        let texts = self.query_texts.peek();
+        let active = *self.active_tab.peek();
+        let mut out = Vec::new();
+        let mut at = None;
+        for tab in self.tabs.peek().iter() {
+            let id = tab.id;
+            if let Some(t) = closed_tab(tab.clone(), texts.get(&id).cloned()) {
+                if Some(id) == active {
+                    at = Some(out.len());
+                }
+                out.push(t);
+            }
+        }
+        (out, at)
     }
 
     /// Close a connection and forget whatever was open from it.
@@ -680,6 +755,7 @@ pub fn App() -> Element {
             export_open: Signal::new(false),
             import_open: Signal::new(false),
             log_open: Signal::new(false),
+            history_open: Signal::new(false),
             prefs_open: Signal::new(false),
             query_texts: Signal::new(HashMap::new()),
         }
@@ -697,6 +773,22 @@ pub fn App() -> Element {
     let show_table = !(state.form_open)() && state.active_tab.read().is_some();
     let focused = state.focused.read().filter(|id| state.sessions.read().contains_key(id));
 
+    // Reopen last time's tabs, then keep the saved list in step with the tab bar (checked
+    // every two seconds, so typing in a query tab doesn't write the file per key).
+    use_future(move || async move {
+        state.restore_open_tabs().await;
+        loop {
+            let now = state.open_snapshot();
+            let saved = {
+                let d = state.data.peek();
+                (d.open_tabs.clone(), d.active_open)
+            };
+            if now != saved {
+                state.update(|d| (d.open_tabs, d.active_open) = now);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    });
     use_future(move || async move {
         // Phones start with rows as cards.
         let narrow = document::eval("return matchMedia('(max-width: 640px)').matches").await;
@@ -785,6 +877,20 @@ pub fn App() -> Element {
         CloseConfirm {}
         if (state.export_open)() {
             ExportDialog { open: state.export_open }
+        }
+        if (state.history_open)() {
+            HistoryDialog {
+                conn: None,
+                on_pick: move |h: store::HistoryEntry| {
+                    let mut open = state.history_open;
+                    open.set(false);
+                    state.open_query_on(h.conn, h.database, h.sql);
+                },
+                on_close: move |_| {
+                    let mut open = state.history_open;
+                    open.set(false);
+                },
+            }
         }
         if (state.log_open)() {
             QueryLogDialog { open: state.log_open }
@@ -910,6 +1016,14 @@ pub fn App() -> Element {
                                 },
                                 Tool::DataCompare => rsx! {
                                     DataCompareView {
+                                        key: "{tab.id}",
+                                        conn: tab.conn,
+                                        database: tab.table.database,
+                                        visible: (state.active_tab)() == Some(tab.id),
+                                    }
+                                },
+                                Tool::Health => rsx! {
+                                    HealthView {
                                         key: "{tab.id}",
                                         conn: tab.conn,
                                         database: tab.table.database,

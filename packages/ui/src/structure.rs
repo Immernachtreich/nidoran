@@ -327,6 +327,116 @@ impl Pool {
     }
 }
 
+/// name, schema, table, columns, referenced columns
+type PgReferenceRow = (String, String, String, Vec<String>, Vec<String>);
+
+/// A foreign key in another table (or this one) that points at a table: rows of `table`
+/// whose `columns` equal a row's `ref_columns` refer to that row.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Reference {
+    pub name: String,
+    pub table: TableRef,
+    pub columns: Vec<String>,
+    pub ref_columns: Vec<String>,
+}
+
+impl Pool {
+    /// Foreign keys that reference `table`, by referencing table.
+    pub async fn referencing(&self, table: &TableRef) -> Result<Vec<Reference>, String> {
+        tokio::time::timeout(BROWSE_TIMEOUT, self.referencing_inner(table))
+            .await
+            .map_err(|_| format!("Timed out after {}s", BROWSE_TIMEOUT.as_secs()))?
+            .map_err(|e| e.to_string())
+    }
+
+    async fn referencing_inner(&self, t: &TableRef) -> Result<Vec<Reference>, sqlx::Error> {
+        let mut out: Vec<Reference> = Vec::new();
+        // Rows come one per key column, grouped by key and in column order.
+        fn push(out: &mut Vec<Reference>, name: String, table: TableRef, column: String, ref_column: String) {
+            match out.last_mut().filter(|r| r.name == name && r.table == table) {
+                Some(r) => {
+                    r.columns.push(column);
+                    r.ref_columns.push(ref_column);
+                }
+                None => out.push(Reference { name, table, columns: vec![column], ref_columns: vec![ref_column] }),
+            }
+        }
+        match self {
+            Self::Postgres(p) => {
+                let opts = (*p.connect_options()).clone().database(&t.database);
+                let mut conn = PgConnection::connect_with(&opts).await?;
+                let rows: Result<Vec<PgReferenceRow>, _> = sqlx::query_as(
+                    "SELECT c.conname::text, n.nspname::text, r.relname::text, \
+                     ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(n, o) \
+                           JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.n ORDER BY k.o), \
+                     ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(n, o) \
+                           JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.n ORDER BY k.o) \
+                     FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid \
+                     JOIN pg_namespace n ON n.oid = r.relnamespace \
+                     WHERE c.contype = 'f' AND c.confrelid = $1::regclass ORDER BY n.nspname, r.relname, c.conname",
+                )
+                .bind(pg_relation(t))
+                .fetch_all(&mut conn)
+                .await;
+                let _ = conn.close().await;
+                for (name, schema, table, columns, ref_columns) in rows? {
+                    let display = qualify(&schema, table.clone());
+                    out.push(Reference {
+                        name,
+                        table: TableRef { database: t.database.clone(), schema: Some(schema), name: table, display },
+                        columns,
+                        ref_columns,
+                    });
+                }
+            }
+            Self::MySql(p) => {
+                let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+                    "SELECT CAST(CONSTRAINT_NAME AS CHAR), CAST(TABLE_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), \
+                     CAST(REFERENCED_COLUMN_NAME AS CHAR) FROM information_schema.KEY_COLUMN_USAGE \
+                     WHERE TABLE_SCHEMA = ? AND REFERENCED_TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME = ? \
+                     ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
+                )
+                .bind(&t.database)
+                .bind(&t.database)
+                .bind(&t.name)
+                .fetch_all(p)
+                .await?;
+                for (name, table, column, ref_column) in rows {
+                    let r = TableRef { database: t.database.clone(), schema: None, name: table.clone(), display: table };
+                    push(&mut out, name, r, column, ref_column);
+                }
+            }
+            Self::Sqlite(p) => {
+                let rows: Vec<(String, i64, String, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT m.name, f.id, f.\"from\", f.\"to\" FROM {}.sqlite_master m \
+                     JOIN pragma_foreign_key_list(m.name, ?1) f \
+                     WHERE m.type = 'table' AND f.\"table\" = ?2 COLLATE NOCASE ORDER BY m.name, f.id, f.seq",
+                    quote_ident(&t.database)
+                )))
+                .bind(&t.database)
+                .bind(&t.name)
+                .fetch_all(p)
+                .await?;
+                // `to` is NULL when the key references the primary key.
+                let pk: Vec<(String,)> =
+                    sqlx::query_as("SELECT name FROM pragma_table_info(?1, ?2) WHERE pk > 0 ORDER BY pk")
+                        .bind(&t.name)
+                        .bind(&t.database)
+                        .fetch_all(p)
+                        .await?;
+                for (table, id, column, ref_column) in rows {
+                    let r = TableRef { database: t.database.clone(), schema: None, name: table.clone(), display: table };
+                    let name = format!("fk_{id}");
+                    let at = out.last().filter(|x| x.name == name && x.table == r).map_or(0, |x| x.columns.len());
+                    let ref_column = ref_column.or_else(|| pk.get(at).map(|(c,)| c.clone())).unwrap_or_default();
+                    push(&mut out, name, r, column, ref_column);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 async fn pg_structure(conn: &mut PgConnection, relation: &str, s: &mut Structure) -> Result<(), sqlx::Error> {
     s.comment = sqlx::query_scalar::<_, Option<String>>("SELECT obj_description($1::regclass, 'pg_class')")
         .bind(relation)
@@ -1155,7 +1265,7 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
                             "On delete".into(),
                         ],
                         rows: s
-                                                                                                                                                                                                                                                                                                                                                                                                                            .foreign_keys
+                                                                                                                                                                                                                                                                                                                                                                                                                                                    .foreign_keys
                             .iter()
                             .map(|fk| {
                                 vec![

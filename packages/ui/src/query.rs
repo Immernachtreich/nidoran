@@ -36,6 +36,7 @@ use crate::{
     sql::{self, Completion, ItemKind},
     querylog::LogEntry,
     store::HistoryEntry,
+    history::HistoryDialog,
 };
 
 /// Messages from the editor script.
@@ -240,17 +241,6 @@ fn duration_label(secs: u64) -> String {
     if secs >= 60 && secs.is_multiple_of(60) { format!("{} min", secs / 60) } else { format!("{secs} s") }
 }
 
-/// "3 min ago" for a Unix time.
-fn ago(at: u64) -> String {
-    let secs = now().saturating_sub(at);
-    match secs {
-        0..60 => "just now".into(),
-        60..3600 => format!("{} min ago", secs / 60),
-        3600..86400 => format!("{} h ago", secs / 3600),
-        _ => format!("{} d ago", secs / 86400),
-    }
-}
-
 /// Split `0..len` at every mark boundary; each piece lists the classes covering it.
 fn mark_segments(len: usize, marks: &[(Range<usize>, &'static str)]) -> Vec<(Range<usize>, String)> {
     let mut cuts: Vec<usize> = vec![0, len];
@@ -322,7 +312,13 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     let mut param_values = use_signal(HashMap::<String, String>::new);
 
     // The text as last saved (or as opened), to tell whether there are unsaved edits.
-    let baseline = use_signal(|| initial.clone());
+    // A saved query's baseline is what was saved, so a tab reopened with unsaved edits
+    // still shows them as unsaved.
+    let baseline = use_signal(|| {
+        let saved = state.tabs.peek().iter().find(|t| t.id == id).and_then(|t| t.saved);
+        let data = state.data.peek();
+        saved.and_then(|s| data.queries.iter().find(|q| q.id == s).map(|q| q.sql.clone())).unwrap_or_else(|| initial.clone())
+    });
     let mut db = use_signal(|| database.clone());
     let mut editing_title = use_signal(|| None::<String>);
     let mut history_open = use_signal(|| false);
@@ -440,7 +436,7 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
             let source = "Editor".into();
             let entry = LogEntry { database: database.clone(), source, sql: text.clone(), millis, rows, affected, error: error.clone(), ..Default::default() };
             state.log_query(conn, entry);
-            state.update(|d| d.push_history(HistoryEntry { conn, database, sql: text, at: now(), millis, error }));
+            state.update(|d| d.push_history(HistoryEntry { conn, database, sql: text, at: now(), millis, error, starred: false }));
             *run_seq.write() += 1;
             result.set(Some(out));
         });
@@ -478,12 +474,26 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
         running.set(true);
         let limit = *timeout_secs.peek();
         let statement = crate::plan::explain_sql(engine, &chosen, analyze);
+        let tables = schema.peek().clone().unwrap_or_default();
         let handle = spawn(async move {
             let out = run_limited(&pool, &session, &database, &statement, &cell, limit, QUERY_ROW_LIMIT, safety == Safety::ReadOnly).await;
+            tx_open.set(session.in_transaction());
+            let mut parsed = out.map_err(|e| e.message).and_then(|o| crate::plan::parse(engine, &o));
+            if let Ok(p) = &mut parsed {
+                // Indexes for the full scans, minus those an existing index already leads with.
+                for s in crate::plan::suggest(engine, p, &chosen, &database, &tables) {
+                    let covered = pool.structure(&s.table).await.is_ok_and(|st| {
+                        let first = s.columns.first();
+                        st.primary_key.first() == first || st.indexes.iter().chain(&st.uniques).any(|ix| ix.columns.first() == first)
+                    });
+                    if !covered {
+                        p.suggestions.push(s);
+                    }
+                }
+            }
             running.set(false);
             task.set(None);
-            tx_open.set(session.in_transaction());
-            plan.set(Some(out.map_err(|e| e.message).and_then(|o| crate::plan::parse(engine, &o))));
+            plan.set(Some(parsed));
             show_plan.set(true);
         });
         task.set(Some(handle));
@@ -787,8 +797,6 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     } else {
         "Run"
     };
-    let history: Vec<HistoryEntry> =
-        state.data.read().history.iter().filter(|h| h.conn == conn).take(60).cloned().collect();
 
     rsx! {
         div { class: "table-view query-view", hidden: !visible,
@@ -902,58 +910,13 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                         "History"
                     }
                     if history_open() {
-                        div {
-                            class: "guide-backdrop",
-                            onclick: move |_| history_open.set(false),
-                        }
-                        div {
-                            class: "guide-pop history-pop",
-                            role: "dialog",
-                            aria_label: "Query history",
-                            tabindex: -1,
-                            onmounted: move |e| async move {
-                                let _ = e.set_focus(true).await;
+                        HistoryDialog {
+                            conn: Some(conn),
+                            on_pick: move |h: HistoryEntry| {
+                                history_open.set(false);
+                                insert(0, sql.peek().len(), h.sql);
                             },
-                            onkeydown: move |e| {
-                                if e.key() == Key::Escape {
-                                    history_open.set(false);
-                                }
-                            },
-                            div { class: "guide-head",
-                                span { class: "section-label",
-                                    "History · click to load into the editor"
-                                }
-                            }
-                            if history.is_empty() {
-                                p { class: "empty", "Nothing run on this connection yet" }
-                            }
-                            for (i, h) in history.into_iter().enumerate() {
-                                button {
-                                    key: "{i}",
-                                    class: if h.error.is_some() { "history-item failed" } else { "history-item" },
-                                    title: "{h.sql}",
-                                    onclick: {
-                                        let text = h.sql.clone();
-                                        move |_| {
-                                            history_open.set(false);
-                                            insert(0, sql.peek().len(), text.clone());
-                                        }
-                                    },
-                                    div { class: "history-meta muted num",
-                                        span { "{ago(h.at)}" }
-                                        span { "{h.database}" }
-                                        span { "{h.millis} ms" }
-                                        if let Some(e) = &h.error {
-                                            span {
-                                                class: "history-err",
-                                                title: "{e}",
-                                                "failed"
-                                            }
-                                        }
-                                    }
-                                    code { "{h.sql.trim()}" }
-                                }
-                            }
+                            on_close: move |_| history_open.set(false),
                         }
                     }
                 }
@@ -1300,7 +1263,15 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                 }
                 match plan() {
                     Some(Ok(p)) => rsx! {
-                        PlanView { plan: p }
+                        PlanView {
+                            plan: p,
+                            on_use: move |index_sql: String| {
+                                show_plan.set(false);
+                                let end = sql.peek().len();
+                                let sep = if sql.peek().trim().is_empty() { "" } else { "\n\n" };
+                                insert(end, end, format!("{sep}{index_sql}"));
+                            },
+                        }
                     },
                     Some(Err(e)) => rsx! {
                         div { class: "alert err table-note",

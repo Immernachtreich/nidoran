@@ -2303,6 +2303,15 @@ pub fn save_preview(engine: Engine, table: &TableRef, changes: &RowChanges) -> S
     out.join("\n\n")
 }
 
+/// Each statement of `changes`, values written in (updates, inserts, then deletes).
+pub fn literal_statements(engine: Engine, table: &TableRef, changes: &RowChanges) -> Vec<String> {
+    let mut b = Binder { engine, literal: true, params: Vec::new() };
+    let mut out: Vec<String> = changes.updates.iter().map(|u| b.update(table, u)).collect();
+    out.extend(changes.inserts.iter().map(|r| b.insert(table, r)));
+    out.extend(changes.deletes.iter().map(|k| b.delete(table, k)));
+    out
+}
+
 /// `table` as table pages read it.
 pub(crate) fn relation(engine: Engine, t: &TableRef) -> String {
     match (engine, &t.schema) {
@@ -2313,69 +2322,174 @@ pub(crate) fn relation(engine: Engine, t: &TableRef) -> String {
     }
 }
 
-/// Run every statement in one transaction. Each must hit exactly one row, else nothing is saved.
+/// How a statement's row key is learnt, for inserts (see [`Pool::save_rows`]).
+enum KeyFrom {
+    /// Not an insert.
+    None,
+    /// An insert whose key can't be learnt.
+    Unknown,
+    /// Given in the statement.
+    Known(Vec<Option<String>>),
+    /// `RETURNING` it (Postgres, SQLite): that many columns, as text.
+    Returning(usize),
+    /// MySQL's last auto-increment id (single-column keys).
+    LastId,
+}
+
+/// The last auto-increment id a statement produced, where the engine reports one.
+trait LastId {
+    fn last_id(&self) -> Option<u64>;
+}
+impl LastId for sqlx::postgres::PgQueryResult {
+    fn last_id(&self) -> Option<u64> {
+        None
+    }
+}
+impl LastId for sqlx::mysql::MySqlQueryResult {
+    fn last_id(&self) -> Option<u64> {
+        Some(self.last_insert_id()).filter(|id| *id > 0)
+    }
+}
+impl LastId for sqlx::sqlite::SqliteQueryResult {
+    fn last_id(&self) -> Option<u64> {
+        u64::try_from(self.last_insert_rowid()).ok().filter(|id| *id > 0)
+    }
+}
+
+/// Run every statement in one transaction. Each must hit exactly one row, else nothing is
+/// saved. Evaluates to the key of each insert (in order) where it could be learnt.
 macro_rules! apply_statements {
     ($conn:expr, $statements:expr) => {{
+        use sqlx::Row as _;
         let mut tx = $conn.begin().await?;
-        for (sql, params, what) in $statements {
+        let mut keys: Vec<Option<Vec<Option<String>>>> = Vec::new();
+        for (sql, params, what, key_from) in $statements {
             let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
             for p in params {
                 query = query.bind(p);
             }
-            let hit = query.execute(&mut *tx).await?.rows_affected();
+            let (hit, key) = match key_from {
+                KeyFrom::Returning(n) => {
+                    let rows = query.fetch_all(&mut *tx).await?;
+                    let key = match rows.first() {
+                        Some(r) => Some((0..n).map(|i| r.try_get::<Option<String>, _>(i)).collect::<Result<Vec<_>, _>>()?),
+                        None => None,
+                    };
+                    (rows.len() as u64, Some(key))
+                }
+                other => {
+                    let done = query.execute(&mut *tx).await?;
+                    let key = match other {
+                        KeyFrom::None => None,
+                        KeyFrom::Known(k) => Some(Some(k)),
+                        KeyFrom::LastId => Some(LastId::last_id(&done).map(|id| vec![Some(id.to_string())])),
+                        _ => Some(None),
+                    };
+                    (done.rows_affected(), key)
+                }
+            };
             // sqlx asks MySQL for matched rows (CLIENT_FOUND_ROWS), so an unchanged value still counts.
             if hit != 1 {
                 return Err(sqlx::Error::Protocol(format!(
                     "Expected to {what}, but {hit} rows matched. Nothing was saved."
                 )));
             }
+            if let Some(key) = key {
+                keys.push(key);
+            }
         }
         tx.commit().await?;
-        Ok::<_, sqlx::Error>(())
+        Ok::<_, sqlx::Error>(keys)
     }};
 }
 
 impl Pool {
-    /// Save row edits to `table` in one transaction.
-    #[cfg(test)]
-    pub async fn update_rows(&self, table: &TableRef, updates: &[RowUpdate]) -> Result<(), String> {
-        self.save_rows(table, &RowChanges { updates: updates.to_vec(), ..Default::default() }).await
-    }
-
-    /// Run updates, inserts, then deletes against `table` in one transaction.
-    pub async fn save_rows(&self, table: &TableRef, changes: &RowChanges) -> Result<(), String> {
-        let engine = match self {
+    fn engine(&self) -> Engine {
+        match self {
             Self::Postgres(_) => Engine::Postgres,
             Self::MySql(_) => Engine::MySql,
             Self::Sqlite(_) => Engine::Sqlite,
-        };
+        }
+    }
+
+    /// Save row edits to `table` in one transaction.
+    #[cfg(test)]
+    pub async fn update_rows(&self, table: &TableRef, updates: &[RowUpdate]) -> Result<(), String> {
+        self.save_rows(table, &RowChanges { updates: updates.to_vec(), ..Default::default() }, &[]).await.map(drop)
+    }
+
+    /// Run updates, inserts, then deletes against `table` in one transaction. With the
+    /// table's primary key columns `key`, returns each new row's key where it can be learnt
+    /// (given, returned by the database, or MySQL's auto-increment id), so the save can be
+    /// undone.
+    pub async fn save_rows(&self, table: &TableRef, changes: &RowChanges, key: &[String]) -> Result<Vec<Option<Vec<Option<String>>>>, String> {
+        let engine = self.engine();
         let describe = |key: &[CellValue]| {
             key.iter().map(|k| format!("{} = {}", k.column, k.value.as_deref().unwrap_or("NULL"))).collect::<Vec<_>>().join(", ")
         };
-        // (sql, params, what it should do) per statement.
-        let mut statements: Vec<(String, Vec<String>, String)> = Vec::new();
+        let quote = if engine == Engine::MySql { quote_mysql } else { quote_ident };
+        // (sql, params, what it should do, how its key is learnt) per statement.
+        let mut statements: Vec<(String, Vec<String>, String, KeyFrom)> = Vec::new();
         for u in &changes.updates {
             let mut b = Binder { engine, literal: false, params: Vec::new() };
             let sql = b.update(table, u);
-            statements.push((sql, b.params, format!("update 1 row where {}", describe(&u.key))));
+            statements.push((sql, b.params, format!("update 1 row where {}", describe(&u.key)), KeyFrom::None));
         }
         for r in &changes.inserts {
             let mut b = Binder { engine, literal: false, params: Vec::new() };
-            let sql = b.insert(table, r);
+            let mut sql = b.insert(table, r);
+            let given: Option<Vec<Option<String>>> = key
+                .iter()
+                .map(|k| match r.values.iter().find(|v| &v.column == k).map(|v| &v.value) {
+                    Some(NewValue::Value(v)) => Some(v.clone()),
+                    _ => None,
+                })
+                .collect();
+            let key_from = match given {
+                _ if key.is_empty() => KeyFrom::Unknown,
+                Some(k) => KeyFrom::Known(k),
+                None if engine == Engine::MySql && key.len() == 1 => KeyFrom::LastId,
+                None if engine == Engine::MySql => KeyFrom::Unknown,
+                None => {
+                    let text = if engine == Engine::Postgres { "text" } else { "TEXT" };
+                    let cols: Vec<String> = key.iter().map(|k| format!("CAST({} AS {text})", quote(k))).collect();
+                    sql.push_str(&format!(" RETURNING {}", cols.join(", ")));
+                    KeyFrom::Returning(key.len())
+                }
+            };
             let what = match &r.copy_of {
                 Some(key) => format!("copy 1 row where {}", describe(key)),
                 None => "insert 1 row".into(),
             };
-            statements.push((sql, b.params, what));
+            statements.push((sql, b.params, what, key_from));
         }
-        for key in &changes.deletes {
+        for k in &changes.deletes {
             let mut b = Binder { engine, literal: false, params: Vec::new() };
-            let sql = b.delete(table, key);
-            statements.push((sql, b.params, format!("delete 1 row where {}", describe(key))));
+            let sql = b.delete(table, k);
+            statements.push((sql, b.params, format!("delete 1 row where {}", describe(k)), KeyFrom::None));
         }
+        self.apply(&table.database, statements).await
+    }
+
+    /// Run SQL statements (values written in) in `database` in one transaction, each
+    /// expected to change exactly one row, e.g. undoing a save.
+    pub async fn apply_sql(&self, database: &str, statements: &[String]) -> Result<(), String> {
+        let statements = statements
+            .iter()
+            .enumerate()
+            .map(|(i, sql)| (sql.clone(), Vec::new(), format!("change 1 row with statement {}", i + 1), KeyFrom::None))
+            .collect();
+        self.apply(database, statements).await.map(drop)
+    }
+
+    async fn apply(
+        &self,
+        database: &str,
+        statements: Vec<(String, Vec<String>, String, KeyFrom)>,
+    ) -> Result<Vec<Option<Vec<Option<String>>>>, String> {
         let result = match self {
             Self::Postgres(p) => {
-                let opts = (*p.connect_options()).clone().database(&table.database);
+                let opts = (*p.connect_options()).clone().database(database);
                 match PgConnection::connect_with(&opts).await {
                     Ok(mut conn) => {
                         let result = async { apply_statements!(conn, statements) }.await;
@@ -3110,7 +3224,7 @@ mod tests {
             save_preview(Engine::Sqlite, &table, &RowChanges { inserts: rows[2..].to_vec(), ..Default::default() }),
             "INSERT INTO \"main\".\"t\" (\"name\", \"note\")\nSELECT \"name\", 'copied'\nFROM \"main\".\"t\"\nWHERE \"id\" = '1';"
         );
-        pool.save_rows(&table, &RowChanges { inserts: rows.to_vec(), ..Default::default() }).await.unwrap();
+        pool.save_rows(&table, &RowChanges { inserts: rows.to_vec(), ..Default::default() }, &[]).await.unwrap();
         let out = pool.run("main", "select id, name, note from t where id > 2 order by id").await.unwrap().rows;
         assert_eq!(
             out,
@@ -3124,7 +3238,7 @@ mod tests {
         let gone = [ins(vec![("name", NewValue::Copy)], Some("99"))];
         let upd = [update("2", vec![cell("name", Some("never"))])];
         assert!(pool
-            .save_rows(&table, &RowChanges { updates: upd.to_vec(), inserts: gone.to_vec(), ..Default::default() })
+            .save_rows(&table, &RowChanges { updates: upd.to_vec(), inserts: gone.to_vec(), ..Default::default() }, &[])
             .await
             .is_err());
         let out = pool.run("main", "select name from t where id = 2").await.unwrap().rows;
@@ -3137,8 +3251,8 @@ mod tests {
             "DELETE FROM \"main\".\"t\"\nWHERE \"id\" = '10';"
         );
         let missing = RowChanges { deletes: vec![key("10"), key("99")], ..Default::default() };
-        assert!(pool.save_rows(&table, &missing).await.is_err());
-        pool.save_rows(&table, &RowChanges { deletes: vec![key("10"), key("11")], ..Default::default() }).await.unwrap();
+        assert!(pool.save_rows(&table, &missing, &[]).await.is_err());
+        pool.save_rows(&table, &RowChanges { deletes: vec![key("10"), key("11")], ..Default::default() }, &[]).await.unwrap();
         let ids = pool.run("main", "select id from t order by id").await.unwrap().rows;
         assert_eq!(ids, vec![vec![Some("1".into())], vec![Some("2".into())], vec![Some("3".into())]]);
 
@@ -3340,6 +3454,106 @@ mod tests {
         }
     }
 
+    /// Referencing keys, keys of inserted rows, undoing a save, the health dashboard and
+    /// index suggestions on real servers (same env vars as `browses_real_servers`; creates
+    /// and drops its own tables).
+    #[tokio::test]
+    #[ignore = "needs NIDORAN_TEST_PG / NIDORAN_TEST_MYSQL"]
+    async fn runs_tools_on_real_servers() {
+        for (var, db) in [("NIDORAN_TEST_PG", "postgres"), ("NIDORAN_TEST_MYSQL", "shop")] {
+            let Ok(url) = std::env::var(var) else { continue };
+            let c = ConnConfig { use_url: true, url, ..Default::default() };
+            let (pool, version, _) = connect(&c).await.unwrap();
+            let engine = if var.ends_with("PG") { Engine::Postgres } else { Engine::MySql };
+            let serial = if engine == Engine::Postgres { "SERIAL" } else { "INT AUTO_INCREMENT" };
+            pool.run(db, "DROP TABLE IF EXISTS nid_child").await.unwrap();
+            pool.run(db, "DROP TABLE IF EXISTS nid_parent").await.unwrap();
+            pool.run(db, &format!("CREATE TABLE nid_parent (id {serial} PRIMARY KEY, name VARCHAR(20), status VARCHAR(10))")).await.unwrap();
+            pool.run(db, "CREATE TABLE nid_child (id INT PRIMARY KEY, parent_id INT REFERENCES nid_parent (id), \
+                          FOREIGN KEY (parent_id) REFERENCES nid_parent (id))").await.unwrap();
+            pool.run(db, "INSERT INTO nid_parent (name, status) VALUES ('a', 'open'), ('b', 'shut')").await.unwrap();
+            pool.run(db, "INSERT INTO nid_child VALUES (1, 1), (2, 1)").await.unwrap();
+            let schema = (engine == Engine::Postgres).then(|| "public".to_string());
+            let parent = TableRef { database: db.into(), schema: schema.clone(), name: "nid_parent".into(), display: "nid_parent".into() };
+
+            // Who refers to the parent table.
+            let refs = pool.referencing(&parent).await.unwrap();
+            assert!(!refs.is_empty() && refs.iter().all(|r| r.table.name == "nid_child" && r.columns == ["parent_id"] && r.ref_columns == ["id"]), "{var}: {refs:?}");
+
+            // A new row's key comes back (RETURNING / last insert id); undo removes it,
+            // puts a deleted row back and reverts an edit.
+            let cell = |c: &str, v: &str| CellValue { column: c.into(), data_type: if c == "id" { "integer".into() } else { "character varying".into() }, value: Some(v.into()) };
+            let changes = RowChanges {
+                updates: vec![RowUpdate { key: vec![cell("id", "1")], set: vec![cell("name", "A")] }],
+                inserts: vec![RowInsert {
+                    values: vec![
+                        InsertValue { column: "id".into(), data_type: "integer".into(), value: NewValue::Default },
+                        InsertValue { column: "name".into(), data_type: "character varying".into(), value: NewValue::Value(Some("new".into())) },
+                    ],
+                    copy_of: None,
+                }],
+                deletes: vec![vec![cell("id", "2")]],
+            };
+            struct Rows(Vec<Column>, Vec<Vec<Option<String>>>);
+            impl RowSink for Rows {
+                fn columns(&mut self, c: &[Column]) -> Result<(), String> {
+                    self.0 = c.to_vec();
+                    Ok(())
+                }
+                fn row(&mut self, v: Vec<Option<String>>) -> Result<(), String> {
+                    self.1.push(v);
+                    Ok(())
+                }
+            }
+            let mut before = Rows(Vec::new(), Vec::new());
+            pool.export_rows(&parent, &[], None, None, &mut before).await.unwrap();
+            let gone = before.1.iter().find(|r| r[0].as_deref() == Some("2")).unwrap().clone();
+            let inserted = pool.save_rows(&parent, &changes, &["id".to_string()]).await.unwrap();
+            assert_eq!(inserted, [Some(vec![Some("3".to_string())])], "{var}");
+            let edits = [crate::rowedit::CellEdit { key: vec![Some("1".into())], column: "name".into(), old: Some("a".into()), new: Some("A".into()) }];
+            let undo = crate::savelog::undo_statements(
+                engine,
+                &parent,
+                crate::savelog::reverts(&edits, &[], &["id".to_string()], &before.0),
+                &[(before.0.clone(), gone)],
+                &inserted,
+                &["id".to_string()],
+            )
+            .unwrap();
+            pool.apply_sql(db, &undo).await.unwrap();
+            let mut after = Rows(Vec::new(), Vec::new());
+            pool.export_rows(&parent, &[], Some(&Sort { column: "id".into(), descending: false }), None, &mut after).await.unwrap();
+            assert_eq!(after.1, before.1, "{var}: {undo:?}");
+
+            // Health: every section answers, except pg_stat_statements, which isn't installed.
+            for s in pool.health(engine, db).await {
+                match (&s.result, s.title) {
+                    (Err(e), "Slowest queries") if engine == Engine::Postgres => assert!(e.contains("pg_stat_statements"), "{e}"),
+                    (Err(e), title) => panic!("{var}: {title}: {e}"),
+                    (Ok(_), _) => {}
+                }
+            }
+            let health = pool.health(engine, db).await;
+            let largest = health[1].result.as_ref().unwrap();
+            assert!(largest.rows.iter().any(|r| r[0].as_deref().is_some_and(|t| t.ends_with("nid_parent"))), "{var}: {largest:?}");
+
+            // Index suggestion from a real plan.
+            let sql = "SELECT * FROM nid_parent p WHERE p.status = 'open'";
+            let session = QuerySession::default();
+            let out = pool.run_session(&session, db, &crate::plan::explain_sql(engine, sql, false), &RunId::default(), 100, false).await.unwrap();
+            let plan = crate::plan::parse(engine, &out).unwrap();
+            let tables = pool.columns(db).await.unwrap();
+            let s = crate::plan::suggest(engine, &plan, sql, db, &tables);
+            assert_eq!(s.first().map(|s| s.columns.clone()), Some(vec!["status".to_string()]), "{var}: {plan:?}");
+            pool.run(db, &s[0].sql).await.unwrap();
+
+            pool.run(db, "DROP TABLE nid_child").await.unwrap();
+            pool.run(db, "DROP TABLE nid_parent").await.unwrap();
+            let _ = version;
+            pool.close().await;
+        }
+    }
+
     /// Runs against real servers when NIDORAN_TEST_PG / NIDORAN_TEST_MYSQL hold
     /// connection URLs to disposable databases seeded like the comments below.
     #[tokio::test]
@@ -3408,7 +3622,7 @@ mod tests {
                 copy_of: Some(vec![cell("id", "integer", "7")]),
             };
             let blank = RowInsert { values: vec![], copy_of: None };
-            pool.save_rows(&users_ref, &RowChanges { inserts: vec![copy, blank], ..Default::default() }).await.unwrap();
+            pool.save_rows(&users_ref, &RowChanges { inserts: vec![copy, blank], ..Default::default() }, &[]).await.unwrap();
             let out = pool.run("postgres", "select name from users order by id desc limit 2").await.unwrap();
             assert_eq!(out.rows, vec![vec![None], vec![Some("seven".into())]]);
             pool.run("postgres", "delete from users where id > 1000").await.unwrap();
@@ -3506,12 +3720,12 @@ mod tests {
             let copy = RowInsert {
                 values: vec![
                     InsertValue { column: "id".into(), data_type: String::new(), value: NewValue::Default },
-                    InsertValue { column: "name".into(), data_type: String::new(), value: NewValue::Copy },
+                    InsertValue { column: "name".into(), data_type: "character varying".into(), value: NewValue::Copy },
                 ],
                 copy_of: Some(vec![cell("id", "1")]),
             };
             let blank = RowInsert { values: vec![], copy_of: None };
-            pool.save_rows(&users.table_ref("shop"), &RowChanges { inserts: vec![copy, blank], ..Default::default() }).await.unwrap();
+            pool.save_rows(&users.table_ref("shop"), &RowChanges { inserts: vec![copy, blank], ..Default::default() }, &[]).await.unwrap();
             let out = pool.run("shop", "select name from users order by id desc limit 2").await.unwrap();
             assert_eq!(out.rows, vec![vec![None], vec![Some("a".into())]]);
             pool.run("shop", "delete from users where id > 3").await.unwrap();

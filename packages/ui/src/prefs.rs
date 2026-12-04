@@ -23,11 +23,13 @@ pub struct Prefs {
     pub text_size: u32,
     /// Connections sidebar width in px, as last dragged; 0 means the default.
     pub sidebar_width: f64,
+    /// Reopen the tabs that were open last time (connecting what they need) at startup.
+    pub restore_tabs: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: PRESETS[0].id.into(), colors: BTreeMap::new(), text_size: 100, sidebar_width: 0.0 }
+        Self { theme: PRESETS[0].id.into(), colors: BTreeMap::new(), text_size: 100, sidebar_width: 0.0, restore_tabs: true }
     }
 }
 
@@ -256,6 +258,17 @@ pub fn PrefsDialog(open: Signal<bool>) -> Element {
                             state.update(|d| d.prefs.text_size = 100);
                         },
                         Icon { icon: LdRotateCcw }
+                    }
+                }
+                div { class: "prefs-row",
+                    span { class: "section-label", "Startup" }
+                    label { class: "check",
+                        input {
+                            r#type: "checkbox",
+                            checked: prefs.restore_tabs,
+                            onchange: move |e| state.update(|d| d.prefs.restore_tabs = e.checked()),
+                        }
+                        "Reopen the tabs from last time"
                     }
                 }
                 div { class: "prefs-row",

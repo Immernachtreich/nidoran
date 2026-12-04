@@ -6,7 +6,10 @@
 //! - SQLite: `EXPLAIN QUERY PLAN`, which has no costs; full scans are flagged instead.
 
 use dioxus::prelude::*;
-use dioxus_free_icons::{icons::ld_icons::LdTriangleAlert, Icon};
+use dioxus_free_icons::{
+    icons::ld_icons::{LdCopy, LdLightbulb, LdTriangleAlert},
+    Icon,
+};
 use serde_json::Value;
 
 use crate::db::{Engine, QueryOutput};
@@ -25,7 +28,27 @@ pub struct PlanNode {
     pub actual_rows: Option<f64>,
     /// Flagged without costs to go by (SQLite full scans).
     pub warn: bool,
+    /// Set on a full table scan: what it reads, for index suggestions.
+    pub scan: Option<Scan>,
     pub children: Vec<PlanNode>,
+}
+
+/// A table read start to end.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Scan {
+    /// As the plan names it (MySQL: the alias, if the query gave one).
+    pub table: String,
+    pub alias: Option<String>,
+    /// The filter applied while scanning, if the plan reports it.
+    pub condition: Option<String>,
+}
+
+/// An index that could replace a full scan.
+#[derive(Clone, PartialEq, Debug)]
+pub struct IndexSuggestion {
+    pub table: crate::db::TableRef,
+    pub columns: Vec<String>,
+    pub sql: String,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -35,6 +58,8 @@ pub struct Plan {
     pub unit: &'static str,
     /// Planning / execution time and the like.
     pub notes: Vec<String>,
+    /// Indexes that may help (see [`suggest`]); filled in by the caller.
+    pub suggestions: Vec<IndexSuggestion>,
 }
 
 impl Plan {
@@ -143,6 +168,11 @@ fn parse_pg(json: &Value) -> Result<Plan, String> {
             rows: num(p.get("Plan Rows")),
             actual_rows: num(p.get("Actual Rows")).map(|r| r * loops),
             warn: false,
+            scan: (kind == "Seq Scan").then(|| Scan {
+                table: p.get("Relation Name").and_then(Value::as_str).unwrap_or_default().to_string(),
+                alias: p.get("Alias").and_then(Value::as_str).map(String::from),
+                condition: text(p.get("Filter")),
+            }),
             children,
         };
         (n, inclusive)
@@ -154,7 +184,7 @@ fn parse_pg(json: &Value) -> Result<Plan, String> {
             notes.push(format!("{key}: {ms:.3} ms"));
         }
     }
-    Ok(Plan { root, unit: if analyzed { "ms" } else { "cost" }, notes })
+    Ok(Plan { root, unit: if analyzed { "ms" } else { "cost" }, notes, suggestions: Vec::new() })
 }
 
 fn parse_mysql(json: &Value) -> Result<Plan, String> {
@@ -193,6 +223,11 @@ fn parse_mysql(json: &Value) -> Result<Plan, String> {
             rows: num(t.get("rows_examined_per_scan")),
             actual_rows: None,
             warn: access == "ALL",
+            scan: (access == "ALL").then(|| Scan {
+                table: name.to_string(),
+                alias: None,
+                condition: text(t.get("attached_condition")),
+            }),
             children: steps(t),
         }
     }
@@ -245,7 +280,7 @@ fn parse_mysql(json: &Value) -> Result<Plan, String> {
     if let Some(c) = text(block.get("cost_info").and_then(|c| c.get("query_cost"))) {
         notes.push(format!("Query cost: {c}"));
     }
-    Ok(Plan { root, unit: "cost", notes })
+    Ok(Plan { root, unit: "cost", notes, suggestions: Vec::new() })
 }
 
 fn parse_sqlite(rows: &[Vec<Option<String>>]) -> Result<Plan, String> {
@@ -267,18 +302,243 @@ fn parse_sqlite(rows: &[Vec<Option<String>>]) -> Result<Plan, String> {
             .iter()
             .filter(|(_, p, _)| *p == parent)
             .map(|(id, _, detail)| {
-                let scan = detail.starts_with("SCAN") && !detail.contains("INDEX");
-                PlanNode { label: detail.clone(), warn: scan, children: build(items, *id), ..Default::default() }
+                let full = detail.starts_with("SCAN") && !detail.contains("INDEX");
+                // "SCAN t", "SCAN TABLE t AS x" (older versions), "SCAN t VIRTUAL TABLE …"
+                let scan = full.then(|| {
+                    let words: Vec<&str> = detail.split_whitespace().skip(1).filter(|w| *w != "TABLE").collect();
+                    Scan {
+                        table: words.first().copied().unwrap_or_default().to_string(),
+                        alias: (words.get(1) == Some(&"AS")).then(|| words.get(2).copied().unwrap_or_default().to_string()),
+                        condition: None,
+                    }
+                });
+                PlanNode { label: detail.clone(), warn: full, scan, children: build(items, *id), ..Default::default() }
             })
             .collect()
     }
     let root = PlanNode { label: "Query".into(), children: build(&items, 0), ..Default::default() };
-    Ok(Plan { root, unit: "", notes: vec!["SQLite reports no costs; full table scans are flagged.".into()] })
+    Ok(Plan {
+        root,
+        unit: "",
+        notes: vec!["SQLite reports no costs; full table scans are flagged.".into()],
+        suggestions: Vec::new(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Index suggestions
+// ---------------------------------------------------------------------------
+
+/// Text of a name token, without its quotes.
+fn unquote(word: &str) -> String {
+    let w = word.trim();
+    match (w.chars().next(), w.chars().last()) {
+        (Some(a @ ('"' | '`')), Some(b)) if a == b && w.len() >= 2 => w[1..w.len() - 1].replace(&format!("{a}{a}"), &a.to_string()),
+        _ => w.to_string(),
+    }
+}
+
+/// Tables in `FROM` / `JOIN` and the aliases they get: (alias, table).
+fn aliases(sql: &str) -> Vec<(String, String)> {
+    use crate::sql::Kind;
+    let tokens: Vec<_> = crate::sql::tokenize(sql).into_iter().filter(|t| !matches!(t.kind, Kind::Space | Kind::Comment)).collect();
+    let text = |i: usize| tokens.get(i).map_or("", |t| &sql[t.start..t.end]);
+    let name = |i: usize| tokens.get(i).is_some_and(|t| matches!(t.kind, Kind::Ident | Kind::Quoted));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let w = text(i).to_ascii_uppercase();
+        if (w == "FROM" || w == "JOIN" || (w == "," && out.last().is_some())) && name(i + 1) {
+            // schema.table
+            let mut j = i + 1;
+            while text(j + 1) == "." && name(j + 2) {
+                j += 2;
+            }
+            let table = unquote(text(j));
+            let mut k = j + 1;
+            if text(k).eq_ignore_ascii_case("AS") {
+                k += 1;
+            }
+            let alias = if name(k) { unquote(text(k)) } else { table.clone() };
+            out.push((alias, table));
+            i = j;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// How a column is compared in a condition.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Use {
+    Equal,
+    Range,
+}
+
+/// Columns of a table (`columns`) compared in `text` (a plan's filter, or the whole
+/// query), in the order they first appear. A qualified name counts only when its
+/// qualifier is in `names` (the table's name or alias); columns inside function calls
+/// are skipped, since a plain index wouldn't serve them.
+fn compared(text: &str, columns: &[String], names: &[String]) -> Vec<(String, Use)> {
+    use crate::sql::Kind;
+    let tokens: Vec<_> = crate::sql::tokenize(text).into_iter().filter(|t| !matches!(t.kind, Kind::Space | Kind::Comment)).collect();
+    let word = |i: usize| tokens.get(i).map_or("", |t| &text[t.start..t.end]);
+    let is_name = |i: usize| tokens.get(i).is_some_and(|t| matches!(t.kind, Kind::Ident | Kind::Quoted | Kind::Keyword | Kind::Type));
+    // The operator starting at token `i` (several punctuation tokens make one, e.g. `<=`).
+    let op_at = |i: usize| -> (String, usize) {
+        let mut op = String::new();
+        let mut j = i;
+        while let Some(t) = tokens.get(j).filter(|t| t.kind == Kind::Punct && "<>=!~".contains(&text[t.start..t.end])) {
+            op.push_str(&text[t.start..t.end]);
+            j += 1;
+        }
+        if op.is_empty() {
+            (word(i).to_ascii_uppercase(), i + 1)
+        } else {
+            (op, j)
+        }
+    };
+    let classify = |op: &str| match op {
+        "=" | "IN" | "IS" => Some(Use::Equal),
+        "<" | ">" | "<=" | ">=" | "BETWEEN" | "LIKE" | "~~" => Some(Use::Range),
+        _ => None,
+    };
+    let mut out: Vec<(String, Use)> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if !is_name(i) || (i > 0 && word(i - 1) == ".") {
+            i += 1;
+            continue;
+        }
+        // name(.name)*
+        let mut parts = vec![unquote(word(i))];
+        let mut j = i;
+        while word(j + 1) == "." && is_name(j + 2) {
+            parts.push(unquote(word(j + 2)));
+            j += 2;
+        }
+        let column = parts.last().cloned().unwrap_or_default();
+        let qualifier = (parts.len() >= 2).then(|| parts[parts.len() - 2].clone());
+        let Some(column) = columns.iter().find(|c| c.eq_ignore_ascii_case(&column)).cloned() else {
+            i = j + 1;
+            continue;
+        };
+        if qualifier.as_ref().is_some_and(|q| !names.iter().any(|n| n.eq_ignore_ascii_case(q))) {
+            i = j + 1;
+            continue;
+        }
+        // Skip casts and closing brackets after the name: `(status)::text = …`.
+        let mut k = j + 1;
+        loop {
+            if word(k) == ")" {
+                k += 1;
+            } else if word(k) == ":" && word(k + 1) == ":" {
+                k += 3;
+            } else {
+                break;
+            }
+        }
+        let (op, _) = op_at(k);
+        let mut how = classify(&op);
+        // Or on the right: `… = column`.
+        if how.is_none() {
+            let mut b = i;
+            while b > 0 && word(b - 1) == "(" {
+                b -= 1;
+            }
+            let inside_call = b < i && b > 0 && tokens.get(b - 1).is_some_and(|t| matches!(t.kind, Kind::Function | Kind::Ident));
+            if !inside_call && b > 0 && word(b - 1) == "=" && !matches!(word(b.saturating_sub(2)), "<" | ">" | "!") {
+                how = Some(Use::Equal);
+            }
+        } else {
+            let mut b = i;
+            while b > 0 && word(b - 1) == "(" {
+                b -= 1;
+            }
+            if b < i && b > 0 && tokens.get(b - 1).is_some_and(|t| matches!(t.kind, Kind::Function | Kind::Ident)) {
+                how = None;
+            }
+        }
+        if let Some(how) = how {
+            match out.iter_mut().find(|(c, _)| *c == column) {
+                Some((_, u)) if how == Use::Equal => *u = Use::Equal,
+                Some(_) => {}
+                None => out.push((column, how)),
+            }
+        }
+        i = j + 1;
+    }
+    out
+}
+
+fn scans(n: &PlanNode, out: &mut Vec<Scan>) {
+    if let Some(s) = &n.scan {
+        out.push(s.clone());
+    }
+    for c in &n.children {
+        scans(c, out);
+    }
+}
+
+/// Indexes for the tables `plan` scans in full, on the columns the scan filters by:
+/// equality columns first, then one range column, three at most. Without a filter in the
+/// plan (SQLite), the query's conditions on the table are used. Tables are looked up in
+/// `tables` (of `database`); a scan that filters nothing gets no suggestion.
+pub fn suggest(engine: Engine, plan: &Plan, sql: &str, database: &str, tables: &[crate::db::SchemaTable]) -> Vec<IndexSuggestion> {
+    let mut found = Vec::new();
+    scans(&plan.root, &mut found);
+    let from = aliases(sql);
+    let mut out: Vec<IndexSuggestion> = Vec::new();
+    for scan in found {
+        // MySQL names the alias; map it back to the table.
+        let name = from.iter().find(|(a, _)| a.eq_ignore_ascii_case(&scan.table)).map_or(scan.table.clone(), |(_, t)| t.clone());
+        let Some(t) = tables
+            .iter()
+            .filter(|t| t.name.eq_ignore_ascii_case(&name))
+            .min_by_key(|t| t.schema.as_deref() != Some("public"))
+        else {
+            continue;
+        };
+        let mut names = vec![t.name.clone(), scan.table.clone()];
+        names.extend(scan.alias.clone());
+        names.extend(from.iter().filter(|(_, tb)| tb.eq_ignore_ascii_case(&t.name)).map(|(a, _)| a.clone()));
+        let text = match (&scan.condition, engine) {
+            (Some(c), _) => c.clone(),
+            (None, Engine::Sqlite) => sql.to_string(),
+            (None, _) => continue,
+        };
+        let columns: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
+        let used = compared(&text, &columns, &names);
+        let mut cols: Vec<String> = used.iter().filter(|(_, u)| *u == Use::Equal).map(|(c, _)| c.clone()).collect();
+        cols.extend(used.iter().find(|(_, u)| *u == Use::Range).map(|(c, _)| c.clone()));
+        cols.truncate(3);
+        if cols.is_empty() || out.iter().any(|s| s.table.name == t.name && s.columns == cols) {
+            continue;
+        }
+        let quote = if engine == Engine::MySql { crate::db::quote_mysql } else { crate::db::quote_ident };
+        let mut index = format!("idx_{}_{}", t.name, cols.join("_")).to_lowercase().replace(|c: char| !c.is_alphanumeric() && c != '_', "_");
+        index.truncate(60);
+        let relation = match &t.schema {
+            Some(s) if engine == Engine::Postgres => format!("{}.{}", quote(s), quote(&t.name)),
+            _ => quote(&t.name),
+        };
+        let list: Vec<String> = cols.iter().map(|c| quote(c)).collect();
+        let display = match &t.schema {
+            Some(s) if s != "public" => format!("{s}.{}", t.name),
+            _ => t.name.clone(),
+        };
+        out.push(IndexSuggestion {
+            table: crate::db::TableRef { database: database.into(), schema: t.schema.clone(), name: t.name.clone(), display },
+            sql: format!("CREATE INDEX {} ON {relation} ({});", quote(&index), list.join(", ")),
+            columns: cols,
+        });
+    }
+    out
 }
 
 /// The plan as an indented tree. Nodes taking at least a fifth of the total are highlighted.
 #[component]
-pub fn PlanView(plan: Plan) -> Element {
+pub fn PlanView(plan: Plan, #[props(default)] on_use: Option<EventHandler<String>>) -> Element {
     let total = plan.total();
     let mut lines = Vec::new();
     fn walk(n: &PlanNode, depth: usize, out: &mut Vec<(usize, PlanNode)>) {
@@ -294,6 +554,46 @@ pub fn PlanView(plan: Plan) -> Element {
                 div { class: "result-bar muted num",
                     for (i, note) in plan.notes.iter().enumerate() {
                         span { key: "{i}", class: "plan-note", "{note}" }
+                    }
+                }
+            }
+            if !plan.suggestions.is_empty() {
+                div { class: "plan-suggest",
+                    div { class: "plan-suggest-head",
+                        Icon { icon: LdLightbulb }
+                        span { class: "section-label", "Indexes that may help" }
+                        span { class: "muted",
+                            "These tables are read in full and filtered. Check how often they are written, and try the plan again after adding one."
+                        }
+                    }
+                    for (i, s) in plan.suggestions.iter().cloned().enumerate() {
+                        div { key: "{i}", class: "plan-suggest-item",
+                            code { "{s.sql}" }
+                            span { class: "spacer" }
+                            button {
+                                class: "icon-btn",
+                                title: "Copy",
+                                onclick: {
+                                    let text = s.sql.clone();
+                                    move |_| {
+                                        let arg = serde_json::to_string(&text).unwrap_or_default();
+                                        let _ = document::eval(&format!("{}({arg})", crate::table::COPY_TEXT));
+                                    }
+                                },
+                                Icon { icon: LdCopy }
+                            }
+                            if let Some(on_use) = on_use {
+                                button {
+                                    class: "btn",
+                                    title: "Add the statement to the end of the editor",
+                                    onclick: {
+                                        let text = s.sql.clone();
+                                        move |_| on_use.call(text.clone())
+                                    },
+                                    "Add to editor"
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -397,6 +697,50 @@ mod tests {
         assert_eq!(tables[0].own, 11.0);
         assert_eq!(tables[1].label, "eq_ref on u");
         assert_eq!(plan.notes, ["Query cost: 12.50"]);
+    }
+
+    fn table(schema: Option<&str>, name: &str, cols: &[&str]) -> crate::db::SchemaTable {
+        crate::db::SchemaTable {
+            schema: schema.map(String::from),
+            name: name.into(),
+            columns: cols.iter().map(|c| crate::db::Column { name: c.to_string(), data_type: String::new() }).collect(),
+        }
+    }
+
+    #[test]
+    fn suggests_indexes_for_filtered_full_scans() {
+        let tables = [
+            table(Some("public"), "orders", &["id", "status", "created_at", "user_id", "total"]),
+            table(Some("public"), "users", &["id", "email", "name", "age"]),
+        ];
+        // Postgres: from the scan's filter, equality first, casts skipped.
+        let json = r#"[{"Plan": {"Node Type": "Seq Scan", "Relation Name": "orders", "Alias": "o", "Total Cost": 500.0,
+            "Filter": "((created_at > '2024-01-01'::date) AND ((status)::text = 'open'::text))"}}]"#;
+        let plan = parse(Engine::Postgres, &out(vec![vec![Some(json.into())]])).unwrap();
+        let s = suggest(Engine::Postgres, &plan, "select * from orders o where …", "shop", &tables);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].columns, ["status", "created_at"]);
+        assert_eq!(s[0].sql, r#"CREATE INDEX "idx_orders_status_created_at" ON "public"."orders" ("status", "created_at");"#);
+        // A scan without a filter reads everything anyway: nothing to suggest.
+        let json = r#"[{"Plan": {"Node Type": "Seq Scan", "Relation Name": "orders", "Alias": "orders", "Total Cost": 500.0}}]"#;
+        let plan = parse(Engine::Postgres, &out(vec![vec![Some(json.into())]])).unwrap();
+        assert!(suggest(Engine::Postgres, &plan, "select * from orders", "shop", &tables).is_empty());
+
+        // MySQL names the alias; `!=` can't use an index.
+        let json = r#"{"query_block": {"table": {"table_name": "o", "access_type": "ALL",
+            "attached_condition": "((`shop`.`o`.`user_id` = 5) and (`shop`.`o`.`total` > 10) and (`shop`.`o`.`status` <> 'x'))"}}}"#;
+        let plan = parse(Engine::MySql, &out(vec![vec![Some(json.into())]])).unwrap();
+        let s = suggest(Engine::MySql, &plan, "SELECT * FROM orders AS o WHERE o.user_id = 5", "shop", &tables);
+        assert_eq!(s[0].columns, ["user_id", "total"]);
+        assert_eq!(s[0].sql, "CREATE INDEX `idx_orders_user_id_total` ON `orders` (`user_id`, `total`);");
+
+        // SQLite: no filter in the plan, so the query's conditions on that table.
+        let row = |detail: &str| vec![Some("2".into()), Some("0".into()), Some("0".into()), Some(detail.into())];
+        let plan = parse(Engine::Sqlite, &out(vec![row("SCAN u")])).unwrap();
+        let sql = "SELECT * FROM users u JOIN orders o ON o.user_id = u.id \
+                   WHERE lower(u.email) = 'x' AND u.age >= 30 AND 'a' = u.name AND o.total > 1";
+        let s = suggest(Engine::Sqlite, &plan, sql, "main", &[table(None, "users", &["id", "email", "name", "age"]), table(None, "orders", &["id", "user_id", "total"])]);
+        assert_eq!(s[0].columns, ["id", "name", "age"], "email is inside a function; orders' columns aren't this table's");
     }
 
     #[test]

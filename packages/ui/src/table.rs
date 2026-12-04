@@ -10,7 +10,7 @@ use std::{
 use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
-        LdActivity, LdCalendarDays, LdLayoutList, LdDiff, LdTextSearch,
+        LdActivity, LdCalendarDays, LdLayoutList, LdDiff, LdHeartPulse, LdTextSearch,
         LdBraces, LdGitCompareArrows, LdGroup, LdSigma, LdArrowDown, LdArrowUp, LdArrowUpRight, LdChevronDown, LdChevronLeft, LdChevronRight, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
         LdPanelLeftClose, LdPanelLeftOpen, LdUpload, LdPlus, LdRedo2, LdUndo2, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX, LdHistory, LdTrash2,
     },
@@ -20,6 +20,8 @@ use dioxus_free_icons::{
 use crate::store::ClosedKind;
 use crate::structure::ForeignKey;
 use crate::results::ResultGrid;
+use crate::refs::ReferencedBy;
+use crate::savelog::{SavedChange, SavesMenu, UndoSaveDialog};
 use crate::{
     store::Tool,
     cellview::{CellView, CellViewer},
@@ -73,6 +75,12 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
     let mut exporting = use_signal(|| false);
     // The cell open in the value viewer.
     let mut viewing = use_signal(|| None::<CellView>);
+    // Saves made in this tab, newest first, and the one whose undo is being confirmed
+    // (index, running, error).
+    let saves = use_signal(Vec::<SavedChange>::new);
+    let mut undoing = use_signal(|| None::<(usize, bool, Option<String>)>);
+    // The row whose referencing rows are listed: its title and (column, value) pairs.
+    let mut refs_for = use_signal(|| None::<(String, Vec<(String, Option<String>)>)>);
     // Grouping: with columns to group by or aggregates, the top of the tab lists the groups
     // and the row grid below shows the rows of the selected group, by its key values (one per
     // grouped column). `split` is the row grid's share of the height, set by dragging the
@@ -308,10 +316,15 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
         let Some((pool, engine)) = state.sessions.peek().get(&conn).map(|s| (s.pool.clone(), s.config.engine)) else { return };
         let all = changes(&edits.peek(), &new_rows.peek(), &deleted.peek(), pk.as_deref(), &columns.peek());
         let table = source.peek().clone();
+        let pk_names = pk.clone().unwrap_or_default();
+        let reverts = crate::savelog::reverts(&edits.peek(), &deleted.peek(), &pk_names, &columns.peek());
+        let doomed = all.deletes.clone();
         saving.set(Some(SaveState { running: true, error: None }));
         spawn(async move {
+            // Deleted rows are read whole first, so undo can put them back.
+            let gone = deleted_rows(&pool, &table, &doomed).await;
             let started = std::time::Instant::now();
-            let result = pool.save_rows(&table, &all).await;
+            let result = pool.save_rows(&table, &all, &pk_names).await;
             let affected = (all.updates.len() + all.inserts.len() + all.deletes.len()) as u64;
             let entry = LogEntry {
                 database: table.database.clone(),
@@ -324,8 +337,15 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
             };
             state.log_query(conn, entry);
             match result {
-                Ok(()) => {
-                    // Saved changes are in the database now; undo can't take them back.
+                Ok(inserted) => {
+                    let undo = gone.and_then(|gone| {
+                        crate::savelog::undo_statements(engine, &table, reverts, &gone, &inserted, &pk_names)
+                    });
+                    let change = SavedChange { at: crate::querylog::now(), summary: crate::savelog::summary(&all), undo, undone: false };
+                    let mut saves = saves;
+                    saves.write().insert(0, change);
+                    // Saved changes are in the database now; Ctrl+Z can't take them back
+                    // (the Saves menu can).
                     let (mut history, mut future, mut replaying) = (history, future, replaying);
                     history.write().clear();
                     future.write().clear();
@@ -340,6 +360,42 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                     load(false);
                 }
                 Err(e) => saving.set(Some(SaveState { running: false, error: Some(e) })),
+            }
+        });
+    };
+    // Undo save `i` (the newest still in effect) in one transaction, then reload.
+    let undo_save = move |i: usize| {
+        let (mut undoing, mut saves) = (undoing, saves);
+        let Some(statements) = saves.peek().get(i).and_then(|s| s.undo.clone().ok()) else { return };
+        let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
+        let database = source.peek().database.clone();
+        undoing.set(Some((i, true, None)));
+        spawn(async move {
+            let started = std::time::Instant::now();
+            let result = pool.apply_sql(&database, &statements).await;
+            state.log_query(
+                conn,
+                LogEntry {
+                    database: database.clone(),
+                    source: "Undo save".into(),
+                    sql: statements.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n"),
+                    millis: started.elapsed().as_millis() as u64,
+                    affected: result.is_ok().then_some(statements.len() as u64),
+                    error: result.as_ref().err().cloned(),
+                    ..Default::default()
+                },
+            );
+            match result {
+                Ok(()) => {
+                    if let Some(s) = saves.write().get_mut(i) {
+                        s.undone = true;
+                    }
+                    undoing.set(None);
+                    let mut group_reload = group_reload;
+                    group_reload += 1;
+                    load(false);
+                }
+                Err(e) => undoing.set(Some((i, false, Some(e)))),
             }
         });
     };
@@ -570,6 +626,13 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                 "clearfilter" => {
                     filter_text.write().clear();
                     apply();
+                }
+                // Rows elsewhere whose foreign keys point at this row.
+                "refs" => {
+                    let Some(&i) = m.rows.first() else { continue };
+                    let Some(row) = rows.peek().get(i).cloned() else { continue };
+                    let values = columns.peek().iter().map(|c| c.name.clone()).zip(row).collect();
+                    refs_for.set(Some((format!("row {}", i + 1), values)));
                 }
                 // F3: the whole value, fetched again by primary key (the grid's is cut short).
                 "view" => {
@@ -906,6 +969,12 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                             },
                             Icon { icon: LdRedo2 }
                         }
+                    }
+                }
+                if !saves.read().is_empty() {
+                    SavesMenu {
+                        saves: saves(),
+                        on_undo: move |i| undoing.set(Some((i, false, None))),
                     }
                 }
                 if change_count > 0 {
@@ -1428,6 +1497,26 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
             if let Some(view) = viewing() {
                 CellViewer { view, on_close: move |_| viewing.set(None) }
             }
+            if let Some((i, running, error)) = undoing() {
+                if let Some(change) = saves.read().get(i).cloned() {
+                    UndoSaveDialog {
+                        change,
+                        running,
+                        error,
+                        on_cancel: move |_| undoing.set(None),
+                        on_run: move |_| undo_save(i),
+                    }
+                }
+            }
+            if let Some((title, values)) = refs_for() {
+                ReferencedBy {
+                    conn,
+                    table: table.clone(),
+                    values,
+                    title,
+                    on_close: move |_| refs_for.set(None),
+                }
+            }
             if exporting() {
                 ExportDataDialog {
                     conn,
@@ -1591,6 +1680,56 @@ fn group_key(out: &QueryOutput, group: &[String], r: usize) -> Option<Vec<Option
 
 /// Filter input matching exactly `value`.
 // shortcut: a value with a comma becomes several `=` values (the syntax splits on commas).
+/// The whole rows of `table` with primary keys `keys` (columns and values, generated
+/// columns left out, since they can't be inserted), for undoing their deletion.
+async fn deleted_rows(
+    pool: &crate::db::Pool,
+    table: &TableRef,
+    keys: &[Vec<crate::db::CellValue>],
+) -> Result<Vec<(Vec<Column>, Vec<Option<String>>)>, String> {
+    struct One(Vec<Column>, Option<Vec<Option<String>>>);
+    impl crate::db::RowSink for One {
+        fn columns(&mut self, c: &[Column]) -> Result<(), String> {
+            self.0 = c.to_vec();
+            Ok(())
+        }
+        fn row(&mut self, v: Vec<Option<String>>) -> Result<(), String> {
+            self.1 = Some(v);
+            Ok(())
+        }
+    }
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let generated: Vec<String> = pool
+        .structure(table)
+        .await
+        .map_err(|e| format!("Couldn't read the table's columns before deleting: {e}"))?
+        .columns
+        .into_iter()
+        .filter(|c| !c.computed.is_empty())
+        .map(|c| c.name)
+        .collect();
+    let mut out = Vec::new();
+    for key in keys {
+        let filters: Vec<Filter> = key
+            .iter()
+            .map(|k| match &k.value {
+                Some(v) => Filter { column: k.column.clone(), op: FilterOp::Eq, values: vec![v.clone()] },
+                None => Filter { column: k.column.clone(), op: FilterOp::IsNull, values: Vec::new() },
+            })
+            .collect();
+        let mut one = One(Vec::new(), None);
+        pool.export_rows(table, &filters, None, None, &mut one)
+            .await
+            .map_err(|e| format!("Couldn't read a row before deleting it: {e}"))?;
+        let values = one.1.ok_or("A deleted row wasn't there to read")?;
+        let (cols, values) = one.0.into_iter().zip(values).filter(|(c, _)| !generated.contains(&c.name)).unzip();
+        out.push((cols, values));
+    }
+    Ok(out)
+}
+
 pub(crate) fn filter_for(value: Option<String>) -> String {
     value.map_or_else(|| "NULL".into(), |v| format!("={v}"))
 }
@@ -2293,6 +2432,7 @@ if (!window.__nidoranGridNav) {
         })],
       ]],
       table && [form ? 'Switch to grid' : 'Switch to form', 'F4', act('form')],
+      table && ['Referenced by…', null, act('refs')],
       ['Toggle left panel', 'Ctrl+L', act('panel')],
       table && '-',
       table && ['Save', 'Ctrl+S', act('save'), null, grid.dataset.dirty !== 'true'],
@@ -2505,6 +2645,9 @@ pub fn TabBar() -> Element {
                                     Tool::DataCompare => rsx! {
                                         Icon { icon: LdDiff }
                                     },
+                                    Tool::Health => rsx! {
+                                        Icon { icon: LdHeartPulse }
+                                    },
                                 }
                             }
                         } else if tab.compare {
@@ -2603,6 +2746,9 @@ pub fn TabBar() -> Element {
                                             },
                                             Tool::DataCompare => rsx! {
                                                 Icon { icon: LdDiff }
+                                            },
+                                            Tool::Health => rsx! {
+                                                Icon { icon: LdHeartPulse }
                                             },
                                         }
                                     }
@@ -2713,7 +2859,7 @@ const CARDS_JS: &str = r#"
     const box = Object.assign(document.createElement('div'), { className: 'swipe-sheet' });
     box.append(Object.assign(document.createElement('div'), { className: 'swipe-title', textContent: 'Row ' + (Number(tr.dataset.row) + 1) }));
     const locked = tr.closest('[data-editable]')?.dataset.editable !== 'true';
-    for (const [text, a, off] of [['Open in form', 'form'], ['Clone row', 'clone', locked], [tr.classList.contains('deleted') ? 'Keep row' : 'Delete row', 'delete', locked]]) {
+    for (const [text, a, off] of [['Open in form', 'form'], ['Referenced by…', 'refs'], ['Clone row', 'clone', locked], [tr.classList.contains('deleted') ? 'Keep row' : 'Delete row', 'delete', locked]]) {
       const b = Object.assign(document.createElement('button'), { className: 'btn' + (a === 'delete' ? ' btn-danger' : ''), textContent: text, disabled: !!off });
       b.addEventListener('click', () => { closeSheet(); send(a); });
       box.append(b);

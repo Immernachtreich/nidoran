@@ -24,6 +24,7 @@ enum Action {
     ImportConnections,
     ExportConfig,
     QueryLog,
+    History,
     OpenTool(Tool),
     GoToTab(u64),
     Connect(u64),
@@ -85,8 +86,9 @@ fn commands(state: AppState) -> Vec<Command> {
         Command::new("Import connections", "Nidoran or DbGate", Action::ImportConnections),
         Command::new("Export config", "", Action::ExportConfig),
         Command::new("Query log", "", Action::QueryLog),
+        Command::new("Search query history", "Runs from the SQL editor", Action::History),
     ];
-    for tool in [Tool::Activity, Tool::Search, Tool::DataCompare] {
+    for tool in [Tool::Activity, Tool::Search, Tool::DataCompare, Tool::Health] {
         list.push(
             Command::new(tool.title(), query_db.as_ref().map_or("", |(_, db)| db.as_str()), Action::OpenTool(tool))
                 .unless(query_db.is_none(), "Pick a database first"),
@@ -146,6 +148,7 @@ fn run(state: AppState, action: Action) {
         Action::ImportConnections => open(state.import_open),
         Action::ExportConfig => open(state.export_open),
         Action::QueryLog => open(state.log_open),
+        Action::History => open(state.history_open),
         Action::OpenTool(tool) => {
             if let Some((conn, db)) = state.selected_db.peek().clone() {
                 state.open_tool(conn, db, tool);

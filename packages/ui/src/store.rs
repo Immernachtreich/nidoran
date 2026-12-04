@@ -43,6 +43,10 @@ pub struct Data {
     pub closed_tabs: Vec<ClosedTab>,
     /// The user's SQL snippets, offered by autocomplete with the built-in ones.
     pub snippets: Vec<Snippet>,
+    /// Tabs open when the app last ran, in tab-bar order, and which one was showing;
+    /// reopened at startup when [`crate::prefs::Prefs::restore_tabs`] is on.
+    pub open_tabs: Vec<ClosedTab>,
+    pub active_open: Option<usize>,
 }
 
 /// A SQL snippet: typing its name in the editor offers its body; `{{placeholders}}` in
@@ -101,6 +105,7 @@ pub enum Tool {
     Activity,
     Search,
     DataCompare,
+    Health,
 }
 
 impl Tool {
@@ -109,6 +114,7 @@ impl Tool {
             Tool::Activity => "Server activity",
             Tool::Search => "Search database",
             Tool::DataCompare => "Data compare",
+            Tool::Health => "Database health",
         }
     }
 }
@@ -157,6 +163,9 @@ pub struct HistoryEntry {
     /// Why it failed, if it did.
     #[serde(default)]
     pub error: Option<String>,
+    /// Starred runs are kept past [`HISTORY_LIMIT`].
+    #[serde(default)]
+    pub starred: bool,
 }
 
 /// A pinned table or view: `name` is its sidebar name (schema-qualified where shown so).
@@ -258,7 +267,15 @@ impl Data {
             entry.sql.truncate(cut);
         }
         self.history.insert(0, entry);
-        self.history.truncate(HISTORY_LIMIT);
+        // Drop the oldest unstarred runs past the limit.
+        while self.history.len() > HISTORY_LIMIT {
+            match self.history.iter().rposition(|h| !h.starred) {
+                Some(i) => {
+                    self.history.remove(i);
+                }
+                None => break,
+            }
+        }
     }
 
     pub fn is_pinned(&self, pin: &Pin) -> bool {
@@ -706,10 +723,12 @@ mod tests {
         assert_eq!(d.queries[0].name, "Totals");
 
         for i in 0..HISTORY_LIMIT + 5 {
-            d.push_history(HistoryEntry { conn: c, database: "app".into(), sql: format!("SELECT {i}"), at: 0, millis: 1, error: None });
+            d.push_history(HistoryEntry { conn: c, database: "app".into(), sql: format!("SELECT {i}"), at: 0, millis: 1, error: None, starred: i == 0 });
         }
         assert_eq!(d.history.len(), HISTORY_LIMIT);
         assert_eq!(d.history[0].sql, format!("SELECT {}", HISTORY_LIMIT + 4), "newest first");
+        assert_eq!(d.history.last().unwrap().sql, "SELECT 0", "the starred first run is kept");
+        assert!(!d.history.iter().any(|h| h.sql == "SELECT 1"));
 
         // Older files without these lists still load.
         let old: Data = serde_json::from_str(r#"{"connections":[]}"#).unwrap();

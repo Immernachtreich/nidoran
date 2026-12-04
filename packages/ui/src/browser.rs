@@ -8,11 +8,12 @@ use dioxus::prelude::*;
 use dioxus_free_icons::{
     icons::ld_icons::{
         LdCalendarClock, LdChevronRight, LdCircleAlert, LdDatabase, LdEye, LdLoaderCircle, LdPin, LdPinOff,
-        LdCopy, LdDatabaseBackup, LdEllipsisVertical, LdFileInput, LdEraser, LdPencil, LdTrash2, LdRefreshCw, LdSquareFunction, LdSquareTerminal, LdGitCompareArrows, LdActivity, LdDiff, LdTextSearch, LdTable, LdTableProperties, LdZap,
+        LdCopy, LdDatabaseBackup, LdEllipsisVertical, LdFileInput, LdEraser, LdPencil, LdTrash2, LdRefreshCw, LdSquareFunction, LdSquareTerminal, LdGitCompareArrows, LdActivity, LdDiff, LdHeartPulse, LdBookOpen, LdTextSearch, LdTable, LdTableProperties, LdZap,
     },
     Icon,
 };
 
+use crate::schemadoc::SchemaDocDialog;
 use crate::{
     app::{AppState, Collapse, SearchBox},
     db::{DbObject, Engine, ObjectKind, TableRef},
@@ -97,6 +98,7 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
     let mut collapsed = use_signal(HashSet::<ObjectKind>::new);
     let mut importing = use_signal(|| false);
     let mut dumping = use_signal(|| false);
+    let mut documenting = use_signal(|| false);
     // The header's ⋯ menu, opened at the pointer.
     let mut head_menu = use_signal(|| None::<(f64, f64)>);
     let mut objects = use_resource(move || async move {
@@ -225,6 +227,16 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                         role: "menuitem",
                         onclick: move |_| {
                             head_menu.set(None);
+                            documenting.set(true);
+                        },
+                        Icon { icon: LdBookOpen }
+                        "Export schema docs…"
+                    }
+                    button {
+                        class: "menu-item",
+                        role: "menuitem",
+                        onclick: move |_| {
+                            head_menu.set(None);
                             if let Some((conn, db)) = state.selected_db.peek().clone() {
                                 state.open_compare(conn, db);
                             }
@@ -236,6 +248,7 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                         (Tool::DataCompare, "Compare table data…"),
                         (Tool::Search, "Search all tables…"),
                         (Tool::Activity, "Server activity"),
+                        (Tool::Health, "Database health"),
                     ]
                     {
                         button {
@@ -256,6 +269,9 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                                 },
                                 Tool::DataCompare => rsx! {
                                     Icon { icon: LdDiff }
+                                },
+                                Tool::Health => rsx! {
+                                    Icon { icon: LdHeartPulse }
                                 },
                             }
                             "{label}"
@@ -370,6 +386,13 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                 database: db,
                 on_close: move |_| dumping.set(false),
                 on_done: move |_| objects.restart(),
+            }
+        }
+        if let (true, Some((conn, db))) = (documenting(), (state.selected_db)()) {
+            SchemaDocDialog {
+                conn,
+                database: db,
+                on_close: move |_| documenting.set(false),
             }
         }
         if let (true, Some((conn, db))) = (importing(), (state.selected_db)()) {

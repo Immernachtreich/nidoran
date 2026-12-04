@@ -120,7 +120,7 @@ pub fn append(entry: &LogEntry) -> Result<(), String> {
 }
 
 /// "2026-11-27 14:03:09" (UTC) for a Unix time.
-fn utc(at: u64) -> String {
+pub(crate) fn utc(at: u64) -> String {
     let (days, secs) = (at / 86_400, at % 86_400);
     // Civil-from-days, Howard Hinnant's algorithm.
     let z = days as i64 + 719_468;
