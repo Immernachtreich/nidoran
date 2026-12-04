@@ -66,15 +66,66 @@ pub struct Preset {
     pub id: &'static str,
     pub name: &'static str,
     pub light: bool,
+    /// Draws the app as a CRT terminal (phosphor.css, boot screen, ASCII banner), not just
+    /// recoloured.
+    pub phosphor: bool,
+    /// Shows the black-and-white logo (assets/logo-mono.svg).
+    pub mono_logo: bool,
     /// Every token in [`TOKENS`], in that order.
     pub colors: [&'static str; 17],
 }
 
-pub const PRESETS: [Preset; 5] = [
+pub const PRESETS: [Preset; 9] = [
+    Preset {
+        id: "phosphor",
+        name: "Phosphor amber",
+        light: false,
+        phosphor: true,
+        mono_logo: false,
+        colors: [
+            "#0a0702", "#0d0904", "#120c05", "#070502", "#3a2608", "#6b4510", "#ffb000", "#d08f14", "#86600f",
+            "#ffd25e", "#ffe7a3", "#5c3b06", "#ff9a3c", "#ff5f3a", "#ffc94a", "#ff8c2e", "#fff0c2",
+        ],
+    },
+    Preset {
+        id: "phosphor-green",
+        name: "Phosphor green",
+        light: false,
+        phosphor: true,
+        mono_logo: false,
+        colors: [
+            "#020a04", "#030d06", "#051308", "#010603", "#0f3a1b", "#1f6b35", "#33ff66", "#22c24d", "#178a37",
+            "#a6ffbd", "#dcffe5", "#0c4a20", "#7dffa0", "#ff5c5c", "#8dffb0", "#c6ff6b", "#e4ffeb",
+        ],
+    },
+    Preset {
+        id: "matte-terminal",
+        name: "Matte terminal",
+        light: false,
+        phosphor: true,
+        mono_logo: true,
+        colors: [
+            "#0a0a0a", "#0d0d0d", "#121212", "#070707", "#262626", "#3d3d3d", "#d9d6cf", "#8f8c86", "#5a5853",
+            "#f2efe8", "#ffffff", "#333333", "#b5b0a6", "#e86a5f", "#cfcac0", "#b8b2a6", "#eae6de",
+        ],
+    },
+    Preset {
+        id: "matte",
+        name: "Matte",
+        light: false,
+        phosphor: false,
+        mono_logo: true,
+        colors: [
+            "#0b0b0c", "#101011", "#151516", "#080809", "#232325", "#343437", "#e6e4e0", "#9a9893", "#64625e",
+            "#f4f2ee", "#d6d2ca", "#2c2c30", "#a8998a", "#e0706a", "#a9b8c8", "#c4b0c8", "#a8c4b4",
+        ],
+    },
     Preset {
         id: "nidoran",
-        name: "Nidoran",
+        name: "Nidoran classic",
         light: false,
+        phosphor: false,
+        mono_logo: false,
         colors: [
             "#0e141c", "#121a25", "#16202d", "#0c1118", "#233144", "#355070", "#eee7e4", "#a39aae", "#6c6a80",
             "#e56b6f", "#eaac8b", "#6d597a", "#b56576", "#f08487", "#8fb3d9", "#d7a8e0", "#8fd9c4",
@@ -84,6 +135,8 @@ pub const PRESETS: [Preset; 5] = [
         id: "midnight",
         name: "Midnight",
         light: false,
+        phosphor: false,
+        mono_logo: false,
         colors: [
             "#0d1117", "#11161d", "#161b22", "#0b0f14", "#232a33", "#30394a", "#e6edf3", "#9aa5b1", "#6b7480",
             "#4f8ff7", "#e3b341", "#5a4f9a", "#c06c9a", "#f47067", "#79c0ff", "#d2a8ff", "#7ee2c4",
@@ -93,6 +146,8 @@ pub const PRESETS: [Preset; 5] = [
         id: "forest",
         name: "Forest",
         light: false,
+        phosphor: false,
+        mono_logo: false,
         colors: [
             "#0f1512", "#131b17", "#18221d", "#0b100d", "#24322b", "#34493e", "#e6ede8", "#9fb0a6", "#6b7d72",
             "#5fbf8a", "#e0b872", "#4d6b5c", "#b07a8a", "#ef7b7b", "#8cc7e0", "#d4b0e0", "#a0e0b0",
@@ -102,6 +157,8 @@ pub const PRESETS: [Preset; 5] = [
         id: "ember",
         name: "Ember",
         light: false,
+        phosphor: false,
+        mono_logo: false,
         colors: [
             "#15110f", "#1b1613", "#221c18", "#100c0a", "#33291f", "#4a3a2c", "#f0e6dc", "#b3a493", "#7d6f61",
             "#f0883e", "#f2c46d", "#7a5c4a", "#c96b5a", "#f07a7a", "#8fb8d9", "#e0a8c8", "#9fd9b8",
@@ -111,6 +168,8 @@ pub const PRESETS: [Preset; 5] = [
         id: "daylight",
         name: "Daylight",
         light: true,
+        phosphor: false,
+        mono_logo: false,
         colors: [
             "#f6f7f9", "#eef0f4", "#ffffff", "#ffffff", "#d9dee6", "#b8c2d1", "#1d2430", "#5b6575", "#8a93a3",
             "#d9485f", "#b8621b", "#8e6bb8", "#a8436a", "#c4314b", "#2b6cb0", "#8a3fa0", "#1f8a70",
@@ -141,6 +200,16 @@ impl Prefs {
                 preset(&self.theme).colors[i].into()
             }
         }
+    }
+
+    /// Whether the theme draws the app as a CRT terminal.
+    pub fn phosphor(&self) -> bool {
+        preset(&self.theme).phosphor
+    }
+
+    /// Whether the theme shows the black-and-white logo.
+    pub fn mono_logo(&self) -> bool {
+        preset(&self.theme).mono_logo
     }
 
     pub fn text_size(&self) -> u32 {
@@ -322,6 +391,14 @@ mod tests {
         for p in PRESETS {
             assert!(p.colors.iter().all(|c| is_hex_color(c)), "{}", p.id);
         }
+    }
+
+    #[test]
+    fn phosphor_is_the_default_and_classic_stays() {
+        assert!(Prefs::default().phosphor());
+        assert!(!Prefs { theme: "nidoran".into(), ..Default::default() }.phosphor());
+        let css = Prefs::default().css();
+        assert!(css.contains("--text: #ffb000;") && css.contains("color-scheme: dark"));
     }
 
     #[test]

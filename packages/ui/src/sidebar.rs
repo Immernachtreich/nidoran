@@ -205,7 +205,7 @@ pub fn Sidebar() -> Element {
                 div { class: "brand", onmousedown: move |_| drag_window(),
                     img {
                         class: "brand-logo",
-                        src: crate::app::LOGO,
+                        src: crate::app::logo(&state.data.read().prefs),
                         alt: "Nidoran",
                         title: "Nidoran",
                         draggable: false,

@@ -1,0 +1,697 @@
+/* Phosphor: the app as a late-80s CRT terminal. Loaded after app.css (and the theme's
+   colour tokens) only while a phosphor theme is picked (Prefs::phosphor), so every rule
+   here can assume it. Colours still come from the tokens, so amber and green both work.
+
+   Performance: WebKitGTK here often paints on the CPU (DMA-BUF is off for NVIDIA), so
+   nothing may animate forever over large areas, and no blur (text-shadow, blurred
+   box-shadow, filter) may sit on things that repaint often, like grid text. Glow is only
+   on a few headings. Measured while scrolling a grid (the scrollbars, the overlay and
+   dotted cell borders were the costly ones; see their notes). */
+
+:root {
+  --scanlines: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='3'%3E%3Crect width='1' height='1' fill='black' fill-opacity='0.28'/%3E%3C/svg%3E");
+  --font: "JetBrains Mono", ui-monospace, "DejaVu Sans Mono", monospace;
+  --mono: var(--font);
+  --crt: "VT323", var(--font);
+  --radius: 0;
+  --on-accent: var(--bg);
+  --glow: color-mix(in srgb, var(--text) 55%, transparent);
+  --glow-soft: color-mix(in srgb, var(--text) 18%, transparent);
+  --selected: color-mix(in srgb, var(--text) 16%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --series-1: var(--text);
+  --series-2: var(--peach);
+  --series-3: var(--rose);
+  --series-4: var(--muted);
+  --series-5: var(--sx-num);
+  --series-6: var(--faint);
+}
+
+/* Square everything: a character grid has no rounded corners. */
+*,
+*::before,
+*::after {
+  border-radius: 0 !important;
+}
+
+html,
+body {
+  font-family: var(--font);
+  font-size: 12.5px;
+  font-feature-settings: "calt" 0; /* no ligatures: every glyph its own cell */
+  background: var(--bg);
+}
+#main {
+  animation: crt-power 0.4s ease-out;
+}
+/* The phosphor bloom, only on a few short headings (see the note at the top). */
+.section-label,
+.modal-title,
+.page-head h1,
+.welcome h1,
+.tb-name,
+.banner-sub {
+  text-shadow: 0 0 6px var(--glow-soft);
+}
+.spin {
+  animation: spin 0.8s steps(8) infinite;
+}
+
+::selection {
+  background: var(--text);
+  color: var(--bg);
+  text-shadow: none;
+}
+
+/* Scrollbars stay native: custom ::-webkit-scrollbar styles turn off WebKitGTK's
+   accelerated overlay scrollbars and cost about 20 fps when scrolling a grid. */
+
+/* ── Screen effects ─────────────────────────────────────────────────────────── */
+
+@keyframes blink {
+  50% { opacity: 0; }
+}
+/* Switching on: a bright line opens into the picture. */
+@keyframes crt-power {
+  0% { transform: scale(1, 0.004); }
+  45% { transform: scale(1, 0.004); }
+  100% { transform: none; }
+}
+/* Smaller version for tabs and dialogs appearing. */
+@keyframes crt-in {
+  0% { opacity: 0; transform: scaleY(0.02); }
+  100% { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #main,
+  .modal,
+  .menu,
+  .palette,
+  .banner,
+  .welcome h1::after {
+    animation: none !important;
+  }
+}
+
+/* ── Boot screen ────────────────────────────────────────────────────────────── */
+
+.boot {
+  position: fixed;
+  inset: 0;
+  z-index: 8000;
+  display: flex;
+  align-items: flex-start;
+  padding: 8vh 7vw;
+  background: var(--bg);
+  font-family: var(--crt);
+  font-size: 22px;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  animation: boot-out 0.35s 2.3s ease-in forwards;
+}
+.boot-line {
+  opacity: 0;
+  white-space: pre;
+  animation: boot-line 0.01s calc(0.15s + var(--i) * 0.32s) forwards;
+}
+.boot-line:last-of-type {
+  color: var(--accent);
+}
+.boot-caret {
+  animation: blink 0.5s steps(1) infinite;
+}
+@keyframes boot-line {
+  to { opacity: 1; }
+}
+@keyframes boot-out {
+  0% { opacity: 1; transform: none; }
+  60% { opacity: 1; transform: scale(1, 0.01); }
+  100% { opacity: 0; transform: scale(0, 0.01); visibility: hidden; pointer-events: none; }
+}
+
+/* ── Title bar: a status line ───────────────────────────────────────────────── */
+
+.titlebar {
+  height: 26px;
+  background: var(--bg);
+  border-bottom: 3px double var(--navy);
+}
+.titlebar-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  font-family: var(--crt);
+  font-size: 18px;
+  line-height: 1;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+.tb-name {
+  color: var(--text);
+}
+.tb-name::before {
+  content: "▓▒░ ";
+  color: var(--faint);
+}
+.tb-ver {
+  color: var(--faint);
+}
+.tb-rule {
+  flex: 1;
+  height: 0;
+  border-top: 1px dashed var(--border);
+}
+.tb-links::before {
+  content: "○ ";
+}
+.tb-links.on {
+  color: var(--text);
+}
+.tb-links.on::before {
+  content: "● ";
+}
+.tb-ok {
+  margin-right: 10px;
+  padding: 0 6px;
+  background: var(--text);
+  color: var(--bg);
+  text-shadow: none;
+}
+.window-btn {
+  width: 22px;
+  height: 18px;
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.window-btn:hover {
+  background: var(--text);
+  color: var(--bg);
+}
+
+/* ── Panels and headings ────────────────────────────────────────────────────── */
+
+.sidebar {
+  background: var(--panel);
+  border-right: 3px double var(--navy);
+}
+.resizer {
+  background: transparent;
+}
+.pane + .pane,
+.pane-divider {
+  border-top: 0;
+  background: none;
+  height: 3px;
+  border-top: 3px double var(--border);
+}
+.pane-divider:hover,
+.splitting .pane-divider {
+  border-top-color: var(--text);
+}
+.section-label {
+  font-family: var(--crt);
+  font-size: 17px;
+  line-height: 1;
+  letter-spacing: 0.12em;
+  color: var(--muted);
+  font-weight: 400;
+}
+.section-label::before {
+  content: "» ";
+  color: var(--faint);
+}
+.pane-head:hover .section-label {
+  color: var(--text);
+}
+.modal-title,
+.page-head h1,
+.welcome h1 {
+  font-family: var(--crt);
+  font-size: 22px;
+  font-weight: 400;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.modal-title::before {
+  content: "■ ";
+  color: var(--accent);
+}
+.sidebar-foot::before {
+  content: "VER ";
+}
+/* Tinted to the phosphor colour; the matte themes' logo is already black and white
+   (Prefs::mono_logo), and the src tells them apart. */
+.brand-logo:not([src*="logo-mono"]) {
+  filter: grayscale(1) sepia(1) saturate(3) hue-rotate(-12deg) brightness(1.05);
+}
+.engine-logo {
+  fill: var(--muted);
+}
+.engine-logo path {
+  fill: var(--muted);
+}
+
+/* Cards and dialogs: double rules, like box-drawing ═ ║. */
+.card,
+.modal,
+.palette,
+.menu {
+  background: var(--card);
+  border: 3px double var(--navy);
+  box-shadow: 6px 6px 0 rgba(0, 0, 0, 0.6);
+}
+.modal,
+.palette {
+  animation: crt-in 0.18s ease-out;
+  transform-origin: center;
+}
+/* .modal and .palette are centred with a translate, which the animation would drop. */
+@keyframes crt-in-centred {
+  0% { opacity: 0; transform: translateX(-50%) scaleY(0.02); }
+  100% { opacity: 1; transform: translateX(-50%); }
+}
+.modal,
+.palette {
+  animation-name: crt-in-centred;
+}
+.menu {
+  animation: crt-in 0.12s ease-out;
+  transform-origin: top;
+}
+.modal-backdrop {
+  background: rgba(0, 0, 0, 0.7);
+}
+
+/* ── Controls ───────────────────────────────────────────────────────────────── */
+
+.btn {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--navy);
+  background: transparent;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-size: 11.5px;
+  transition: none;
+}
+.btn::before {
+  content: "[";
+  color: var(--faint);
+}
+.btn::after {
+  content: "]";
+  color: var(--faint);
+}
+.btn:hover:not(:disabled),
+.btn:focus-visible {
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--bg);
+  text-shadow: none;
+  outline: none;
+}
+.btn:hover:not(:disabled)::before,
+.btn:hover:not(:disabled)::after {
+  color: var(--bg);
+}
+.btn:active:not(:disabled) {
+  transform: translate(1px, 1px);
+}
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+  text-shadow: none;
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.btn-primary::before,
+.btn-primary::after {
+  color: color-mix(in srgb, var(--bg) 60%, transparent);
+}
+.btn-danger {
+  border-color: var(--err);
+  color: var(--err);
+}
+.btn-danger:hover:not(:disabled) {
+  background: var(--err);
+  border-color: var(--err);
+}
+.btn:disabled {
+  opacity: 0.4;
+  border-style: dashed;
+}
+
+.icon-btn {
+  color: var(--muted);
+}
+.icon-btn:hover,
+.icon-btn.on {
+  background: var(--text);
+  color: var(--bg);
+}
+.icon-btn:hover svg,
+.icon-btn.on svg {
+  filter: none;
+}
+
+input,
+select,
+textarea {
+  font-family: var(--font);
+  background: var(--input);
+  border: 1px solid var(--border);
+  caret-color: var(--text);
+  transition: none;
+}
+input:focus,
+select:focus {
+  border-color: var(--text);
+  box-shadow: 0 0 0 1px var(--text);
+}
+input::placeholder {
+  color: var(--faint);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.check input,
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: var(--text);
+}
+
+.alert {
+  border: 1px solid currentColor;
+  background: transparent;
+}
+.alert.err::before {
+  content: "ERR!";
+  padding: 0 4px;
+  background: var(--err);
+  color: var(--bg);
+  text-shadow: none;
+  font-weight: 700;
+}
+.alert.err svg {
+  display: none;
+}
+.pill {
+  background: transparent;
+  border: 1px solid currentColor;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.dot {
+  width: 7px;
+  height: 7px;
+}
+.dot.on {
+  background: var(--text);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 40%, transparent);
+}
+
+/* Menus and lists: highlighted entries are inverse video. */
+.menu-item:hover,
+.menu-item:focus-visible,
+.palette-item:hover,
+.palette-item.on,
+.palette-item.active,
+.palette-item[aria-selected="true"],
+.ac-item.on,
+.ac-item:hover {
+  background: var(--text);
+  color: var(--bg);
+  text-shadow: none;
+}
+.menu-item:hover svg,
+.menu-item:focus-visible svg,
+.palette-item:hover svg,
+.palette-item.on svg,
+.palette-item.active svg {
+  color: var(--bg);
+  filter: none;
+}
+.menu-item:hover *,
+.palette-item:hover *,
+.palette-item.on *,
+.palette-item.active * {
+  color: var(--bg) !important;
+}
+.menu-sep {
+  height: 0;
+  background: none;
+  border-top: 1px dashed var(--border);
+}
+
+.conn-item,
+.tree-item {
+  transition: none;
+}
+.conn-item:hover:not(:disabled),
+.tree-item:hover {
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+}
+.conn-item.selected,
+.tree-item.selected {
+  background: var(--text);
+  color: var(--bg);
+  text-shadow: none;
+}
+.conn-item.selected *,
+.tree-item.selected * {
+  color: var(--bg) !important;
+  fill: var(--bg);
+}
+.conn-item.selected .engine-logo path {
+  fill: var(--bg);
+}
+.conn-item.selected::before,
+.tree-item.selected::before {
+  content: "▶";
+  margin-right: -2px;
+  font-size: 9px;
+}
+
+/* ── Tabs ───────────────────────────────────────────────────────────────────── */
+
+.tab-strip {
+  background: var(--bg);
+  border-bottom: 3px double var(--navy);
+}
+.tab {
+  height: 28px;
+  border-right: 1px solid var(--border);
+  color: var(--faint);
+  text-transform: none;
+}
+.tab:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+.tab.active {
+  background: var(--text);
+  color: var(--bg);
+  box-shadow: none;
+  text-shadow: none;
+}
+.tab.active * {
+  color: var(--bg) !important;
+}
+.tab.active .icon-btn:hover {
+  background: var(--bg);
+  color: var(--text) !important;
+}
+.tab.active .icon-btn:hover * {
+  color: var(--text) !important;
+}
+
+/* ── Grids: a printed listing ───────────────────────────────────────────────── */
+
+.grid {
+  font-size: 12px;
+}
+.grid th,
+.grid td {
+  /* Solid, not dotted: dotted borders on every cell slow scrolling noticeably. */
+  border-right: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  padding: 4px 10px;
+}
+.grid th {
+  background: var(--card);
+  border-bottom: 3px double var(--navy);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-weight: 600;
+}
+.col-type {
+  text-transform: lowercase;
+  letter-spacing: 0;
+}
+.grid .rownum {
+  background: var(--panel);
+  color: var(--faint);
+  border-right: 1px solid var(--navy);
+}
+.grid tbody tr:hover td {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+.grid tbody tr[data-selected] td,
+.grid tbody tr.selected td,
+.grid tbody tr.on td {
+  background: color-mix(in srgb, var(--text) 22%, transparent);
+}
+.grid td[data-sel] {
+  background: color-mix(in srgb, var(--text) 26%, transparent) !important;
+  outline: 1px solid var(--text);
+  outline-offset: -1px;
+}
+.grid td.null {
+  font-style: normal;
+  color: var(--faint);
+  letter-spacing: 0.08em;
+}
+.grid td:focus,
+.grid td:focus-visible {
+  outline: 1px solid var(--text);
+  outline-offset: -1px;
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--text) 25%, transparent);
+}
+.sel-stats {
+  border: 1px solid var(--text);
+  background: var(--bg);
+  text-transform: uppercase;
+}
+
+/* ── SQL editor ─────────────────────────────────────────────────────────────── */
+
+.sql-highlight,
+.sql-input {
+  font-family: var(--font);
+}
+.sql-input {
+  caret-color: var(--text);
+}
+.sql-input::selection {
+  background: color-mix(in srgb, var(--text) 35%, transparent);
+  color: transparent;
+}
+.sx-kw {
+  color: var(--text);
+  font-weight: 700;
+}
+.sx-cmt {
+  font-style: normal;
+  color: var(--faint);
+}
+.sql-gutter {
+  color: var(--faint);
+  border-right: 1px dotted var(--border);
+}
+
+/* ── Welcome screen ─────────────────────────────────────────────────────────── */
+
+.welcome {
+  margin-top: 9vh;
+}
+.banner {
+  margin: 0;
+  font-family: var(--font);
+  font-size: 11px;
+  line-height: 1.05;
+  letter-spacing: 0;
+  color: var(--text);
+  white-space: pre;
+  text-shadow: 0 0 6px var(--glow-soft);
+  animation: banner-on 1.2s steps(12) both;
+}
+@keyframes banner-on {
+  from { clip-path: inset(0 0 100% 0); }
+  to { clip-path: inset(0 0 0 0); }
+}
+.banner-sub {
+  margin: 4px 0 18px;
+  font-family: var(--crt);
+  font-size: 18px;
+  line-height: 1;
+  letter-spacing: 0.3em;
+  color: var(--muted);
+}
+.welcome h1::after {
+  content: "█";
+  margin-left: 4px;
+  animation: blink 1s steps(1) infinite;
+}
+.welcome p.muted::before {
+  content: "> ";
+  color: var(--text);
+}
+@media (max-width: 640px) {
+  .banner {
+    font-size: 5.5px;
+  }
+  .boot {
+    font-size: 16px;
+  }
+}
+
+/* ── Misc ───────────────────────────────────────────────────────────────────── */
+
+kbd {
+  border: 1px solid var(--border);
+  background: transparent;
+  box-shadow: none;
+  font-family: var(--font);
+}
+.mobile-bar {
+  border-bottom: 3px double var(--navy);
+}
+
+/* Native selects draw a grey GTK widget; draw our own with a ▼ instead. */
+select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 24px;
+  background:
+    linear-gradient(45deg, transparent 50%, var(--text) 50%) right 12px top 50% / 5px 5px no-repeat,
+    linear-gradient(-45deg, transparent 50%, var(--text) 50%) right 7px top 50% / 5px 5px no-repeat,
+    var(--input);
+}
+select option {
+  background: var(--card);
+  color: var(--text);
+}
+
+/* Segmented choices and form tabs: the picked one in inverse video. */
+.seg.active,
+.form-tab.active,
+.form-tab.on {
+  background: var(--text);
+  color: var(--bg);
+  text-shadow: none;
+  box-shadow: none;
+}
+.seg.active svg,
+.form-tab.active svg {
+  filter: none;
+}
+.seg:hover:not(.active) {
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+}
+
+/* Scanlines: a 1×3 image tile over the background of the parts that rarely repaint.
+   Last in the file, so no `background:` above resets it. Not a full-window overlay:
+   blending one over a scrolling grid cost ~10 fps. */
+.titlebar,
+.sidebar,
+.tab-strip,
+.main:not(.flush),
+.modal,
+.palette,
+.boot {
+  background-image: var(--scanlines);
+}

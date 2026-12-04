@@ -28,7 +28,20 @@ use crate::{
 const APP_CSS: Asset = asset!("/assets/styling/app.css");
 /// The Nidoran logo (same art as the app icon, `icons/icon.svg`).
 pub(crate) const LOGO: Asset = asset!("/assets/logo.svg");
+const LOGO_MONO: Asset = asset!("/assets/logo-mono.svg");
+
+/// The logo for the current theme: black and white for the matte ones.
+pub(crate) fn logo(prefs: &crate::prefs::Prefs) -> Asset {
+    if prefs.mono_logo() { LOGO_MONO } else { LOGO }
+}
 const INTER_FONT: Asset = asset!("/assets/fonts/inter-latin-wght.woff2");
+const MONO_FONT: Asset = asset!("/assets/fonts/jetbrains-mono-latin-wght.woff2");
+const CRT_FONT: Asset = asset!("/assets/fonts/vt323-latin.woff2");
+/// The CRT terminal look, on top of app.css, for the phosphor themes (`Prefs::phosphor`).
+/// Inlined in a `<style>` so switching themes adds and removes it.
+const PHOSPHOR_CSS: &str = include_str!("../assets/styling/phosphor.css");
+/// Welcome screen banner in the phosphor themes.
+const BANNER: &str = include_str!("../assets/banner.txt");
 
 /// An open connection. Stays open until Disconnect or the app exits.
 #[derive(Clone)]
@@ -650,6 +663,9 @@ fn TitleBar() -> Element {
         // Tracked here: maximizing through the window manager isn't seen until the next click.
         let mut maximized = use_signal(|| window().is_maximized());
         let mut last_press = use_signal(|| None::<std::time::Instant>);
+        let state = use_context::<AppState>();
+        let phosphor = state.data.read().prefs.phosphor();
+        let links = state.sessions.read().len();
         let mut toggle = move || {
             let next = !window().is_maximized();
             window().set_maximized(next);
@@ -674,7 +690,22 @@ fn TitleBar() -> Element {
                         window().drag();
                     }
                 },
-                span { class: "titlebar-title", "Nidoran" }
+                if phosphor {
+                    span { class: "titlebar-title",
+                        span { class: "tb-name", "NIDORAN" }
+                        span { class: "tb-ver", "v{env!(\"CARGO_PKG_VERSION\")}" }
+                        span { class: "tb-rule" }
+                        span { class: if links > 0 { "tb-links on" } else { "tb-links" },
+                            "{links} LINK"
+                            if links != 1 {
+                                "S"
+                            }
+                        }
+                        span { class: "tb-ok", "SYS OK" }
+                    }
+                } else {
+                    span { class: "titlebar-title", "Nidoran" }
+                }
                 div {
                     class: "window-controls",
                     onmousedown: move |e| e.stop_propagation(),
@@ -770,6 +801,7 @@ pub fn App() -> Element {
     #[cfg(feature = "desktop")]
     crate::winstate::use_window_state();
     let theme_css = state.data.read().prefs.css();
+    let phosphor = state.data.read().prefs.phosphor();
     let show_table = !(state.form_open)() && state.active_tab.read().is_some();
     let focused = state.focused.read().filter(|id| state.sessions.read().contains_key(id));
 
@@ -909,9 +941,15 @@ pub fn App() -> Element {
         // Declared here, not in app.css, because only rsx can resolve the bundled asset path.
         document::Style {
             "@font-face {{ font-family: 'Inter'; src: url('{INTER_FONT}') format('woff2'); font-weight: 100 900; font-display: swap; }}"
+            "@font-face {{ font-family: 'JetBrains Mono'; src: url('{MONO_FONT}') format('woff2'); font-weight: 100 800; font-display: swap; }}"
+            "@font-face {{ font-family: 'VT323'; src: url('{CRT_FONT}') format('woff2'); font-display: swap; }}"
         }
         // The user's theme; comes after app.css so its `:root` wins.
         style { {theme_css} }
+        if phosphor {
+            style { {PHOSPHOR_CSS} }
+            BootScreen {}
+        }
         TitleBar {}
         div {
             class: shell_class,
@@ -1741,7 +1779,12 @@ fn Welcome() -> Element {
     let state = use_context::<AppState>();
     rsx! {
         div { class: "page welcome",
-            img { class: "brand-logo big", src: LOGO, alt: "Nidoran" }
+            if state.data.read().prefs.phosphor() {
+                pre { class: "banner", "aria-label": "Nidoran", "{BANNER}" }
+                p { class: "banner-sub", "DATABASE TERMINAL · POSTGRES · MYSQL · SQLITE" }
+            } else {
+                img { class: "brand-logo big", src: logo(&state.data.read().prefs), alt: "Nidoran" }
+            }
             h1 { "No connection selected" }
             p { class: "muted",
                 "Click a saved connection in the sidebar to open it, or add a new one."
@@ -1751,6 +1794,42 @@ fn Welcome() -> Element {
                 onclick: move |_| state.new_connection(None),
                 Icon { icon: LdPlus }
                 "New connection"
+            }
+        }
+    }
+}
+
+/// The phosphor themes' start-up: a few seconds of POST lines that fade out (CSS only; a
+/// click skips it). Mounted with the theme, so picking it again replays the boot.
+#[component]
+fn BootScreen() -> Element {
+    let mut skipped = use_signal(|| false);
+    // Gone from the page once faded, so its blinking caret stops repainting.
+    use_future(move || async move {
+        tokio::time::sleep(std::time::Duration::from_millis(2800)).await;
+        skipped.set(true);
+    });
+    let lines = [
+        format!("NIDORAN BIOS v{}  (C) NIDORAN SYSTEMS", env!("CARGO_PKG_VERSION")),
+        "MEMORY TEST ............ 640K OK".to_string(),
+        "LOADING DRIVERS: POSTGRES  MYSQL  SQLITE ........ OK".to_string(),
+        "SSH TUNNEL MODULE ...... OK".to_string(),
+        "MOUNTING QUERY ENGINE .. OK".to_string(),
+        "READY.".to_string(),
+    ];
+    if skipped() {
+        return rsx! {};
+    }
+    rsx! {
+        div {
+            class: "boot",
+            "aria-hidden": "true",
+            onclick: move |_| skipped.set(true),
+            div { class: "boot-lines",
+                for (i, line) in lines.into_iter().enumerate() {
+                    div { key: "{i}", class: "boot-line", style: "--i: {i}", "{line}" }
+                }
+                span { class: "boot-caret", "█" }
             }
         }
     }
