@@ -5,7 +5,7 @@ name = "nidoran"
 identifier = "dev.immernachtreich.nidoran"
 publisher = "Immernachtreich"
 category = "DeveloperTool"
-short_description = "Database viewer for Postgres, MySQL and SQLite"
+short_description = "Database viewer for Postgres, MySQL, SQLite, Redis and MongoDB"
 icon = ["../../icons/32.png", "../../icons/128.png", "../../icons/256.png", "../../icons/512.png", "../../icons/icon.ico"]
 
 # The NSIS installer otherwise embeds the ~170 MB WebView2 offline installer. Windows 10/11
