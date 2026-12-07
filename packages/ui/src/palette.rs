@@ -5,7 +5,7 @@
 use dioxus::prelude::*;
 use dioxus_free_icons::{icons::ld_icons::LdSearch, Icon};
 
-use crate::{app::AppState, store::Tool};
+use crate::{app::AppState, db::Engine, store::Tool};
 
 /// What a palette entry does.
 #[derive(Clone, Copy, PartialEq)]
@@ -67,13 +67,22 @@ fn commands(state: AppState) -> Vec<Command> {
     let form_open = *state.form_open.read();
     let query_db = state.selected_db.read().clone().filter(|(conn, _)| sessions.contains_key(conn));
     let tab_open = active.is_some() && !form_open;
+    // Engine of the selected database's connection.
+    let engine = query_db.as_ref().and_then(|(conn, _)| sessions.get(conn)).map(|s| s.config.engine);
+    let not_sql = engine.is_some_and(|e| !e.is_sql());
+    let db_hint = query_db.as_ref().map_or("", |(_, db)| db.as_str());
     // The tab Ctrl+Shift+T would reopen.
     let reopen_hint = state.data.read().closed_tabs.first().map_or(String::new(), |t| format!("Ctrl+Shift+T · {}", t.table.display));
 
     let mut list = vec![
         Command::new("New connection", "", Action::NewConnection),
-        Command::new("New SQL query", query_db.as_ref().map_or("", |(_, db)| db.as_str()), Action::NewQuery)
-            .unless(query_db.is_none(), "Pick a database first"),
+        Command::new("New SQL query", db_hint, Action::NewQuery)
+            .unless(query_db.is_none(), "Pick a database first")
+            .unless(not_sql, "Not for Redis or MongoDB"),
+        Command::new("Redis console", db_hint, Action::OpenTool(Tool::RedisConsole))
+            .unless(engine != Some(Engine::Redis), "Pick a Redis database first"),
+        Command::new("MongoDB query", db_hint, Action::OpenTool(Tool::MongoQuery))
+            .unless(engine != Some(Engine::Mongo), "Pick a MongoDB database first"),
         Command::new("Reopen closed tab", &reopen_hint, Action::ReopenTab).unless(reopen_hint.is_empty(), "No closed tabs"),
         Command::new("Close tab", "Ctrl+W", Action::CloseTab).unless(!tab_open, "No tab open"),
         Command::new("Next tab", "", Action::NextTab).unless(tabs.len() < 2, "Fewer than two tabs"),
@@ -90,8 +99,9 @@ fn commands(state: AppState) -> Vec<Command> {
     ];
     for tool in [Tool::Activity, Tool::Search, Tool::DataCompare, Tool::Health] {
         list.push(
-            Command::new(tool.title(), query_db.as_ref().map_or("", |(_, db)| db.as_str()), Action::OpenTool(tool))
-                .unless(query_db.is_none(), "Pick a database first"),
+            Command::new(tool.title(), db_hint, Action::OpenTool(tool))
+                .unless(query_db.is_none(), "Pick a database first")
+                .unless(not_sql, "Not for Redis or MongoDB"),
         );
     }
     for tab in tabs.iter().filter(|t| Some(t.id) != active || form_open) {

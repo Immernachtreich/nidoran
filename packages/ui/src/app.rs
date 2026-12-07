@@ -51,11 +51,44 @@ const BANNER: &str = include_str!("../assets/banner.txt");
 #[derive(Clone)]
 pub(crate) struct Session {
     pub config: ConnConfig,
-    pub pool: Pool,
+    pub backend: Backend,
     pub version: String,
     /// The SSH tunnel the pool connects through; forwarding stops when the last clone goes.
     #[allow(dead_code)]
     pub tunnel: Option<std::sync::Arc<crate::ssh::Tunnel>>,
+}
+
+/// What a session talks to: a SQL pool, or a Redis or MongoDB client.
+#[derive(Clone)]
+pub(crate) enum Backend {
+    Sql(Pool),
+    Redis(Box<crate::rediskv::Redis>),
+    Mongo(crate::mongo::Mongo),
+}
+
+impl Session {
+    /// The SQL pool; None for Redis and MongoDB, which every SQL view treats as
+    /// "not connected".
+    pub fn sql(&self) -> Option<Pool> {
+        match &self.backend {
+            Backend::Sql(p) => Some(p.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn redis(&self) -> Option<crate::rediskv::Redis> {
+        match &self.backend {
+            Backend::Redis(r) => Some((**r).clone()),
+            _ => None,
+        }
+    }
+
+    pub fn mongo(&self) -> Option<crate::mongo::Mongo> {
+        match &self.backend {
+            Backend::Mongo(m) => Some(m.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// App-wide state, shared through context.
@@ -198,13 +231,17 @@ impl AppState {
             return Ok(());
         }
         self.connect_errors.write().remove(&id);
-        let result = db::connect(&config).await;
+        let result = match config.engine {
+            Engine::Redis => crate::rediskv::connect(&config).await.map(|(r, v, t)| (Backend::Redis(Box::new(r)), v, t)),
+            Engine::Mongo => crate::mongo::connect(&config).await.map(|(m, v, t)| (Backend::Mongo(m), v, t)),
+            _ => db::connect(&config).await.map(|(p, v, t)| (Backend::Sql(p), v, t)),
+        };
         self.connecting.write().remove(&id);
         match result {
-            Ok((pool, version, tunnel)) => {
+            Ok((backend, version, tunnel)) => {
                 let db = config.default_database();
                 let tunnel = tunnel.map(std::sync::Arc::new);
-                self.sessions.write().insert(id, Session { config, pool, version, tunnel });
+                self.sessions.write().insert(id, Session { config, backend, version, tunnel });
                 self.focused.set(Some(id));
                 if let Some(db) = db {
                     self.selected_db.set(Some((id, db)));
@@ -245,8 +282,8 @@ impl AppState {
 
     /// Open a tool tab for `database` on `conn`; server activity is one per connection.
     pub fn open_tool(mut self, conn: u64, database: String, tool: Tool) {
-        // One activity tab per connection, one health tab per database.
-        if matches!(tool, Tool::Activity | Tool::Health) {
+        // One activity tab per connection, one health tab or Redis console per database.
+        if matches!(tool, Tool::Activity | Tool::Health | Tool::RedisConsole) {
             let open = self
                 .tabs
                 .peek()
@@ -263,6 +300,24 @@ impl AppState {
         let table = TableRef { display: tool.title().into(), database, schema: None, name: String::new() };
         let tab = Tab { id, conn, table, query: None, structure: false, json: None, saved: None, filter: Vec::new(), compare: false, tool: Some(tool) };
         self.tabs.write().push(tab);
+        self.active_tab.set(Some(id));
+        self.form_open.set(false);
+    }
+
+    /// Show a Redis key or MongoDB collection (`name`) in its tab, opening one if needed.
+    pub fn open_object(mut self, conn: u64, database: String, name: String, tool: Tool) {
+        let open = self
+            .tabs
+            .peek()
+            .iter()
+            .find(|t| t.conn == conn && t.tool == Some(tool) && t.table.database == database && t.table.name == name)
+            .map(|t| t.id);
+        let id = open.unwrap_or_else(|| {
+            let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
+            let table = TableRef { display: name.clone(), database, schema: None, name };
+            self.tabs.write().push(Tab { id, conn, table, query: None, structure: false, json: None, saved: None, filter: Vec::new(), compare: false, tool: Some(tool) });
+            id
+        });
         self.active_tab.set(Some(id));
         self.form_open.set(false);
     }
@@ -439,6 +494,7 @@ impl AppState {
             ClosedKind::Table => self.open_filtered(conn, table, filter),
             ClosedKind::Structure => self.open_tab(conn, table, true),
             ClosedKind::Compare => self.open_compare(conn, table.database),
+            ClosedKind::Tool(tool) if tool.is_object() => self.open_object(conn, table.database, table.name, tool),
             ClosedKind::Tool(tool) => self.open_tool(conn, table.database, tool),
             ClosedKind::Query => {
                 // A saved query that's open already: just switch to it.
@@ -523,7 +579,10 @@ impl AppState {
         if *self.focused.peek() == Some(id) {
             self.focused.set(None);
         }
-        spawn(async move { session.pool.close().await });
+        // Redis and MongoDB clients close when the last handle drops.
+        if let Some(pool) = session.sql() {
+            spawn(async move { pool.close().await });
+        }
     }
 }
 
@@ -1080,6 +1139,42 @@ pub fn App() -> Element {
                                         visible: (state.active_tab)() == Some(tab.id),
                                     }
                                 },
+                                Tool::RedisKey => rsx! {
+                                    crate::redisview::RedisKeyView {
+                                        key: "{tab.id}",
+                                        id: tab.id,
+                                        conn: tab.conn,
+                                        db: tab.table.database,
+                                        name: tab.table.name,
+                                        visible: (state.active_tab)() == Some(tab.id),
+                                    }
+                                },
+                                Tool::RedisConsole => rsx! {
+                                    crate::redisview::RedisConsole {
+                                        key: "{tab.id}",
+                                        conn: tab.conn,
+                                        db: tab.table.database,
+                                        visible: (state.active_tab)() == Some(tab.id),
+                                    }
+                                },
+                                Tool::MongoCollection => rsx! {
+                                    crate::mongoview::MongoCollectionView {
+                                        key: "{tab.id}",
+                                        id: tab.id,
+                                        conn: tab.conn,
+                                        db: tab.table.database,
+                                        coll: tab.table.name,
+                                        visible: (state.active_tab)() == Some(tab.id),
+                                    }
+                                },
+                                Tool::MongoQuery => rsx! {
+                                    crate::mongoview::MongoQueryView {
+                                        key: "{tab.id}",
+                                        conn: tab.conn,
+                                        db: tab.table.database,
+                                        visible: (state.active_tab)() == Some(tab.id),
+                                    }
+                                },
                             }
                         } else if tab.compare {
                             CompareView {
@@ -1363,7 +1458,7 @@ fn ConnectionForm() -> Element {
     let projects = data.read().projects.clone();
     let url_hint = match Engine::from_url(&draft.read().url) {
         Some(e) => format!("Detected {}", e.label()),
-        None => "Supports postgres://, mysql:// and sqlite: URLs".to_string(),
+        None => "Supports postgres://, mysql://, sqlite:, redis://, rediss://, mongodb:// and mongodb+srv:// URLs".to_string(),
     };
 
     let test = move |_| async move {
@@ -1575,8 +1670,18 @@ fn ConnectionForm() -> Element {
                                 }
                             }
                             Field {
-                                label: "Database",
-                                placeholder: "Optional",
+                                label: match engine {
+                                    Engine::Redis => "Database number",
+                                    Engine::Mongo => "Database (also used to sign in)",
+                                    _ => "Database",
+                                }
+                                    .to_string(),
+                                placeholder: match engine {
+                                    Engine::Redis => "0",
+                                    Engine::Mongo => "Optional, e.g. admin",
+                                    _ => "Optional",
+                                }
+                                    .to_string(),
                                 value: draft.read().database.clone(),
                                 oninput: move |v| draft.write().database = v,
                             }
@@ -1764,7 +1869,15 @@ fn SessionView(id: u64) -> Element {
                         dd { class: "num", "{database}" }
                     }
                 }
-                p { class: "muted", "Pick a database in the sidebar, then a table to view its rows." }
+                p { class: "muted",
+                    match s.config.engine {
+                        Engine::Redis => "Pick a database in the sidebar, then a key to view its value.",
+                        Engine::Mongo => {
+                            "Pick a database in the sidebar, then a collection to view its documents."
+                        }
+                        _ => "Pick a database in the sidebar, then a table to view its rows.",
+                    }
+                }
                 div { class: "actions",
                     button {
                         class: "btn",
@@ -1864,6 +1977,10 @@ const POSTGRES_LOGO: &str = "M23.5594 14.7228a.5269.5269 0 0 0-.0563-.1191c-.139
 const MYSQL_LOGO: &str = "M117.688 98.242c-6.973-.191-12.297.461-16.852 2.379-1.293.547-3.355.559-3.566 2.18.711.746.82 1.859 1.387 2.777 1.086 1.754 2.922 4.113 4.559 5.352 1.789 1.348 3.633 2.793 5.551 3.961 3.414 2.082 7.223 3.27 10.504 5.352 1.938 1.23 3.859 2.777 5.75 4.164.934.684 1.563 1.75 2.773 2.18v-.195c-.637-.812-.801-1.93-1.387-2.777l-2.578-2.578c-2.52-3.344-5.719-6.281-9.117-8.719-2.711-1.949-8.781-4.578-9.91-7.73l-.199-.199c1.922-.219 4.172-.914 5.949-1.391 2.98-.797 5.645-.59 8.719-1.387l4.164-1.187v-.793c-1.555-1.594-2.664-3.707-4.359-5.152-4.441-3.781-9.285-7.555-14.273-10.703-2.766-1.746-6.184-2.883-9.117-4.363-.988-.496-2.719-.758-3.371-1.586-1.539-1.961-2.379-4.449-3.566-6.738-2.488-4.793-4.93-10.023-7.137-15.066-1.504-3.437-2.484-6.828-4.359-9.91-9-14.797-18.687-23.73-33.695-32.508-3.195-1.867-7.039-2.605-11.102-3.57l-6.543-.395c-1.332-.555-2.715-2.184-3.965-2.977C16.977 3.52 4.223-3.312.539 5.672-1.785 11.34 4.016 16.871 6.09 19.746c1.457 2.012 3.32 4.273 4.359 6.539.688 1.492.805 2.984 1.391 4.559 1.438 3.883 2.695 8.109 4.559 11.695.941 1.816 1.98 3.727 3.172 5.352.727.996 1.98 1.438 2.18 2.973-1.227 1.715-1.297 4.375-1.984 6.543-3.098 9.77-1.926 21.91 2.578 29.137 1.383 2.223 4.641 6.98 9.117 5.156 3.918-1.598 3.043-6.539 4.164-10.902.254-.988.098-1.715.594-2.379v.199l3.57 7.133c2.641 4.254 7.324 8.699 11.297 11.699 2.059 1.555 3.68 4.242 6.344 5.152v-.199h-.199c-.516-.805-1.324-1.137-1.98-1.781-1.551-1.523-3.277-3.414-4.559-5.156-3.613-4.902-6.805-10.27-9.711-15.855-1.391-2.668-2.598-5.609-3.77-8.324-.453-1.047-.445-2.633-1.387-3.172-1.281 1.988-3.172 3.598-4.164 5.945-1.582 3.754-1.789 8.336-2.375 13.082-.348.125-.195.039-.398.199-2.762-.668-3.73-3.508-4.758-5.949-2.594-6.164-3.078-16.09-.793-23.191.59-1.836 3.262-7.617 2.18-9.316-.516-1.691-2.219-2.672-3.172-3.965-1.18-1.598-2.355-3.703-3.172-5.551-2.125-4.805-3.113-10.203-5.352-15.062-1.07-2.324-2.875-4.676-4.359-6.738-1.645-2.289-3.484-3.977-4.758-6.742-.453-.984-1.066-2.559-.398-3.566.215-.684.516-.969 1.191-1.191 1.148-.887 4.352.297 5.547.793 3.18 1.32 5.832 2.578 8.527 4.363 1.289.855 2.598 2.512 4.16 2.973h1.785c2.789.641 5.914.195 8.523.988 4.609 1.402 8.738 3.582 12.488 5.949 11.422 7.215 20.766 17.48 27.156 29.734 1.027 1.973 1.473 3.852 2.379 5.945 1.824 4.219 4.125 8.559 5.941 12.688 1.816 4.113 3.582 8.27 6.148 11.695 1.348 1.801 6.551 2.766 8.918 3.766 1.66.699 4.379 1.43 5.949 2.379 3 1.809 5.906 3.965 8.723 5.945 1.402.992 5.73 3.168 5.945 4.957zm-88.605-75.52c-1.453-.027-2.48.156-3.566.395v.199h.195c.695 1.422 1.918 2.34 2.777 3.566l1.98 4.164.199-.195c1.227-.867 1.789-2.25 1.781-4.363-.492-.52-.562-1.164-.992-1.785-.562-.824-1.66-1.289-2.375-1.98zm0 0";
 const SQLITE_LOGO: &str = "M21.678.521c-1.032-.92-2.28-.55-3.513.544a8.71 8.71 0 0 0-.547.535c-2.109 2.237-4.066 6.38-4.674 9.544.237.48.422 1.093.544 1.561a13.044 13.044 0 0 1 .164.703s-.019-.071-.096-.296l-.05-.146a1.689 1.689 0 0 0-.033-.08c-.138-.32-.518-.995-.686-1.289-.143.423-.27.818-.376 1.176.484.884.778 2.4.778 2.4s-.025-.099-.147-.442c-.107-.303-.644-1.244-.772-1.464-.217.804-.304 1.346-.226 1.478.152.256.296.698.422 1.186.286 1.1.485 2.44.485 2.44l.017.224a22.41 22.41 0 0 0 .056 2.748c.095 1.146.273 2.13.5 2.657l.155-.084c-.334-1.038-.47-2.399-.41-3.967.09-2.398.642-5.29 1.661-8.304 1.723-4.55 4.113-8.201 6.3-9.945-1.993 1.8-4.692 7.63-5.5 9.788-.904 2.416-1.545 4.684-1.931 6.857.666-2.037 2.821-2.912 2.821-2.912s1.057-1.304 2.292-3.166c-.74.169-1.955.458-2.362.629-.6.251-.762.337-.762.337s1.945-1.184 3.613-1.72C21.695 7.9 24.195 2.767 21.678.521m-18.573.543A1.842 1.842 0 0 0 1.27 2.9v16.608a1.84 1.84 0 0 0 1.835 1.834h9.418a22.953 22.953 0 0 1-.052-2.707c-.006-.062-.011-.141-.016-.2a27.01 27.01 0 0 0-.473-2.378c-.121-.47-.275-.898-.369-1.057-.116-.197-.098-.31-.097-.432 0-.12.015-.245.037-.386a9.98 9.98 0 0 1 .234-1.045l.217-.028c-.017-.035-.014-.065-.031-.097l-.041-.381a32.8 32.8 0 0 1 .382-1.194l.2-.019c-.008-.016-.01-.038-.018-.053l-.043-.316c.63-3.28 2.587-7.443 4.8-9.791.066-.069.133-.128.198-.194Z";
 
+/// Redis and MongoDB marks from Simple Icons (CC0).
+const REDIS_LOGO: &str = "M22.71 13.145c-1.66 2.092-3.452 4.483-7.038 4.483-3.203 0-4.397-2.825-4.48-5.12.701 1.484 2.073 2.685 4.214 2.63 4.117-.133 6.94-3.852 6.94-7.239 0-4.05-3.022-6.972-8.268-6.972-3.752 0-8.4 1.428-11.455 3.685C2.59 6.937 3.885 9.958 4.35 9.626c2.648-1.904 4.748-3.13 6.784-3.744C8.12 9.244.886 17.05 0 18.425c.1 1.261 1.66 4.648 2.424 4.648.232 0 .431-.133.664-.365a100.49 100.49 0 0 0 5.54-6.765c.222 3.104 1.748 6.898 6.014 6.898 3.819 0 7.604-2.756 9.33-8.965.2-.764-.73-1.361-1.261-.73zm-4.349-5.013c0 1.959-1.926 2.922-3.685 2.922-.941 0-1.664-.247-2.235-.568 1.051-1.592 2.092-3.225 3.21-4.973 1.972.334 2.71 1.43 2.71 2.619z";
+const MONGO_LOGO: &str = "M17.193 9.555c-1.264-5.58-4.252-7.414-4.573-8.115-.28-.394-.53-.954-.735-1.44-.036.495-.055.685-.523 1.184-.723.566-4.438 3.682-4.74 10.02-.282 5.912 4.27 9.435 4.888 9.884l.07.05A73.49 73.49 0 0111.91 24h.481c.114-1.032.284-2.056.51-3.07.417-.296.604-.463.85-.693a11.342 11.342 0 003.639-8.464c.01-.814-.103-1.662-.197-2.218zm-5.336 8.195s0-8.291.275-8.29c.213 0 .49 10.695.49 10.695-.381-.045-.765-1.76-.765-2.405z";
+
 pub(crate) fn engine_icon(engine: Engine) -> Element {
     let (d, color, view_box) = match engine {
         Engine::Postgres => (POSTGRES_LOGO, "#4169e1", "0 0 24 24"),
@@ -1871,6 +1988,9 @@ pub(crate) fn engine_icon(engine: Engine) -> Element {
         Engine::MySql => (MYSQL_LOGO, "#f29111", "0 0 128 128"),
         // The feather's light blue: the official #003b57 is invisible on the dark panel.
         Engine::Sqlite => (SQLITE_LOGO, "#44a8e0", "0 0 24 24"),
+        // Redis' red and MongoDB's leaf green, from Simple Icons (CC0).
+        Engine::Redis => (REDIS_LOGO, "#ff4438", "0 0 24 24"),
+        Engine::Mongo => (MONGO_LOGO, "#47a248", "0 0 24 24"),
     };
     rsx! {
         svg {

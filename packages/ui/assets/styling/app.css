@@ -31,6 +31,7 @@
   --radius: 6px;
   /* Inter is bundled (see App's @font-face) so desktop and Android render the same */
   --font: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: "JetBrains Mono", "Fira Code", "Cascadia Code", ui-monospace, "DejaVu Sans Mono", monospace;
   color-scheme: dark;
 }
 
@@ -4537,4 +4538,384 @@ th:hover .col-menu-btn,
 .schemadoc .alert.ok {
   align-items: center;
   justify-content: space-between;
+}
+
+/* Redis and MongoDB (redisview.rs, mongoview.rs, nosql.rs) */
+.seg-row {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  flex-wrap: wrap;
+}
+.seg-row .seg {
+  flex: 0 0 auto;
+  padding: 0 10px;
+  height: 24px;
+}
+.btn.active {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.type-badge {
+  flex-shrink: 0;
+  min-width: 34px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-align: center;
+  font-family: var(--mono);
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 14%, transparent);
+}
+.type-badge.t-string {
+  color: var(--series-1);
+  background: color-mix(in srgb, var(--series-1) 16%, transparent);
+}
+.type-badge.t-hash {
+  color: var(--series-2);
+  background: color-mix(in srgb, var(--series-2) 16%, transparent);
+}
+.type-badge.t-list {
+  color: var(--series-3);
+  background: color-mix(in srgb, var(--series-3) 16%, transparent);
+}
+.type-badge.t-set {
+  color: var(--series-4);
+  background: color-mix(in srgb, var(--series-4) 16%, transparent);
+}
+.type-badge.t-zset {
+  color: var(--series-5);
+  background: color-mix(in srgb, var(--series-5) 16%, transparent);
+}
+.type-badge.t-stream {
+  color: var(--series-6);
+  background: color-mix(in srgb, var(--series-6) 16%, transparent);
+}
+.key-tree .tree-item {
+  gap: 6px;
+}
+.key-folder {
+  cursor: pointer;
+  color: var(--muted);
+}
+.key-folder svg {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+.key-ttl {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+}
+.key-ttl svg {
+  width: 11px;
+  height: 11px;
+}
+.key-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 11.5px;
+}
+.key-foot .btn {
+  margin-left: auto;
+  height: 24px;
+}
+.empty-db {
+  opacity: 0.55;
+}
+.inline-create {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 8px;
+}
+.inline-create input {
+  flex: 1;
+  min-width: 0;
+}
+.tree-item .row-action {
+  margin-left: auto;
+  visibility: hidden;
+}
+.tree-item:hover .row-action,
+.tree-item:focus-within .row-action {
+  visibility: visible;
+}
+.key-error {
+  margin: 8px 14px 0;
+}
+.key-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  font-size: 12px;
+}
+.key-toolbar + .key-grid,
+.key-grid {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.mongo-view > .key-toolbar,
+.mongo-query > .key-toolbar {
+  border-top: 1px solid var(--border);
+}
+.mongo-query > .key-toolbar {
+  border-bottom: 1px solid var(--border);
+}
+.string-editor {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+}
+.string-value,
+.mongo-editor {
+  background: var(--input);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  resize: none;
+  outline: none;
+}
+.string-value {
+  flex: 1;
+  min-height: 0;
+}
+.string-value:focus,
+.mongo-editor:focus {
+  border-color: var(--border-strong);
+}
+.mongo-editor {
+  margin: 10px 14px;
+  height: 140px;
+  flex-shrink: 0;
+  resize: vertical;
+}
+.entry-editor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  flex-shrink: 0;
+}
+.entry-editor .actions {
+  flex-basis: 100%;
+  display: flex;
+  gap: 8px;
+}
+.nosql-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.nosql-field.grow {
+  flex: 1;
+  min-width: 220px;
+}
+.nosql-field input,
+.nosql-field textarea {
+  background: var(--input);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  outline: none;
+}
+.nosql-field textarea {
+  resize: vertical;
+}
+.nosql-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.nosql-detail {
+  margin: 0;
+  max-height: 40vh;
+  overflow: auto;
+  padding: 10px 12px;
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.rename-input {
+  font-size: 14px;
+  min-width: 260px;
+}
+.ttl-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ttl-edit input {
+  width: 90px;
+}
+.redis-console .console-out {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column-reverse;
+  padding: 10px 14px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+.console-hint code {
+  color: var(--text);
+}
+.console-entry {
+  margin-bottom: 10px;
+}
+.console-cmd {
+  color: var(--accent);
+}
+.console-cmd::before {
+  content: "> ";
+  color: var(--faint);
+}
+.console-reply {
+  margin: 2px 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
+.console-reply.err {
+  color: var(--err);
+}
+.console-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  flex-shrink: 0;
+}
+.console-prompt {
+  font-family: var(--mono);
+  color: var(--faint);
+}
+.console-input input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  outline: none;
+  font-family: var(--mono);
+  font-size: 13px;
+}
+.mongo-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.mongo-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--faint);
+  min-width: 140px;
+}
+.mongo-field.grow {
+  flex: 1;
+  min-width: 240px;
+}
+.mongo-field input {
+  background: var(--input);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 5px 8px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  outline: none;
+}
+.mongo-field input:focus {
+  border-color: var(--border-strong);
+}
+.mongo-json {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  margin: 0;
+  padding: 10px 14px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.mongo-indexes {
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  flex-shrink: 0;
+  max-height: 35%;
+  overflow: auto;
+}
+.index-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 0;
+  font-size: 12px;
+}
+.index-row code {
+  font-family: var(--mono);
+  color: var(--muted);
+}
+.new-index input:not([type]) {
+  flex: 1;
+  min-width: 0;
+  background: var(--input);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 4px 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.page-size,
+.coll-pick {
+  background: var(--input);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 3px 6px;
+  font-size: 12px;
 }

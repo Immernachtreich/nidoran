@@ -85,7 +85,7 @@ pub fn ImportWizard(
 
     let db = use_signal(|| database.clone());
     let tables = use_resource(move || async move {
-        let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone());
+        let pool = state.sessions.peek().get(&conn).and_then(|s| s.sql());
         match pool {
             Some(pool) => pool.columns(&db()).await.unwrap_or_default(),
             None => Vec::new(),
@@ -230,7 +230,7 @@ pub fn ImportWizard(
     };
 
     let run = move |_| {
-        let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
+        let Some(pool) = state.sessions.peek().get(&conn).and_then(|s| s.sql()) else { return };
         running.set(true);
         progress.set(0);
         outcome.set(None);

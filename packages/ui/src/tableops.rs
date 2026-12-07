@@ -75,7 +75,8 @@ pub fn action_sql(engine: Engine, table: &TableRef, view: bool, action: TableAct
                     vec![format!("CREATE TABLE {copy} LIKE {rel};"), format!("INSERT INTO {copy} SELECT * FROM {rel};")]
                 }
                 // SQLite has no CREATE TABLE … LIKE: columns and data copy, constraints don't.
-                Engine::Sqlite => vec![format!("CREATE TABLE {copy} AS SELECT * FROM {rel};")],
+                // Redis and MongoDB never get here (no SQL pool).
+                Engine::Sqlite | Engine::Redis | Engine::Mongo => vec![format!("CREATE TABLE {copy} AS SELECT * FROM {rel};")],
             }
         }
     }
@@ -121,7 +122,7 @@ pub fn TableActionDialog(
             if !ready || running() {
                 return;
             }
-            let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
+            let Some(pool) = state.sessions.peek().get(&conn).and_then(|s| s.sql()) else { return };
             let (table, sql, typed) = (table.clone(), sql.clone(), typed.clone());
             running.set(true);
             error.set(None);

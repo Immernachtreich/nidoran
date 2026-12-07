@@ -31,7 +31,7 @@ pub fn ActivityView(id: u64, conn: u64, visible: bool) -> Element {
         if *loading.peek() {
             return;
         }
-        let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
+        let Some(pool) = state.sessions.peek().get(&conn).and_then(|s| s.sql()) else { return };
         loading.set(true);
         spawn(async move {
             let result = pool.activity().await;
@@ -58,7 +58,7 @@ pub fn ActivityView(id: u64, conn: u64, visible: bool) -> Element {
             return;
         }
         armed.set(None);
-        let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
+        let Some(pool) = state.sessions.peek().get(&conn).and_then(|s| s.sql()) else { return };
         let Ok(pid) = session.parse::<u64>() else { return };
         spawn(async move {
             let done = pool.kill(pid, connection).await;

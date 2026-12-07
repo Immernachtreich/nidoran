@@ -158,7 +158,7 @@ pub fn DumpDialog(conn: u64, database: String, on_close: EventHandler<()>, on_do
     let mut restore_file = use_signal(|| None::<PathBuf>);
 
     let tables = use_resource(move || async move {
-        let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone())?;
+        let pool = state.sessions.peek().get(&conn).and_then(|s| s.sql())?;
         let list = pool.objects(&db()).await.ok()?;
         let tables: Vec<TableRef> = list.into_iter().filter(|o| o.kind == ObjectKind::Table).map(|o| o.table_ref(&db.peek())).collect();
         picked.set(tables.iter().map(|t| t.display.clone()).collect());
@@ -169,7 +169,7 @@ pub fn DumpDialog(conn: u64, database: String, on_close: EventHandler<()>, on_do
 
     let start_dump = move || {
         let (mut busy, mut result) = (busy, result);
-        let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
+        let Some(pool) = state.sessions.peek().get(&conn).and_then(|s| s.sql()) else { return };
         let chosen: Vec<TableRef> =
             tables.peek().clone().flatten().unwrap_or_default().into_iter().filter(|t| picked.peek().contains(&t.display)).collect();
         if chosen.is_empty() {
@@ -192,7 +192,7 @@ pub fn DumpDialog(conn: u64, database: String, on_close: EventHandler<()>, on_do
         let (mut busy, mut result, mut restore_file) = (busy, result, restore_file);
         let Some(path) = restore_file.peek().clone() else { return };
         restore_file.set(None);
-        let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
+        let Some(pool) = state.sessions.peek().get(&conn).and_then(|s| s.sql()) else { return };
         let database = db.peek().clone();
         busy.set(Some("Restoring…".into()));
         result.set(None);

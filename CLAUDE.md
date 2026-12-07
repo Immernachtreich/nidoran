@@ -1,7 +1,7 @@
 # Nidoran
 
 A database viewer in the spirit of DbGate, for Linux desktop and Android. It supports
-Postgres, MySQL and SQLite. It is built on Dioxus 0.7.1 and sqlx 0.9.
+Postgres, MySQL and SQLite, plus Redis and MongoDB. It is built on Dioxus 0.7.1 and sqlx 0.9.
 
 @AGENTS.md (Dioxus 0.7 API notes: `cx`, `Scope` and `use_state` are gone.)
 
@@ -60,6 +60,15 @@ There is no `web` package; it was removed from the workspace.
 - **`dump.rs`**: `DumpDialog` (objects menu): dump tables (schema and/or data as INSERTs, FKs last) to a .sql file, or restore one in a transaction.
 - **`palette.rs`**: `CommandPalette` (Ctrl+Shift+P / F1, the ⌘ button on phones): app commands plus open tabs and saved connections, filtered by every typed word. Commands that can't run show why (`Command::unless`). The sidebar's export/import/log/preferences dialogs are opened through `AppState` flags (`export_open`, …) and rendered by `App`, so the palette can open them while the sidebar is hidden.
 - **`saved.rs`**: `SavedQueries`, the saved queries of the selected database in the objects pane (open, rename with F2/double-click, delete with a second click).
+- **Redis and MongoDB** are not `db::Pool` engines.
+  - `app::Session.backend` is `Backend::{Sql(Pool), Redis(Box<Redis>), Mongo(Mongo)}`. `Session::sql()` returns the pool only for SQL, so SQL-only features see a NoSQL session as "no pool". `Engine::is_sql()` tells them apart; SQL-only `match`es fold Redis/Mongo into the SQLite arm with a "never get here" comment.
+  - Their tabs are tool tabs (`store::Tool::{RedisKey, RedisConsole, MongoCollection, MongoQuery}`). The object ones (`Tool::is_object`) keep the key/collection in `Tab.table.name` and open via `AppState::open_object`, so restore and reopen work unchanged.
+  - `browser.rs` `ObjectsPanel` hands Redis to `RedisKeysPanel` and MongoDB to `MongoCollectionsPanel`. Redis databases are numbers (`db0`…, empty ones dimmed).
+  - **`rediskv.rs`** (named so it doesn't shadow the `redis` crate): `connect` (SSH tunnel, TLS, Happy Eyeballs), a `ConnectionManager` per db index, `scan` (TYPE+PTTL pipelined), typed `page` reads, writes, and `cmd` for the console. `is_write` refuses writes on ReadOnly connections; `refused` blocks SELECT/SUBSCRIBE/MONITOR… in the console. `render` prints replies like redis-cli.
+  - **`redisview.rs`**: `RedisKeysPanel` (SCAN pattern on Enter, `:` namespace tree via `rediskv::level`), `RedisKeyView` (string editor with Ctrl+S; other types in a `ResultGrid` with an entry editor; TTL, rename, delete) and `RedisConsole` (↑/↓ history).
+  - **`mongo.rs`**: `connect` (`mongodb+srv` can't go through SSH; tunnels use `directConnection`), plus find/count/aggregate/command/insert/replace/delete/indexes. `relaxed` parses mongosh-style input (unquoted keys, single quotes, `ObjectId()`, `ISODate()`, regex…) into BSON. Read-only connections allow only `read_command`s and no `$out`/`$merge`.
+  - **`mongoview.rs`**: `MongoCollectionsPanel`, `MongoCollectionView` (filter/sort/projection on Enter, paging, documents edited in the JSON modal, indexes) and `MongoQueryView` (Find/Aggregate/Command).
+  - **`nosql.rs`**: what both share: `needs_confirm`/`read_only` (connection safety), `log` (query log) and `ConfirmDialog`. Deletes always confirm.
 - **`sql.rs`**: tokenizer for highlighting, autocomplete (`complete()`, alias-aware), `format()` (via the `sqlformat` crate), and UTF-16↔byte offset helpers.
 - **`db.rs`** holds the following.
   - `ConnConfig`, `Pool` and `connect`.
@@ -92,6 +101,15 @@ docker run -d --rm --name nidoran-my -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE
 NIDORAN_TEST_PG='postgres://postgres:pw@127.0.0.1:55432/postgres' \
 NIDORAN_TEST_MYSQL='mysql://root:pw@127.0.0.1:53306/shop' \
 cargo test -p ui real_servers -- --ignored --test-threads=1   # parallel runs see each other's tables
+```
+
+Redis and MongoDB have their own ignored tests. The Redis one runs `FLUSHDB` on db 9; the MongoDB one uses the `nidoran_test` database.
+
+```sh
+docker run -d --rm --name nidoran-redis -p 127.0.0.1:56379:6379 redis:7-alpine
+docker run -d --rm --name nidoran-mongo -p 127.0.0.1:57017:27017 mongo:8
+NIDORAN_TEST_REDIS=redis://127.0.0.1:56379 NIDORAN_TEST_MONGO=mongodb://127.0.0.1:57017 \
+cargo test -p ui works_on_a_real_server -- --ignored
 ```
 
 The expected fixtures (tables, views, routines, triggers, events) are listed in comments in `browses_real_servers` in `db.rs`.

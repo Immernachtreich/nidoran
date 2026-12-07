@@ -111,6 +111,8 @@ fn dbgate(jsonl: &str, key: Option<&str>) -> Result<Incoming, String> {
             "mysql" | "mariadb" => Engine::MySql,
             "postgres" => Engine::Postgres,
             "sqlite" => Engine::Sqlite,
+            "redis" => Engine::Redis,
+            "mongo" => Engine::Mongo,
             other => {
                 out.notes.push(format!("Skipped {name}: {other} isn't supported"));
                 continue;

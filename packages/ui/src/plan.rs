@@ -79,7 +79,8 @@ pub fn explain_sql(engine: Engine, sql: &str, analyze: bool) -> String {
         Engine::Postgres if analyze => format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}"),
         Engine::Postgres => format!("EXPLAIN (FORMAT JSON) {sql}"),
         Engine::MySql => format!("EXPLAIN FORMAT=JSON {sql}"),
-        Engine::Sqlite => format!("EXPLAIN QUERY PLAN {sql}"),
+        // Redis and MongoDB never get here (no SQL pool).
+        Engine::Sqlite | Engine::Redis | Engine::Mongo => format!("EXPLAIN QUERY PLAN {sql}"),
     }
 }
 
@@ -92,6 +93,7 @@ pub fn parse(engine: Engine, out: &QueryOutput) -> Result<Plan, String> {
             if engine == Engine::Postgres { parse_pg(&json) } else { parse_mysql(&json) }
         }
         Engine::Sqlite => parse_sqlite(&out.rows),
+        Engine::Redis | Engine::Mongo => Err("Explain is for SQL databases".into()),
     }
 }
 

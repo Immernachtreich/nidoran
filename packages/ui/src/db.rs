@@ -20,17 +20,28 @@ pub enum Engine {
     Postgres,
     MySql,
     Sqlite,
+    /// Not SQL: sessions hold a [`crate::rediskv::Redis`], not a [`Pool`].
+    Redis,
+    /// Not SQL: sessions hold a [`crate::mongo::Mongo`], not a [`Pool`].
+    Mongo,
 }
 
 impl Engine {
-    pub const ALL: [Self; 3] = [Self::Postgres, Self::MySql, Self::Sqlite];
+    pub const ALL: [Self; 5] = [Self::Postgres, Self::MySql, Self::Sqlite, Self::Redis, Self::Mongo];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Postgres => "PostgreSQL",
             Self::MySql => "MySQL",
             Self::Sqlite => "SQLite",
+            Self::Redis => "Redis",
+            Self::Mongo => "MongoDB",
         }
+    }
+
+    /// Postgres, MySQL and SQLite: everything that goes through [`Pool`].
+    pub fn is_sql(self) -> bool {
+        matches!(self, Self::Postgres | Self::MySql | Self::Sqlite)
     }
 
     /// Engine named by a connection URL's scheme.
@@ -40,6 +51,8 @@ impl Engine {
             "postgres" | "postgresql" => Some(Self::Postgres),
             "mysql" | "mariadb" => Some(Self::MySql),
             "sqlite" => Some(Self::Sqlite),
+            "redis" | "rediss" => Some(Self::Redis),
+            "mongodb" | "mongodb+srv" => Some(Self::Mongo),
             _ => None,
         }
     }
@@ -49,6 +62,8 @@ impl Engine {
             Self::Postgres => "5432",
             Self::MySql => "3306",
             Self::Sqlite => "",
+            Self::Redis => "6379",
+            Self::Mongo => "27017",
         }
     }
 
@@ -56,7 +71,7 @@ impl Engine {
         match self {
             Self::Postgres => "postgres",
             Self::MySql => "root",
-            Self::Sqlite => "",
+            Self::Sqlite | Self::Redis | Self::Mongo => "",
         }
     }
 }
@@ -232,6 +247,7 @@ impl ConnConfig {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("SQLite")
                 .to_string(),
+            _ if self.user.trim().is_empty() => self.host.trim().to_string(),
             _ => format!("{}@{}", self.user.trim(), self.host.trim()),
         }
     }
@@ -254,10 +270,13 @@ impl ConnConfig {
             .any(|s| s.to_lowercase().contains(query))
     }
 
-    /// Database to show first after connecting: the one named, or SQLite's `main`.
+    /// Database to show first after connecting: the one named, SQLite's `main`, or
+    /// Redis' db 0.
     pub fn default_database(&self) -> Option<String> {
         match self.engine {
             Engine::Sqlite => Some("main".into()),
+            Engine::Redis if self.use_url => Some(crate::rediskv::url_db(&self.url).to_string()),
+            Engine::Redis => Some(self.database().unwrap_or("0").to_string()),
             _ => self.database().map(String::from),
         }
     }
@@ -266,7 +285,7 @@ impl ConnConfig {
         Some(self.database.trim()).filter(|d| !d.is_empty())
     }
 
-    fn port(&self) -> Result<u16, String> {
+    pub(crate) fn port(&self) -> Result<u16, String> {
         self.port
             .trim()
             .parse()
@@ -304,6 +323,7 @@ impl ConnConfig {
                 let path = self.database().ok_or("Database file is required")?;
                 Options::Sqlite(SqliteConnectOptions::new().filename(path))
             }
+            Engine::Redis | Engine::Mongo => return Err(format!("{} isn't a SQL database", self.engine.label())),
         })
     }
 }
@@ -334,12 +354,13 @@ impl Options {
             return Err("Connection URL is required".into());
         }
         let engine = Engine::from_url(url)
-            .ok_or("Unsupported URL. Use postgres://, mysql:// or sqlite:")?;
+            .ok_or("Unsupported URL. Use postgres://, mysql://, sqlite:, redis:// or mongodb://")?;
         let invalid = |e: sqlx::Error| format!("Invalid URL: {e}");
         Ok(match engine {
             Engine::Postgres => Self::Postgres(url.parse().map_err(invalid)?),
             Engine::MySql => Self::MySql(url.parse().map_err(invalid)?),
             Engine::Sqlite => Self::Sqlite(url.parse().map_err(invalid)?),
+            Engine::Redis | Engine::Mongo => return Err(format!("{} isn't a SQL database", engine.label())),
         })
     }
 }
@@ -1225,7 +1246,8 @@ fn aggregate_sql(
     let text = |e: String| match engine {
         Engine::Postgres => format!("({e})::text"),
         Engine::MySql => format!("CAST({e} AS CHAR)"),
-        Engine::Sqlite => format!("CAST({e} AS TEXT)"),
+        // Redis and MongoDB never get here (no SQL pool).
+        Engine::Sqlite | Engine::Redis | Engine::Mongo => format!("CAST({e} AS TEXT)"),
     };
     let find = |name: &str| cols.iter().find(|c| c.0 == name);
     let (mut select, mut names, mut keys) = (Vec::new(), Vec::new(), Vec::new());
@@ -1268,7 +1290,8 @@ fn select_expr(engine: Engine, name: &str, data_type: &str, base: &str, full: bo
         Engine::Postgres if full => format!("{}::text", quote_ident(name)),
         Engine::Postgres => format!("left({}::text, {})", quote_ident(name), cell_limit(data_type)),
         // SQLite types are per value, so pick hex vs text per value.
-        Engine::Sqlite => {
+        // Redis and MongoDB never get here (no SQL pool).
+        Engine::Sqlite | Engine::Redis | Engine::Mongo => {
             let col = quote_ident(name);
             if full {
                 format!("CASE typeof({col}) WHEN 'blob' THEN '0x' || hex({col}) ELSE CAST({col} AS TEXT) END")
@@ -2000,7 +2023,8 @@ impl Pool {
                             let e = format!("CAST({} AS CHAR)", quote_mysql(&c.name));
                             if numeric { (format!("{e} = ?"), Some(term.trim().to_string())) } else { (format!("{e} LIKE ?"), Some(pattern.clone())) }
                         }
-                        Engine::Sqlite => {
+                        // Redis and MongoDB never get here (no SQL pool).
+                        Engine::Sqlite | Engine::Redis | Engine::Mongo => {
                             let e = format!("CAST({} AS TEXT)", quote_ident(&c.name));
                             if numeric { (format!("{e} = ?2"), None) } else { (format!("{e} LIKE ?1 ESCAPE '\\'"), None) }
                         }
@@ -2318,7 +2342,7 @@ pub(crate) fn relation(engine: Engine, t: &TableRef) -> String {
         (Engine::Postgres, Some(schema)) => format!("{}.{}", quote_ident(schema), quote_ident(&t.name)),
         (Engine::Postgres, None) => quote_ident(&t.name),
         (Engine::MySql, _) => format!("{}.{}", quote_mysql(&t.database), quote_mysql(&t.name)),
-        (Engine::Sqlite, _) => format!("{}.{}", quote_ident(&t.database), quote_ident(&t.name)),
+        (Engine::Sqlite | Engine::Redis | Engine::Mongo, _) => format!("{}.{}", quote_ident(&t.database), quote_ident(&t.name)),
     }
 }
 
@@ -2651,7 +2675,8 @@ fn where_clause(
         let text = match engine {
             Engine::Postgres => format!("{col}::text"),
             Engine::MySql => format!("CAST({col} AS CHAR)"),
-            Engine::Sqlite => format!("CAST({col} AS TEXT)"),
+            // Redis and MongoDB never get here (no SQL pool).
+            Engine::Sqlite | Engine::Redis | Engine::Mongo => format!("CAST({col} AS TEXT)"),
         };
         // ILIKE: Postgres LIKE is case-sensitive, MySQL's and SQLite's usually aren't.
         let like = if engine == Engine::Postgres { "ILIKE" } else { "LIKE" };
@@ -2856,8 +2881,17 @@ mod tests {
         }
 
         let mut c = ConnConfig { use_url: true, ..Default::default() };
-        c.set_url("mongodb://x".into());
+        c.set_url("mssql://x".into());
         assert!(c.options().err().unwrap().starts_with("Unsupported URL"));
+        for (url, engine) in [
+            ("redis://h:6380/2", Engine::Redis),
+            ("rediss://h", Engine::Redis),
+            ("mongodb://h/app", Engine::Mongo),
+            ("mongodb+srv://cluster.example/app", Engine::Mongo),
+        ] {
+            assert_eq!(Engine::from_url(url), Some(engine), "{url}");
+            assert!(!engine.is_sql());
+        }
         c.set_url("  ".into());
         assert_eq!(c.options().err().as_deref(), Some("Connection URL is required"));
     }

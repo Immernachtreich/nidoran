@@ -586,7 +586,8 @@ pub(crate) fn relation(t: &TableRef, engine: Engine) -> String {
         Engine::MySql => quote_mysql(&t.name),
         Engine::Postgres => pg_relation(t),
         Engine::Sqlite if t.database != "main" => format!("{}.{}", quote_ident(&t.database), quote_ident(&t.name)),
-        Engine::Sqlite => quote_ident(&t.name),
+        // Redis and MongoDB never get here (no SQL pool).
+        Engine::Sqlite | Engine::Redis | Engine::Mongo => quote_ident(&t.name),
     }
 }
 
@@ -764,7 +765,8 @@ pub fn alter_sql(engine: Engine, table: &TableRef, old: &Structure, new: &Struct
             }
         }
 
-        Engine::Sqlite => {
+        // Redis and MongoDB never get here (no SQL pool).
+        Engine::Sqlite | Engine::Redis | Engine::Mongo => {
             for c in &new.columns {
                 let Some(o) = find_old(c.id) else {
                     out.push(alter(format!("ADD COLUMN {}", column_sql(c, engine))));
@@ -804,7 +806,8 @@ fn type_suggestions(engine: Engine) -> &'static [&'static str] {
             "character varying(255)", "text", "uuid", "jsonb", "json", "date", "timestamp without time zone",
             "timestamp with time zone", "time without time zone", "bytea", "interval",
         ],
-        Engine::Sqlite => &["INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC"],
+        // Redis and MongoDB never get here (no SQL pool).
+        Engine::Sqlite | Engine::Redis | Engine::Mongo => &["INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC"],
     }
 }
 
@@ -812,7 +815,8 @@ fn new_column_type(engine: Engine) -> &'static str {
     match engine {
         Engine::MySql => "varchar(255)",
         Engine::Postgres => "text",
-        Engine::Sqlite => "TEXT",
+        // Redis and MongoDB never get here (no SQL pool).
+        Engine::Sqlite | Engine::Redis | Engine::Mongo => "TEXT",
     }
 }
 
@@ -838,7 +842,7 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
     let mut over = use_signal(|| None::<usize>);
     let source = use_signal(|| table.clone());
     let engine = state.sessions.read().get(&conn).map(|s| s.config.engine).unwrap_or(Engine::MySql);
-    let pool = move || state.sessions.peek().get(&conn).map(|s| s.pool.clone());
+    let pool = move || state.sessions.peek().get(&conn).and_then(|s| s.sql());
 
     let mut load = move || {
         let Some(pool) = pool() else { return };
@@ -1265,7 +1269,7 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
                             "On delete".into(),
                         ],
                         rows: s
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    .foreign_keys
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    .foreign_keys
                             .iter()
                             .map(|fk| {
                                 vec![
@@ -1303,13 +1307,24 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
                     onmounted: move |e| async move {
                         let _ = e.set_focus(true).await;
                     },
+                    // Enter applies; on a focused button it presses that button instead.
                     onkeydown: move |e| {
-                        if e.key() == Key::Escape && !preview.peek().as_ref().is_some_and(|p| p.running)
-                        {
-                            preview.set(None);
+                        let (running, ready) = preview
+                            .peek()
+                            .as_ref()
+                            .map_or((false, false), |p| (p.running, p.sql.is_ok()));
+                        match e.key() {
+                            Key::Escape if !running => preview.set(None),
+                            Key::Enter if !running && ready => {
+                                e.prevent_default();
+                                execute();
+                            }
+                            _ => {}
                         }
                     },
-                    div { class: "guide-head",
+                    div {
+                        class: "guide-head",
+                        onkeydown: |e| e.stop_propagation(),
                         span { class: "modal-title", "Save changes" }
                         button {
                             class: "icon-btn",
@@ -1345,7 +1360,7 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
                             span { class: "pre-wrap", "{e}" }
                         }
                     }
-                    div { class: "actions",
+                    div { class: "actions", onkeydown: |e| e.stop_propagation(),
                         if let Ok(text) = p.sql.clone() {
                             button {
                                 class: "btn",
@@ -1369,6 +1384,7 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
                         button {
                             class: "btn btn-primary",
                             disabled: p.running || p.sql.is_err(),
+                            title: "Apply (Enter)",
                             onclick: move |_| execute(),
                             if p.running {
                                 Icon { icon: LdLoaderCircle, class: "spin" }

@@ -274,7 +274,7 @@ pub fn ExportDataDialog(
 
     let display = table.display.clone();
     let start = move |_| {
-        let Some((pool, engine)) = state.sessions.peek().get(&conn).map(|s| (s.pool.clone(), s.config.engine)) else {
+        let Some((pool, engine)) = state.sessions.peek().get(&conn).and_then(|s| Some((s.sql()?, s.config.engine))) else {
             return;
         };
         let (table, fmt) = (table.clone(), format());

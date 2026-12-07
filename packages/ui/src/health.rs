@@ -32,6 +32,7 @@ type Query = (&'static str, &'static str, String, bool, &'static str);
 
 fn queries(engine: Engine, database: &str) -> Vec<Query> {
     match engine {
+        Engine::Redis | Engine::Mongo => Vec::new(),
         Engine::Postgres => vec![
             (
                 "Overview",
@@ -241,7 +242,7 @@ pub fn HealthView(conn: u64, database: String, visible: bool) -> Element {
     let state = use_context::<AppState>();
     let db = use_signal(|| database.clone());
     let mut sections = use_resource(move || async move {
-        let session = state.sessions.peek().get(&conn).map(|s| (s.pool.clone(), s.config.engine));
+        let session = state.sessions.peek().get(&conn).and_then(|s| Some((s.sql()?, s.config.engine)));
         let database = db.peek().clone();
         match session {
             Some((pool, engine)) => Ok(pool.health(engine, &database).await),

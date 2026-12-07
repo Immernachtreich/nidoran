@@ -188,7 +188,7 @@ pub fn DataCompareView(conn: u64, database: String, visible: bool) -> Element {
     let applied = use_signal(|| None::<Result<String, String>>);
 
     let pool_of = move |side: &Side| {
-        side.as_ref().and_then(|(c, db)| state.sessions.peek().get(c).map(|s| (s.pool.clone(), db.clone(), s.config.engine)))
+        side.as_ref().and_then(|(c, db)| state.sessions.peek().get(c).and_then(|s| Some((s.sql()?, db.clone(), s.config.engine))))
     };
     // Tables of the source database, for the picker.
     let tables = use_resource(move || async move {

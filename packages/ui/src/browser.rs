@@ -8,14 +8,14 @@ use dioxus::prelude::*;
 use dioxus_free_icons::{
     icons::ld_icons::{
         LdCalendarClock, LdChevronRight, LdCircleAlert, LdDatabase, LdEye, LdLoaderCircle, LdPin, LdPinOff,
-        LdCopy, LdDatabaseBackup, LdEllipsisVertical, LdFileInput, LdEraser, LdPencil, LdTrash2, LdRefreshCw, LdSquareFunction, LdSquareTerminal, LdGitCompareArrows, LdActivity, LdDiff, LdHeartPulse, LdBookOpen, LdTextSearch, LdTable, LdTableProperties, LdZap,
+        LdCopy, LdDatabaseBackup, LdEllipsisVertical, LdFileInput, LdEraser, LdPencil, LdTrash2, LdRefreshCw, LdSquareFunction, LdSquareTerminal, LdGitCompareArrows, LdBookOpen, LdTable, LdTableProperties, LdZap,
     },
     Icon,
 };
 
 use crate::schemadoc::SchemaDocDialog;
 use crate::{
-    app::{AppState, Collapse, SearchBox},
+    app::{AppState, Backend, Collapse, SearchBox},
     db::{DbObject, Engine, ObjectKind, TableRef},
     saved::SavedQueries,
     sql,
@@ -33,11 +33,20 @@ type Group = (ObjectKind, Vec<DbObject>);
 pub fn DatabaseList(conn: u64) -> Element {
     let state = use_context::<AppState>();
     let AppState { selected_db: mut selected, mut focused, mut form_open, .. } = state;
+    // (name, what the row shows, faint detail) per database.
     let databases = use_resource(move || async move {
         // peek: only mounted while connected, and adding other sessions shouldn't refetch.
-        let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone());
-        match pool {
-            Some(pool) => pool.databases().await,
+        let backend = state.sessions.peek().get(&conn).map(|s| s.backend.clone());
+        let plain = |names: Vec<String>| names.into_iter().map(|n| (n.clone(), n, String::new())).collect::<Vec<_>>();
+        match backend {
+            Some(Backend::Sql(pool)) => pool.databases().await.map(plain),
+            Some(Backend::Mongo(m)) => m.databases().await.map(plain),
+            // Redis numbers its databases; all are listed, empty ones faint.
+            Some(Backend::Redis(r)) => r.databases().await.map(|dbs| {
+                dbs.into_iter()
+                    .map(|(i, keys)| (i.to_string(), format!("db{i}"), if keys == 0 { String::new() } else { format!("{keys}") }))
+                    .collect()
+            }),
             None => Ok(Vec::new()),
         }
     });
@@ -53,10 +62,11 @@ pub fn DatabaseList(conn: u64) -> Element {
                     TreeError { text: e }
                 },
                 Some(Ok(names)) => rsx! {
-                    for name in names {
+                    for (name, label, detail) in names {
                         div {
                             key: "{name}",
                             class: if matches!(&*selected.read(), Some((c, n)) if *c == conn && *n == name) { "tree-item selected" } else { "tree-item" },
+                            class: if detail.is_empty() && label != name { "empty-db" },
                             role: "button",
                             tabindex: 0,
                             onclick: {
@@ -80,7 +90,10 @@ pub fn DatabaseList(conn: u64) -> Element {
                             span { class: "db-icon",
                                 Icon { icon: LdDatabase }
                             }
-                            span { class: "conn-name", "{name}" }
+                            span { class: "conn-name", "{label}" }
+                            if !detail.is_empty() {
+                                span { class: "object-detail", title: "Keys", "{detail}" }
+                            }
                         }
                     }
                 },
@@ -94,6 +107,38 @@ pub fn DatabaseList(conn: u64) -> Element {
 #[component]
 pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
     let state = use_context::<AppState>();
+    let (conn, db) = (state.selected_db)().unwrap_or_default();
+    let engine = state.sessions.read().get(&conn).map(|s| s.config.engine);
+    match engine {
+        // Keyed by connection and database, so switching starts a fresh scan.
+        Some(Engine::Redis) => rsx! {
+            crate::redisview::RedisKeysPanel {
+                key: "{conn}-{db}",
+                open,
+                grow,
+                conn,
+                db,
+            }
+        },
+        Some(Engine::Mongo) => rsx! {
+            crate::mongoview::MongoCollectionsPanel {
+                key: "{conn}-{db}",
+                open,
+                grow,
+                conn,
+                db,
+            }
+        },
+        _ => rsx! {
+            SqlObjectsPanel { open, grow }
+        },
+    }
+}
+
+/// [`ObjectsPanel`] for SQL databases.
+#[component]
+fn SqlObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
+    let state = use_context::<AppState>();
     let query = use_signal(String::new);
     let mut collapsed = use_signal(HashSet::<ObjectKind>::new);
     let mut importing = use_signal(|| false);
@@ -103,7 +148,7 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
     let mut head_menu = use_signal(|| None::<(f64, f64)>);
     let mut objects = use_resource(move || async move {
         let selected = (state.selected_db)();
-        let pool = selected.as_ref().and_then(|(c, _)| state.sessions.peek().get(c).map(|s| s.pool.clone()));
+        let pool = selected.as_ref().and_then(|(c, _)| state.sessions.peek().get(c).and_then(|s| s.sql()));
         match (pool, selected) {
             (Some(pool), Some((_, db))) => pool.objects(&db).await,
             _ => Ok(Vec::new()),
@@ -260,20 +305,7 @@ pub fn ObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                                     state.open_tool(conn, db, tool);
                                 }
                             },
-                            match tool {
-                                Tool::Activity => rsx! {
-                                    Icon { icon: LdActivity }
-                                },
-                                Tool::Search => rsx! {
-                                    Icon { icon: LdTextSearch }
-                                },
-                                Tool::DataCompare => rsx! {
-                                    Icon { icon: LdDiff }
-                                },
-                                Tool::Health => rsx! {
-                                    Icon { icon: LdHeartPulse }
-                                },
-                            }
+                            {crate::table::tool_icon(tool)}
                             "{label}"
                         }
                     }
@@ -431,7 +463,7 @@ fn ObjectItem(object: DbObject, conn: u64, database: String, pinned: bool, on_ch
                 state.open_tab(conn, table.clone(), false);
                 return;
             }
-            let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
+            let Some(pool) = state.sessions.peek().get(&conn).and_then(|s| s.sql()) else { return };
             let (object, database) = (object.clone(), database.clone());
             spawn(async move {
                 let sql = match pool.definition(&database, &object).await {

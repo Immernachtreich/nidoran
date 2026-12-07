@@ -284,12 +284,16 @@ pub fn SaveDialog(
             onmounted: move |e| async move {
                 let _ = e.set_focus(true).await;
             },
-            onkeydown: move |e| {
-                if e.key() == Key::Escape && !running {
-                    on_cancel.call(());
+            // Enter saves; on a focused button it presses that button instead.
+            onkeydown: move |e| match e.key() {
+                Key::Escape if !running => on_cancel.call(()),
+                Key::Enter if !running => {
+                    e.prevent_default();
+                    on_save.call(());
                 }
+                _ => {}
             },
-            div { class: "guide-head",
+            div { class: "guide-head", onkeydown: |e| e.stop_propagation(),
                 span { class: "modal-title", "{title}" }
                 button {
                     class: "icon-btn",
@@ -313,7 +317,7 @@ pub fn SaveDialog(
                     span { class: "pre-wrap", "{e}" }
                 }
             }
-            div { class: "actions",
+            div { class: "actions", onkeydown: |e| e.stop_propagation(),
                 button {
                     class: "btn btn-danger",
                     disabled: running,
@@ -332,6 +336,7 @@ pub fn SaveDialog(
                 button {
                     class: "btn btn-primary",
                     disabled: running,
+                    title: "Save (Enter)",
                     onclick: move |_| on_save.call(()),
                     if running {
                         Icon { icon: LdLoaderCircle, class: "spin" }

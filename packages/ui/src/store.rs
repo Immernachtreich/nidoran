@@ -106,6 +106,14 @@ pub enum Tool {
     Search,
     DataCompare,
     Health,
+    /// A Redis key: `table.database` is the db number, `table.name` the key.
+    RedisKey,
+    /// Redis commands on db `table.database`.
+    RedisConsole,
+    /// A MongoDB collection's documents: `table.name` is the collection.
+    MongoCollection,
+    /// Find / aggregate / command on MongoDB database `table.database`.
+    MongoQuery,
 }
 
 impl Tool {
@@ -115,7 +123,16 @@ impl Tool {
             Tool::Search => "Search database",
             Tool::DataCompare => "Data compare",
             Tool::Health => "Database health",
+            Tool::RedisKey => "Key",
+            Tool::RedisConsole => "Redis console",
+            Tool::MongoCollection => "Collection",
+            Tool::MongoQuery => "MongoDB query",
         }
+    }
+
+    /// Tabs about one key or collection (named by `table.name`), one tab each.
+    pub fn is_object(self) -> bool {
+        matches!(self, Tool::RedisKey | Tool::MongoCollection)
     }
 }
 

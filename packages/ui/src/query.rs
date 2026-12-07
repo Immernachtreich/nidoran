@@ -336,16 +336,16 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     let Some((engine, conn_name, safety)) = session else {
         return rsx! {};
     };
-    let pool = move || state.sessions.peek().get(&conn).map(|s| s.pool.clone());
+    let pool = move || state.sessions.peek().get(&conn).and_then(|s| s.sql());
     let mut schema = use_resource(move || async move {
-        let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone());
+        let pool = state.sessions.peek().get(&conn).and_then(|s| s.sql());
         match pool {
             Some(pool) => pool.columns(&db()).await.unwrap_or_default(),
             None => Vec::new(),
         }
     });
     let databases = use_resource(move || async move {
-        let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone());
+        let pool = state.sessions.peek().get(&conn).and_then(|s| s.sql());
         match pool {
             Some(pool) => pool.databases().await.unwrap_or_default(),
             None => Vec::new(),

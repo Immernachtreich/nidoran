@@ -28,6 +28,10 @@ zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 calamine = { version = "0.38.0", default-features = false }
 ureq = "3.5.2"
 webbrowser = "1.2.8"
+# Redis (rediskv.rs): async, reconnecting connection manager, TLS over rustls like sqlx.
+redis = { version = "1.8.4", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "connection-manager", "tls-rustls-webpki-roots", "tls-rustls-insecure"] }
+# MongoDB (mongo.rs): the official driver; rustls TLS and SRV lookup for mongodb+srv://.
+mongodb = "3.10.2"
 
 # Reads GNOME's text scaling (see `system_text_scale`); same version dioxus-desktop builds.
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -275,7 +275,7 @@ pub fn infer_type<'a>(engine: Engine, values: impl Iterator<Item = Option<&'a st
         (Engine::MySql, _) => "TEXT",
         (Engine::Sqlite, "int") => "INTEGER",
         (Engine::Sqlite, "float") => "REAL",
-        (Engine::Sqlite, _) => "TEXT",
+        (Engine::Sqlite | Engine::Redis | Engine::Mongo, _) => "TEXT",
     }
     .to_string()
 }

@@ -43,7 +43,7 @@ pub fn ReferencedBy(conn: u64, table: TableRef, values: Vec<(String, Option<Stri
     let found = use_resource(move || {
         let (table, values) = (table.clone(), values.clone());
         async move {
-            let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone()).ok_or("Not connected")?;
+            let pool = state.sessions.peek().get(&conn).and_then(|s| s.sql()).ok_or("Not connected")?;
             let refs = pool.referencing(&table).await?;
             let counts = refs.into_iter().map(|reference| {
                 let pool = pool.clone();

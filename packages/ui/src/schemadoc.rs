@@ -357,7 +357,7 @@ pub fn SchemaDocDialog(conn: u64, database: String, on_close: EventHandler<()>) 
 
     let export = move |_| {
         let (mut progress, mut result) = (progress, result);
-        let Some((pool, server)) = state.sessions.peek().get(&conn).map(|s| (s.pool.clone(), s.version.clone())) else { return };
+        let Some((pool, server)) = state.sessions.peek().get(&conn).and_then(|s| Some((s.sql()?, s.version.clone()))) else { return };
         let database = db.peek().clone();
         let (fmt, with_views) = (*format.peek(), *views.peek());
         result.set(None);

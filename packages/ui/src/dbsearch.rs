@@ -42,7 +42,7 @@ pub fn SearchView(conn: u64, database: String, visible: bool) -> Element {
         if value.is_empty() || task.peek().is_some() {
             return;
         }
-        let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
+        let Some(pool) = state.sessions.peek().get(&conn).and_then(|s| s.sql()) else { return };
         let database = db.peek().clone();
         hits.write().clear();
         failed.write().clear();

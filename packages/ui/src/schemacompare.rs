@@ -263,7 +263,8 @@ fn add_index(engine: Engine, t: &TableRef, ix: &Index, constraint: bool) -> Stri
         }
         // Postgres index keys are SQL expressions from pg_get_indexdef, used as they are.
         Engine::Postgres => format!("CREATE {unique}INDEX {} ON {} ({});", q(&ix.name, engine), pg_relation(t), ix.columns.join(", ")),
-        Engine::Sqlite => format!("CREATE {unique}INDEX {} ON {} ({});", sqlite_name(t, &ix.name), quote_ident(&t.name), cols(engine, &ix.columns)),
+        // Redis and MongoDB never get here (no SQL pool).
+        Engine::Sqlite | Engine::Redis | Engine::Mongo => format!("CREATE {unique}INDEX {} ON {} ({});", sqlite_name(t, &ix.name), quote_ident(&t.name), cols(engine, &ix.columns)),
     }
 }
 
@@ -275,7 +276,8 @@ fn drop_index(engine: Engine, t: &TableRef, ix: &Index, constraint: bool) -> Str
             Some(schema) => format!("DROP INDEX {}.{};", quote_ident(schema), quote_ident(&ix.name)),
             None => format!("DROP INDEX {};", quote_ident(&ix.name)),
         },
-        Engine::Sqlite => format!("DROP INDEX {};", sqlite_name(t, &ix.name)),
+        // Redis and MongoDB never get here (no SQL pool).
+        Engine::Sqlite | Engine::Redis | Engine::Mongo => format!("DROP INDEX {};", sqlite_name(t, &ix.name)),
     }
 }
 
@@ -408,7 +410,7 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
     let ran = use_signal(Vec::<(String, Result<(), String>)>::new);
     let mut show_same = use_signal(|| false);
 
-    let pool_of = move |side: &Side| side.as_ref().and_then(|(c, _)| state.sessions.peek().get(c).map(|s| (s.pool.clone(), s.config.engine)));
+    let pool_of = move |side: &Side| side.as_ref().and_then(|(c, _)| state.sessions.peek().get(c).and_then(|s| Some((s.sql()?, s.config.engine))));
     let reset = move || {
         let (mut tables, mut plans, mut preview, mut ran) = (tables, plans, preview, ran);
         tables.set(None);
@@ -882,7 +884,7 @@ pub(crate) fn SidePicker(label: String, side: Signal<Side>, on_change: EventHand
     let connected = conn.is_some_and(|c| state.sessions.read().contains_key(&c));
     let databases = use_resource(move || async move {
         let c = side().map(|(c, _)| c)?;
-        let pool = state.sessions.read().get(&c).map(|s| s.pool.clone())?;
+        let pool = state.sessions.read().get(&c).and_then(|s| s.sql())?;
         Some(pool.databases().await)
     });
     let connections: Vec<(u64, String, String)> =

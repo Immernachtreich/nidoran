@@ -119,7 +119,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
     // Foreign keys, for the cell buttons that open the referenced row; read in the same fetch.
     let mut foreign_keys = use_signal(Vec::<ForeignKey>::new);
     let primary_key = use_resource(move || async move {
-        let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone())?;
+        let pool = state.sessions.peek().get(&conn).and_then(|s| s.sql())?;
         let table = source.peek().clone();
         let s = pool.structure(&table).await.ok()?;
         foreign_keys.set(s.foreign_keys);
@@ -133,7 +133,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
             editing.set(None);
         }
         let table = source.peek().clone();
-        let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else {
+        let Some(pool) = state.sessions.peek().get(&conn).and_then(|s| s.sql()) else {
             return;
         };
         let mut filters: Vec<Filter> =
@@ -313,7 +313,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
     let save = move || {
         let (mut saving, mut edits, mut new_rows, mut deleted) = (saving, edits, new_rows, deleted);
         let pk = primary_key.peek().clone().flatten();
-        let Some((pool, engine)) = state.sessions.peek().get(&conn).map(|s| (s.pool.clone(), s.config.engine)) else { return };
+        let Some((pool, engine)) = state.sessions.peek().get(&conn).and_then(|s| Some((s.sql()?, s.config.engine))) else { return };
         let all = changes(&edits.peek(), &new_rows.peek(), &deleted.peek(), pk.as_deref(), &columns.peek());
         let table = source.peek().clone();
         let pk_names = pk.clone().unwrap_or_default();
@@ -367,7 +367,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
     let undo_save = move |i: usize| {
         let (mut undoing, mut saves) = (undoing, saves);
         let Some(statements) = saves.peek().get(i).and_then(|s| s.undo.clone().ok()) else { return };
-        let Some(pool) = state.sessions.peek().get(&conn).map(|s| s.pool.clone()) else { return };
+        let Some(pool) = state.sessions.peek().get(&conn).and_then(|s| s.sql()) else { return };
         let database = source.peek().database.clone();
         undoing.set(Some((i, true, None)));
         spawn(async move {
@@ -479,7 +479,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
             return None;
         }
         let filters: Vec<Filter> = applied().iter().filter_map(|(c, v)| parse_filter(c, v)).collect();
-        let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone())?;
+        let pool = state.sessions.peek().get(&conn).and_then(|s| s.sql())?;
         let table = source.peek().clone();
         let out = pool.aggregate(&table, &filters, &group, &aggs).await;
         let mut group_version = group_version;
@@ -640,7 +640,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                     let loaded = rows.peek().get(i).and_then(|r| r.get(ci).cloned()).flatten();
                     let title = format!("{} · row {}", col.name, i + 1);
                     let pk = primary_key.peek().clone().flatten();
-                    let pool = state.sessions.peek().get(&conn).map(|s| s.pool.clone());
+                    let pool = state.sessions.peek().get(&conn).and_then(|s| s.sql());
                     match (pk, keys_of(i).flatten(), pool) {
                         (Some(pk), Some(key), Some(pool)) => {
                             viewing.set(Some(CellView { title: title.clone(), column: col.clone(), value: None }));
@@ -2634,22 +2634,7 @@ pub fn TabBar() -> Element {
                                 Icon { icon: LdSquareTerminal }
                             }
                         } else if let Some(tool) = tab.tool {
-                            span { class: "object-icon k-routine",
-                                match tool {
-                                    Tool::Activity => rsx! {
-                                        Icon { icon: LdActivity }
-                                    },
-                                    Tool::Search => rsx! {
-                                        Icon { icon: LdTextSearch }
-                                    },
-                                    Tool::DataCompare => rsx! {
-                                        Icon { icon: LdDiff }
-                                    },
-                                    Tool::Health => rsx! {
-                                        Icon { icon: LdHeartPulse }
-                                    },
-                                }
-                            }
+                            span { class: "object-icon k-routine", {tool_icon(tool)} }
                         } else if tab.compare {
                             span { class: "object-icon k-routine",
                                 Icon { icon: LdGitCompareArrows }
@@ -2736,22 +2721,7 @@ pub fn TabBar() -> Element {
                                     }
                                 },
                                 ClosedKind::Tool(tool) => rsx! {
-                                    span { class: "object-icon k-routine",
-                                        match tool {
-                                            Tool::Activity => rsx! {
-                                                Icon { icon: LdActivity }
-                                            },
-                                            Tool::Search => rsx! {
-                                                Icon { icon: LdTextSearch }
-                                            },
-                                            Tool::DataCompare => rsx! {
-                                                Icon { icon: LdDiff }
-                                            },
-                                            Tool::Health => rsx! {
-                                                Icon { icon: LdHeartPulse }
-                                            },
-                                        }
-                                    }
+                                    span { class: "object-icon k-routine", {tool_icon(tool)} }
                                 },
                             }
                             span { class: "closed-name", "{t.table.display}" }
@@ -2915,5 +2885,36 @@ pub(crate) fn ColumnsToggle() -> Element {
                 Icon { icon: LdPanelLeftOpen }
             }
         }
+    }
+}
+
+/// The icon of a tool tab, for the tab bar, menus and the closed-tabs list.
+pub(crate) fn tool_icon(tool: Tool) -> Element {
+    use dioxus_free_icons::icons::ld_icons::{LdFileJson, LdKeyRound, LdLeaf, LdSquareTerminal};
+    match tool {
+        Tool::Activity => rsx! {
+            Icon { icon: LdActivity }
+        },
+        Tool::Search => rsx! {
+            Icon { icon: LdTextSearch }
+        },
+        Tool::DataCompare => rsx! {
+            Icon { icon: LdDiff }
+        },
+        Tool::Health => rsx! {
+            Icon { icon: LdHeartPulse }
+        },
+        Tool::RedisKey => rsx! {
+            Icon { icon: LdKeyRound }
+        },
+        Tool::RedisConsole => rsx! {
+            Icon { icon: LdSquareTerminal }
+        },
+        Tool::MongoCollection => rsx! {
+            Icon { icon: LdFileJson }
+        },
+        Tool::MongoQuery => rsx! {
+            Icon { icon: LdLeaf }
+        },
     }
 }
