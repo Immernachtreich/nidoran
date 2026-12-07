@@ -40,6 +40,10 @@ const CRT_FONT: Asset = asset!("/assets/fonts/vt323-latin.woff2");
 /// The CRT terminal look, on top of app.css, for the phosphor themes (`Prefs::phosphor`).
 /// Inlined in a `<style>` so switching themes adds and removes it.
 const PHOSPHOR_CSS: &str = include_str!("../assets/styling/phosphor.css");
+/// The studio-hardware look, on top of app.css, for the instrument theme.
+const INSTRUMENT_CSS: &str = include_str!("../assets/styling/instrument.css");
+/// What instrument.css draws dark (textures, key edges, shadows), redone for light themes.
+const INSTRUMENT_LIGHT_CSS: &str = include_str!("../assets/styling/instrument-light.css");
 /// Welcome screen banner in the phosphor themes.
 const BANNER: &str = include_str!("../assets/banner.txt");
 
@@ -664,7 +668,8 @@ fn TitleBar() -> Element {
         let mut maximized = use_signal(|| window().is_maximized());
         let mut last_press = use_signal(|| None::<std::time::Instant>);
         let state = use_context::<AppState>();
-        let phosphor = state.data.read().prefs.phosphor();
+        // The skins draw the title as a status line.
+        let phosphor = state.data.read().prefs.skin() != crate::prefs::Skin::Plain;
         let links = state.sessions.read().len();
         let mut toggle = move || {
             let next = !window().is_maximized();
@@ -801,7 +806,8 @@ pub fn App() -> Element {
     #[cfg(feature = "desktop")]
     crate::winstate::use_window_state();
     let theme_css = state.data.read().prefs.css();
-    let phosphor = state.data.read().prefs.phosphor();
+    let skin = state.data.read().prefs.skin();
+    let phosphor = skin == crate::prefs::Skin::Phosphor;
     let show_table = !(state.form_open)() && state.active_tab.read().is_some();
     let focused = state.focused.read().filter(|id| state.sessions.read().contains_key(id));
 
@@ -949,6 +955,12 @@ pub fn App() -> Element {
         if phosphor {
             style { {PHOSPHOR_CSS} }
             BootScreen {}
+        }
+        if skin == crate::prefs::Skin::Instrument {
+            style { {INSTRUMENT_CSS} }
+            if state.data.read().prefs.light() {
+                style { {INSTRUMENT_LIGHT_CSS} }
+            }
         }
         TitleBar {}
         div {
@@ -1783,7 +1795,18 @@ fn Welcome() -> Element {
                 pre { class: "banner", "aria-label": "Nidoran", "{BANNER}" }
                 p { class: "banner-sub", "DATABASE TERMINAL · POSTGRES · MYSQL · SQLITE" }
             } else {
-                img { class: "brand-logo big", src: logo(&state.data.read().prefs), alt: "Nidoran" }
+                img {
+                    class: "brand-logo big",
+                    src: logo(&state.data.read().prefs),
+                    alt: "Nidoran",
+                }
+                if state.data.read().prefs.skin() == crate::prefs::Skin::Instrument {
+                    p { class: "plate",
+                        span { "NIDORAN" }
+                        span { class: "plate-model", "DB-{env!(\"CARGO_PKG_VERSION_MINOR\")}" }
+                        span { class: "plate-spec", "POSTGRES / MYSQL / SQLITE" }
+                    }
+                }
             }
             h1 { "No connection selected" }
             p { class: "muted",

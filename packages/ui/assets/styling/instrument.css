@@ -1,0 +1,505 @@
+/* Instrument: the app as a piece of studio hardware. Warm graphite casing, paper-white
+   print, one signal orange, monospace labels, numbered panels, keys that press in, LEDs
+   and a dot grid. Loaded after app.css only for Skin::Instrument; colours come from the
+   theme's tokens.
+
+   Same paint budget as phosphor.css (WebKitGTK paints on the CPU here): no endless
+   animations, no blur on text or on anything that repaints while scrolling, native
+   scrollbars, solid grid borders, and image tiles only on areas that rarely repaint. */
+
+:root {
+  --label: "JetBrains Mono", ui-monospace, "DejaVu Sans Mono", monospace;
+  --mono: var(--label);
+  --radius: 3px;
+  --on-accent: #1b1a18;
+  --key: color-mix(in srgb, var(--card) 80%, var(--text) 6%);
+  --key-edge: #0d0c0b;
+  --led: var(--accent);
+  --selected: color-mix(in srgb, var(--accent) 16%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  /* A dot every 12px, for the casing. */
+  --dots: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12'%3E%3Crect x='5' y='5' width='1' height='1' fill='white' fill-opacity='0.09'/%3E%3C/svg%3E");
+  /* Ruler ticks: a long one every 40px, short ones every 8px. */
+  --ticks: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='6'%3E%3Cg fill='white' fill-opacity='0.22'%3E%3Crect width='1' height='6'/%3E%3Crect x='8' y='3' width='1' height='3'/%3E%3Crect x='16' y='3' width='1' height='3'/%3E%3Crect x='24' y='3' width='1' height='3'/%3E%3Crect x='32' y='3' width='1' height='3'/%3E%3C/g%3E%3C/svg%3E");
+  --series-1: var(--accent);
+  --series-2: var(--text);
+  --series-3: var(--peach);
+  --series-4: var(--rose);
+  --series-5: var(--sx-num);
+  --series-6: var(--muted);
+}
+
+/* ── Labels: everything printed on the casing is small mono caps ────────────── */
+
+.section-label,
+.modal-title,
+.page-head h1,
+.welcome h1,
+.btn,
+.seg,
+.form-tab,
+.tab,
+.grid th,
+.menu-title,
+.pill,
+.sel-stats,
+.titlebar-title,
+.sidebar-foot {
+  font-family: var(--label);
+}
+.section-label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  color: var(--muted);
+}
+.modal-title,
+.page-head h1,
+.welcome h1 {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.modal-title::before,
+.page-head h1::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin: 0 8px 1px 0;
+  background: var(--accent);
+  vertical-align: middle;
+}
+
+/* Numbered panels: 01 CONNECTIONS, 02 OBJECTS … */
+.sidebar {
+  counter-reset: panel;
+}
+.pane-head .section-label::before {
+  counter-increment: panel;
+  content: counter(panel, decimal-leading-zero);
+  margin-right: 8px;
+  padding: 1px 4px;
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+}
+.pane-head:hover .section-label {
+  color: var(--text);
+}
+
+/* ── Casing ─────────────────────────────────────────────────────────────────── */
+
+.titlebar {
+  height: 28px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--key-edge);
+  box-shadow: inset 0 -1px 0 var(--border);
+}
+.titlebar-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  font-size: 10.5px;
+  letter-spacing: 0.14em;
+  color: var(--muted);
+}
+.tb-name {
+  color: var(--text);
+  font-weight: 700;
+}
+.tb-ver {
+  padding: 1px 5px;
+  border: 1px solid var(--border-strong);
+  color: var(--muted);
+}
+.tb-rule {
+  flex: 1;
+  align-self: stretch;
+  margin: 9px 0;
+  background: var(--ticks) left center / 40px 6px repeat-x;
+}
+.tb-links {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.tb-links::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+.tb-links.on {
+  color: var(--text);
+}
+.tb-links.on::before {
+  background: var(--led);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--led) 25%, transparent);
+}
+.tb-ok {
+  margin-right: 10px;
+  padding: 1px 6px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 700;
+}
+.window-btn {
+  width: 20px;
+  height: 18px;
+  border-radius: 3px;
+  background: var(--key);
+  box-shadow: 0 1px 0 var(--key-edge);
+  color: var(--muted);
+}
+.window-btn:hover {
+  background: color-mix(in srgb, var(--key) 80%, var(--text) 20%);
+  color: var(--text);
+}
+.window-btn.close:hover {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.sidebar {
+  border-right: 1px solid var(--key-edge);
+  box-shadow: inset -1px 0 0 var(--border);
+}
+.pane + .pane {
+  border-top: 1px solid var(--key-edge);
+  box-shadow: inset 0 1px 0 var(--border);
+}
+.pane-divider {
+  height: 2px;
+  background: var(--key-edge);
+}
+.pane-divider:hover,
+.splitting .pane-divider {
+  background: var(--accent);
+}
+.sidebar-foot::before {
+  content: "FW ";
+  color: var(--faint);
+}
+
+/* Panels: a screwed-on plate with a darker edge. */
+.card,
+.modal,
+.palette,
+.menu {
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  box-shadow:
+    0 0 0 1px var(--key-edge),
+    0 10px 0 -6px rgba(0, 0, 0, 0.35);
+}
+.card {
+  position: relative;
+}
+/* Corner screws on the big plates. */
+.card::before,
+.card::after {
+  content: "";
+  position: absolute;
+  top: 7px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--border-strong);
+  box-shadow: inset 0 1px 0 var(--key-edge);
+}
+.card::before {
+  left: 7px;
+}
+.card::after {
+  right: 7px;
+}
+.modal-backdrop {
+  background: rgba(10, 9, 8, 0.72);
+}
+
+/* ── Keys ───────────────────────────────────────────────────────────────────── */
+
+.btn {
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--key-edge);
+  border-radius: 3px;
+  background: var(--key);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--text) 10%, transparent),
+    0 2px 0 var(--key-edge);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  transition: none;
+}
+.btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--key) 88%, var(--text) 12%);
+}
+.btn:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text) 6%, transparent);
+}
+.btn-primary {
+  background: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 60%, black);
+  color: var(--on-accent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, white 30%, transparent),
+    0 2px 0 color-mix(in srgb, var(--accent) 45%, black);
+}
+.btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, white);
+  border-color: color-mix(in srgb, var(--accent) 60%, black);
+}
+.btn-danger {
+  color: var(--err);
+}
+.btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--key) 80%, var(--err) 20%);
+}
+.btn:disabled {
+  opacity: 0.45;
+  box-shadow: none;
+}
+
+.icon-btn {
+  border-radius: 3px;
+}
+.icon-btn:hover {
+  background: var(--key);
+  color: var(--text);
+}
+.icon-btn.on {
+  color: var(--accent);
+}
+
+/* Segmented switches: a row of keys, the picked one lit. */
+.seg {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  border-radius: 3px;
+  transition: none;
+}
+.seg.active {
+  background: var(--key);
+  color: var(--text);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--text) 10%, transparent),
+    0 1px 0 var(--key-edge);
+}
+.seg.active::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--led);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--led) 25%, transparent);
+}
+
+.form-tab {
+  font-size: 10.5px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.form-tab.active {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+/* Inputs: recessed windows in the casing. */
+input,
+select,
+textarea {
+  background: var(--input);
+  border: 1px solid var(--key-edge);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.45),
+    0 1px 0 color-mix(in srgb, var(--text) 5%, transparent);
+  transition: none;
+}
+input:focus,
+select:focus {
+  border-color: var(--accent);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.45),
+    0 0 0 1px var(--accent);
+}
+input[type="checkbox"],
+input[type="radio"],
+input[type="range"] {
+  accent-color: var(--accent);
+  box-shadow: none;
+}
+
+/* LEDs */
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--key-edge);
+  box-shadow: inset 0 1px 0 rgba(0, 0, 0, 0.5);
+}
+.dot.on {
+  background: var(--led);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--led) 25%, transparent);
+}
+
+.pill {
+  border-radius: 3px;
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.alert {
+  border-left: 3px solid currentColor;
+  border-radius: 3px;
+}
+
+/* ── Lists and menus ────────────────────────────────────────────────────────── */
+
+.conn-item,
+.tree-item,
+.menu-item {
+  border-radius: 3px;
+  transition: none;
+}
+.conn-item.selected,
+.tree-item.selected {
+  background: var(--selected);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.menu-item:hover,
+.menu-item:focus-visible {
+  background: var(--selected);
+}
+.menu-sep {
+  background: var(--key-edge);
+}
+
+/* ── Tabs: channel strips ───────────────────────────────────────────────────── */
+
+.tab-strip {
+  background: var(--panel);
+  border-bottom: 1px solid var(--key-edge);
+}
+.tab {
+  height: 30px;
+  border-right: 1px solid var(--key-edge);
+  font-size: 11.5px;
+  color: var(--faint);
+}
+.tab::before {
+  content: "";
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--key-edge);
+}
+.tab.active {
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.tab.active::before {
+  background: var(--led);
+}
+.tab-db {
+  font-size: 10px;
+  letter-spacing: 0.06em;
+}
+
+/* ── Grids ──────────────────────────────────────────────────────────────────── */
+
+.grid th {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  background: var(--panel);
+  border-bottom: 1px solid var(--key-edge);
+}
+.col-type {
+  font-family: var(--label);
+  text-transform: lowercase;
+  letter-spacing: 0;
+  color: var(--accent);
+  opacity: 0.75;
+}
+.grid .rownum {
+  font-family: var(--label);
+  font-size: 10.5px;
+}
+.grid tbody tr:hover td {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+.grid td[data-sel] {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.sel-stats {
+  border: 1px solid var(--key-edge);
+  border-radius: 3px;
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* ── Welcome: a maker's plate ───────────────────────────────────────────────── */
+
+.brand-logo.big {
+  width: 72px;
+  height: 72px;
+}
+.plate {
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 2px 14px;
+  margin: 10px 0 14px;
+  padding: 8px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  font-family: var(--label);
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  text-align: left;
+  color: var(--text);
+}
+.plate-model {
+  color: var(--accent);
+  font-weight: 700;
+}
+.plate-spec {
+  grid-column: 1 / -1;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+  font-size: 9.5px;
+  color: var(--muted);
+}
+.welcome h1 {
+  margin-top: 0;
+}
+
+/* ── Textures, last so no `background:` above resets them ───────────────────── */
+
+/* The dot grid on the casing behind everything that isn't a data view. */
+.main:not(.flush),
+.sidebar {
+  background-image: var(--dots);
+}
+/* Ruler ticks along the bottom of the tab strip. */
+.tab-strip {
+  background-image: var(--ticks);
+  background-position: left bottom;
+  background-size: 40px 6px;
+  background-repeat: repeat-x;
+}

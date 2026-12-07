@@ -1265,7 +1265,7 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
                             "On delete".into(),
                         ],
                         rows: s
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    .foreign_keys
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    .foreign_keys
                             .iter()
                             .map(|fk| {
                                 vec![

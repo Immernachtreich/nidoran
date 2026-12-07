@@ -62,25 +62,35 @@ pub const TOKENS: [(&str, &[(&str, &str)]); 4] = [
     ("Code", &[("sx-fn", "Functions and keys"), ("sx-num", "Numbers"), ("sx-param", "Parameters")]),
 ];
 
+/// A theme's look beyond its colours.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Skin {
+    /// app.css alone.
+    Plain,
+    /// A CRT terminal: phosphor.css, the boot screen, the ASCII banner.
+    Phosphor,
+    /// Studio hardware: instrument.css (numbered panels, keys, LEDs, dot grid).
+    Instrument,
+}
+
 pub struct Preset {
     pub id: &'static str,
     pub name: &'static str,
     pub light: bool,
-    /// Draws the app as a CRT terminal (phosphor.css, boot screen, ASCII banner), not just
-    /// recoloured.
-    pub phosphor: bool,
+    /// The look beyond colours: plain app.css, or a skin stylesheet on top of it.
+    pub skin: Skin,
     /// Shows the black-and-white logo (assets/logo-mono.svg).
     pub mono_logo: bool,
     /// Every token in [`TOKENS`], in that order.
     pub colors: [&'static str; 17],
 }
 
-pub const PRESETS: [Preset; 9] = [
+pub const PRESETS: [Preset; 11] = [
     Preset {
         id: "phosphor",
         name: "Phosphor amber",
         light: false,
-        phosphor: true,
+        skin: Skin::Phosphor,
         mono_logo: false,
         colors: [
             "#0a0702", "#0d0904", "#120c05", "#070502", "#3a2608", "#6b4510", "#ffb000", "#d08f14", "#86600f",
@@ -91,7 +101,7 @@ pub const PRESETS: [Preset; 9] = [
         id: "phosphor-green",
         name: "Phosphor green",
         light: false,
-        phosphor: true,
+        skin: Skin::Phosphor,
         mono_logo: false,
         colors: [
             "#020a04", "#030d06", "#051308", "#010603", "#0f3a1b", "#1f6b35", "#33ff66", "#22c24d", "#178a37",
@@ -102,7 +112,7 @@ pub const PRESETS: [Preset; 9] = [
         id: "matte-terminal",
         name: "Matte terminal",
         light: false,
-        phosphor: true,
+        skin: Skin::Phosphor,
         mono_logo: true,
         colors: [
             "#0a0a0a", "#0d0d0d", "#121212", "#070707", "#262626", "#3d3d3d", "#d9d6cf", "#8f8c86", "#5a5853",
@@ -110,10 +120,32 @@ pub const PRESETS: [Preset; 9] = [
         ],
     },
     Preset {
+        id: "instrument",
+        name: "Instrument",
+        light: false,
+        skin: Skin::Instrument,
+        mono_logo: true,
+        colors: [
+            "#1b1a18", "#211f1d", "#292724", "#141312", "#38352f", "#55514a", "#ece7dc", "#aaa498", "#716c62",
+            "#ff5a1f", "#f2c14e", "#3b3833", "#8fb8c9", "#ff4d4d", "#f2c14e", "#7fc8a9", "#9db4ff",
+        ],
+    },
+    Preset {
+        id: "instrument-paper",
+        name: "Instrument paper",
+        light: true,
+        skin: Skin::Instrument,
+        mono_logo: true,
+        colors: [
+            "#e9e6df", "#dedad2", "#f3f1ec", "#faf9f6", "#c9c4b9", "#a9a397", "#1d1c1a", "#5e5a52", "#8c867b",
+            "#ff5a1f", "#b07a00", "#d3cec4", "#2f6f8a", "#d43a2a", "#a8650a", "#1f7a55", "#3b5bd6",
+        ],
+    },
+    Preset {
         id: "matte",
         name: "Matte",
         light: false,
-        phosphor: false,
+        skin: Skin::Plain,
         mono_logo: true,
         colors: [
             "#0b0b0c", "#101011", "#151516", "#080809", "#232325", "#343437", "#e6e4e0", "#9a9893", "#64625e",
@@ -124,7 +156,7 @@ pub const PRESETS: [Preset; 9] = [
         id: "nidoran",
         name: "Nidoran classic",
         light: false,
-        phosphor: false,
+        skin: Skin::Plain,
         mono_logo: false,
         colors: [
             "#0e141c", "#121a25", "#16202d", "#0c1118", "#233144", "#355070", "#eee7e4", "#a39aae", "#6c6a80",
@@ -135,7 +167,7 @@ pub const PRESETS: [Preset; 9] = [
         id: "midnight",
         name: "Midnight",
         light: false,
-        phosphor: false,
+        skin: Skin::Plain,
         mono_logo: false,
         colors: [
             "#0d1117", "#11161d", "#161b22", "#0b0f14", "#232a33", "#30394a", "#e6edf3", "#9aa5b1", "#6b7480",
@@ -146,7 +178,7 @@ pub const PRESETS: [Preset; 9] = [
         id: "forest",
         name: "Forest",
         light: false,
-        phosphor: false,
+        skin: Skin::Plain,
         mono_logo: false,
         colors: [
             "#0f1512", "#131b17", "#18221d", "#0b100d", "#24322b", "#34493e", "#e6ede8", "#9fb0a6", "#6b7d72",
@@ -157,7 +189,7 @@ pub const PRESETS: [Preset; 9] = [
         id: "ember",
         name: "Ember",
         light: false,
-        phosphor: false,
+        skin: Skin::Plain,
         mono_logo: false,
         colors: [
             "#15110f", "#1b1613", "#221c18", "#100c0a", "#33291f", "#4a3a2c", "#f0e6dc", "#b3a493", "#7d6f61",
@@ -168,7 +200,7 @@ pub const PRESETS: [Preset; 9] = [
         id: "daylight",
         name: "Daylight",
         light: true,
-        phosphor: false,
+        skin: Skin::Plain,
         mono_logo: false,
         colors: [
             "#f6f7f9", "#eef0f4", "#ffffff", "#ffffff", "#d9dee6", "#b8c2d1", "#1d2430", "#5b6575", "#8a93a3",
@@ -202,9 +234,18 @@ impl Prefs {
         }
     }
 
+    /// Whether the theme is a light one.
+    pub fn light(&self) -> bool {
+        preset(&self.theme).light
+    }
+
+    pub fn skin(&self) -> Skin {
+        preset(&self.theme).skin
+    }
+
     /// Whether the theme draws the app as a CRT terminal.
     pub fn phosphor(&self) -> bool {
-        preset(&self.theme).phosphor
+        self.skin() == Skin::Phosphor
     }
 
     /// Whether the theme shows the black-and-white logo.
@@ -399,6 +440,16 @@ mod tests {
         assert!(!Prefs { theme: "nidoran".into(), ..Default::default() }.phosphor());
         let css = Prefs::default().css();
         assert!(css.contains("--text: #ffb000;") && css.contains("color-scheme: dark"));
+    }
+
+    #[test]
+    fn instrument_has_its_own_skin() {
+        let p = Prefs { theme: "instrument".into(), ..Default::default() };
+        assert_eq!(p.skin(), Skin::Instrument);
+        assert!(!p.phosphor() && p.mono_logo() && !p.light());
+        let paper = Prefs { theme: "instrument-paper".into(), ..Default::default() };
+        assert!(paper.skin() == Skin::Instrument && paper.light());
+        assert!(paper.css().contains("color-scheme: light"));
     }
 
     #[test]
