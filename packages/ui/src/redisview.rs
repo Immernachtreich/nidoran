@@ -154,7 +154,8 @@ pub fn RedisKeysPanel(open: Signal<bool>, grow: f64, conn: u64, db: String) -> E
                 }
             }
             div { class: "pane-clip",
-                div { class: "pane-body",
+                // Sticky: stays put while the list below scrolls.
+                div { class: "pane-top",
                     div { class: "pane-sub",
                         Icon { icon: LdKeyRound }
                         span { class: "conn-name", "db{db}" }
@@ -182,6 +183,8 @@ pub fn RedisKeysPanel(open: Signal<bool>, grow: f64, conn: u64, db: String) -> E
                             },
                         }
                     }
+                }
+                div { class: "pane-body",
                     if let Some(e) = error() {
                         div { class: "tree-note err",
                             Icon { icon: LdCircleAlert }

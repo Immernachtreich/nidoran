@@ -170,7 +170,8 @@ pub fn MongoCollectionsPanel(open: Signal<bool>, grow: f64, conn: u64, db: Strin
                 }
             }
             div { class: "pane-clip",
-                div { class: "pane-body",
+                // Sticky: stays put while the list below scrolls.
+                div { class: "pane-top",
                     div { class: "pane-sub",
                         Icon { icon: LdLeaf }
                         span { class: "conn-name", "{db}" }
@@ -179,6 +180,8 @@ pub fn MongoCollectionsPanel(open: Signal<bool>, grow: f64, conn: u64, db: Strin
                         value: search,
                         placeholder: "Search collections".to_string(),
                     }
+                }
+                div { class: "pane-body",
                     if let Some(name) = creating() {
                         div { class: "inline-create",
                             input {

@@ -101,6 +101,88 @@ pub fn copy_row(id: u64, key: RowKey, row: &[Option<String>], edits: &[CellEdit]
     NewRow { id, anchor: Some(key.clone()), copy_of: Some(key), values, copied: row.to_vec() }
 }
 
+/// Splits pasted text into rows of fields: tab-separated lines, as the grid copies them
+/// (and spreadsheets do). A field in double quotes may hold tabs, line breaks and doubled
+/// quotes. A trailing line break doesn't make an extra empty row.
+pub fn parse_tsv(text: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut chars = text.chars().peekable();
+    // At the start of a field, so an opening quote counts.
+    let mut fresh = true;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if fresh => {
+                fresh = false;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' if chars.peek() == Some(&'"') => {
+                            chars.next();
+                            field.push('"');
+                        }
+                        '"' => break,
+                        _ => field.push(q),
+                    }
+                }
+            }
+            '\t' => {
+                row.push(std::mem::take(&mut field));
+                fresh = true;
+            }
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' | '\r' => {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+                fresh = true;
+            }
+            _ => {
+                fresh = false;
+                field.push(c);
+            }
+        }
+    }
+    if !fresh || !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
+}
+
+/// Where pasted lines go, per line: fields matched to grid columns.
+#[derive(Debug, PartialEq)]
+pub struct Paste {
+    /// Per line, `(grid column, value)`; an empty field is None.
+    pub lines: Vec<Vec<(usize, Option<String>)>>,
+    /// Every visible column was pasted (a whole copied row), so primary keys are left to
+    /// their defaults, as when cloning a row.
+    pub whole_rows: bool,
+}
+
+/// Lines its fields up with the `visible` grid columns (indices into the table's columns,
+/// named `names`), starting at the visible column `start` (a grid column index), or at the
+/// first when a line is as wide as the grid. A first line that repeats the column names
+/// (copied with headers) is skipped.
+pub fn plan_paste(mut rows: Vec<Vec<String>>, visible: &[usize], names: &[String], start: Option<usize>) -> Paste {
+    let shown: Vec<&String> = visible.iter().filter_map(|&i| names.get(i)).collect();
+    if rows.first().is_some_and(|r| r.len() > 1 && r.iter().zip(&shown).all(|(a, b)| a == *b)) {
+        rows.remove(0);
+    }
+    let widest = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let whole_rows = widest == visible.len() && widest > 1;
+    let from = if whole_rows { 0 } else { start.and_then(|ci| visible.iter().position(|&v| v == ci)).unwrap_or(0) };
+    let lines = rows
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .zip(visible.iter().skip(from))
+                .map(|(v, &ci)| (ci, (!v.is_empty()).then_some(v)))
+                .collect()
+        })
+        .collect();
+    Paste { lines, whole_rows }
+}
+
 /// One INSERT per new row.
 pub fn inserts(rows: &[NewRow], pk: Option<&[String]>, columns: &[Column]) -> Vec<RowInsert> {
     let type_of = |name: &str| columns.iter().find(|c| c.name == name).map(|c| c.data_type.clone()).unwrap_or_default();
@@ -357,6 +439,36 @@ fn plural(n: usize) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_pasted_rows_like_the_grid_copies_them() {
+        assert_eq!(parse_tsv("1\tAda\t\n2\t\"a\tb\"\tx\r\n"), vec![
+            vec!["1".to_string(), "Ada".into(), "".into()],
+            vec!["2".into(), "a\tb".into(), "x".into()],
+        ]);
+        assert_eq!(parse_tsv("\"say \"\"hi\"\"\nthere\""), vec![vec!["say \"hi\"\nthere".to_string()]]);
+        assert!(parse_tsv("").is_empty());
+    }
+
+    #[test]
+    fn pastes_line_up_with_visible_columns() {
+        let names: Vec<String> = ["id", "name", "secret", "email"].map(String::from).to_vec();
+        // `secret` is hidden.
+        let visible = [0, 1, 3];
+        // A whole row goes from the first column, whatever cell was picked.
+        let p = plan_paste(parse_tsv("7\tAda\t"), &visible, &names, Some(3));
+        assert!(p.whole_rows);
+        assert_eq!(p.lines, vec![vec![(0, Some("7".into())), (1, Some("Ada".into())), (3, None)]]);
+        // Copied with headers: the header line is dropped.
+        let p = plan_paste(parse_tsv("id\tname\temail\n1\tB\tb@x"), &visible, &names, None);
+        assert_eq!(p.lines.len(), 1);
+        // Narrower than the grid: from the picked cell, cut at the last column.
+        let p = plan_paste(parse_tsv("Bo\tbo@x"), &visible, &names, Some(1));
+        assert!(!p.whole_rows);
+        assert_eq!(p.lines, vec![vec![(1, Some("Bo".into())), (3, Some("bo@x".into()))]]);
+        let p = plan_paste(parse_tsv("a@x\textra"), &visible, &names, Some(3));
+        assert_eq!(p.lines, vec![vec![(3, Some("a@x".into()))]]);
+    }
+
     use super::*;
 
     #[test]

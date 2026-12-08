@@ -128,7 +128,7 @@ It is a database tool in the spirit of DbGate, written in Rust. It starts quickl
 
 **Themes with character.** *Phosphor* CRT terminals (amber, green, matte) with a boot screen, an *Instrument* panel theme in dark and paper, *Matte*, the original *Nidoran classic*, and more. You can override any colour and set the text size.
 
-**Command palette.** Ctrl+Shift+P (or F1) reaches every command, tab and connection.
+**Command palette.** Ctrl+Shift+P (or F1) reaches every command, tab and connection. Every shortcut is listed under Preferences → Shortcuts.
 
 ## Shortcuts
 
@@ -142,7 +142,9 @@ It is a database tool in the spirit of DbGate, written in Rust. It starts quickl
 | `Ctrl+F` | Search columns in the current tab |
 | `Ctrl+B` | Hide/show the sidebar |
 | `Ctrl+S` | Save (preview the SQL, then `Enter` to run) |
+| `Ctrl+T` | New query on the current database |
 | `Ctrl+W` | Close tab |
+| `Ctrl+Shift+W` | Close all tabs |
 | `Ctrl+Shift+T` | Reopen the last closed tab |
 | `Ctrl+Enter` | Run the statement under the cursor |
 | `Ctrl+Shift+Enter` | Run everything |
@@ -154,6 +156,8 @@ It is a database tool in the spirit of DbGate, written in Rust. It starts quickl
 | `Ctrl+L` | Columns panel |
 | `Insert` / `Ctrl+Delete` | Add / delete rows |
 | `Ctrl+A`, `Shift+Click`, `Shift+Arrows` | Select cells |
+| `Ctrl+V` | Paste copied rows or spreadsheet cells into the grid |
+| `Ctrl+Shift+/` | Show every shortcut |
 
 </details>
 

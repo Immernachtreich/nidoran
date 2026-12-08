@@ -14,6 +14,8 @@ enum Action {
     NewQuery,
     ReopenTab,
     CloseTab,
+    CloseAllTabs,
+    Shortcuts,
     NextTab,
     PreviousTab,
     Save,
@@ -74,17 +76,19 @@ fn commands(state: AppState) -> Vec<Command> {
     // The tab Ctrl+Shift+T would reopen.
     let reopen_hint = state.data.read().closed_tabs.first().map_or(String::new(), |t| format!("Ctrl+Shift+T · {}", t.table.display));
 
+    // Where Ctrl+T would open a query.
+    let new_query_hint = state.current_db().map_or(String::new(), |(_, db)| format!("Ctrl+T · {db}"));
+
     let mut list = vec![
         Command::new("New connection", "", Action::NewConnection),
-        Command::new("New SQL query", db_hint, Action::NewQuery)
-            .unless(query_db.is_none(), "Pick a database first")
-            .unless(not_sql, "Not for Redis or MongoDB"),
+        Command::new("New query", &new_query_hint, Action::NewQuery).unless(new_query_hint.is_empty(), "Pick a database first"),
         Command::new("Redis console", db_hint, Action::OpenTool(Tool::RedisConsole))
             .unless(engine != Some(Engine::Redis), "Pick a Redis database first"),
         Command::new("MongoDB query", db_hint, Action::OpenTool(Tool::MongoQuery))
             .unless(engine != Some(Engine::Mongo), "Pick a MongoDB database first"),
         Command::new("Reopen closed tab", &reopen_hint, Action::ReopenTab).unless(reopen_hint.is_empty(), "No closed tabs"),
         Command::new("Close tab", "Ctrl+W", Action::CloseTab).unless(!tab_open, "No tab open"),
+        Command::new("Close all tabs", "Ctrl+Shift+W", Action::CloseAllTabs).unless(tabs.is_empty(), "No tab open"),
         Command::new("Next tab", "", Action::NextTab).unless(tabs.len() < 2, "Fewer than two tabs"),
         Command::new("Previous tab", "", Action::PreviousTab).unless(tabs.len() < 2, "Fewer than two tabs"),
         Command::new("Save", "Ctrl+S", Action::Save).unless(!tab_open, "No tab open"),
@@ -92,6 +96,7 @@ fn commands(state: AppState) -> Vec<Command> {
         Command::new("Toggle sidebar", "Ctrl+B", Action::ToggleSidebar),
         Command::new("Toggle columns panel", "Ctrl+L", Action::ToggleColumns),
         Command::new("Preferences", "", Action::Preferences),
+        Command::new("Keyboard shortcuts", "Ctrl+Shift+/", Action::Shortcuts),
         Command::new("Import connections", "Nidoran or DbGate", Action::ImportConnections),
         Command::new("Export config", "", Action::ExportConfig),
         Command::new("Query log", "", Action::QueryLog),
@@ -123,11 +128,9 @@ fn run(state: AppState, action: Action) {
     let open = |mut flag: Signal<bool>| flag.set(true);
     match action {
         Action::NewConnection => state.new_connection(None),
-        Action::NewQuery => {
-            if let Some((conn, db)) = state.selected_db.peek().clone() {
-                state.open_query(conn, db, String::new());
-            }
-        }
+        Action::NewQuery => state.new_query(),
+        Action::CloseAllTabs => state.close_all_tabs(),
+        Action::Shortcuts => state.show_shortcuts(),
         Action::ReopenTab => state.reopen_closed(0),
         Action::CloseTab => {
             if let Some(id) = *state.active_tab.peek() {

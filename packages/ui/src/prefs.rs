@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use dioxus::prelude::*;
 use dioxus_free_icons::{
-    icons::ld_icons::{LdCheck, LdRotateCcw, LdX},
+    icons::ld_icons::{LdCheck, LdKeyboard, LdPalette, LdRotateCcw, LdSettings2, LdX},
     Icon,
 };
 use serde::{Deserialize, Serialize};
@@ -274,6 +274,82 @@ impl Prefs {
 
 /// Theme presets, colour overrides and text size. Changes apply live and are saved
 /// when committed (a picked colour, a released slider).
+/// The Preferences dialog's tabs. Kept in `AppState.prefs_tab`, so the palette and
+/// Ctrl+Shift+/ can open the dialog on Shortcuts.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PrefsTab {
+    Theme,
+    General,
+    Shortcuts,
+}
+
+/// Theme groups in the Theme tab, by skin.
+const STYLES: [(Skin, &str); 3] = [(Skin::Phosphor, "Terminal"), (Skin::Instrument, "Instrument"), (Skin::Plain, "Classic")];
+
+/// Every keyboard shortcut, by where it works, for the Shortcuts tab. Keep in step with
+/// `SHORTCUTS` (app.rs), `GRID_NAV` (table.rs) and the editor bridge (query.rs).
+pub const KEYS: [(&str, &[(&str, &str)]); 4] = [
+    (
+        "Anywhere",
+        &[
+            ("Ctrl+Shift+P / F1", "Command palette"),
+            ("Ctrl+T", "New query on the current database"),
+            ("Ctrl+W", "Close tab"),
+            ("Ctrl+Shift+W", "Close all tabs"),
+            ("Ctrl+Shift+T", "Reopen the last closed tab"),
+            ("Ctrl+S", "Save (preview the SQL, then Enter to run)"),
+            ("Ctrl+P", "Search tables"),
+            ("Ctrl+F", "Search columns in the current tab"),
+            ("Ctrl+B", "Hide or show the sidebar"),
+            ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo grid changes"),
+            ("Ctrl+Shift+/", "Keyboard shortcuts"),
+            ("Escape", "Close a dialog or menu"),
+        ],
+    ),
+    (
+        "SQL editor",
+        &[
+            ("Ctrl+Enter", "Run the selection, or the statement at the cursor"),
+            ("Ctrl+Shift+Enter", "Run every statement"),
+            ("Ctrl+Space", "Autocomplete"),
+            ("Tab", "Next {{placeholder}} of a snippet"),
+            ("Ctrl+/", "Comment or uncomment lines"),
+            ("Ctrl+Shift+F", "Format"),
+            ("Ctrl+F / Ctrl+H", "Find / replace"),
+            ("Ctrl+G", "Go to line"),
+        ],
+    ),
+    (
+        "Data grid",
+        &[
+            ("Arrows", "Move between cells"),
+            ("Shift+Arrows / Shift+Click", "Select cells"),
+            ("Ctrl+A", "Select all"),
+            ("Shift+Space / Ctrl+Space", "Select whole rows / columns"),
+            ("Ctrl+C", "Copy the selected cells"),
+            ("F3", "View the full cell value"),
+            ("F4", "Form view"),
+            ("F5 / Ctrl+R", "Refresh"),
+            ("Ctrl+Shift+R", "Toggle auto refresh"),
+            ("Ctrl+L", "Columns panel"),
+            ("Insert", "Add a row"),
+            ("Ctrl+Delete", "Delete the selected rows"),
+            ("Ctrl+Shift+C", "Clone the selected rows"),
+            ("Ctrl+0", "Set NULL"),
+            ("Ctrl+H", "Hide the column"),
+            ("Ctrl+Shift+F / Ctrl+Shift+E", "Filter by the selected value / clear the filter"),
+        ],
+    ),
+    (
+        "Dialogs",
+        &[
+            ("Enter", "Run the previewed SQL in the save dialog"),
+            ("Escape", "Cancel"),
+            ("↑ / ↓", "Command history in the Redis console"),
+        ],
+    ),
+];
+
 #[component]
 pub fn PrefsDialog(open: Signal<bool>) -> Element {
     let state = use_context::<AppState>();
@@ -281,6 +357,7 @@ pub fn PrefsDialog(open: Signal<bool>) -> Element {
     let prefs = data.read().prefs.clone();
     // Shown while dragging; applied on release, since zooming under the pointer moves the slider.
     let mut size = use_signal(|| prefs.text_size());
+    let mut tab = state.prefs_tab;
     let save = move || state.update(|_| {});
     let mut close = move || {
         save();
@@ -311,38 +388,103 @@ pub fn PrefsDialog(open: Signal<bool>) -> Element {
                     Icon { icon: LdX }
                 }
             }
-            div { class: "prefs-body",
-                span { class: "section-label", "Theme" }
-                div { class: "theme-list",
-                    for p in PRESETS.iter() {
-                        button {
-                            key: "{p.id}",
-                            class: if prefs.theme == p.id { "theme-card on" } else { "theme-card" },
-                            title: "Use the {p.name} theme (resets custom colours)",
-                            // Picking a theme starts over from its colours.
-                            onclick: move |_| {
-                                state
-                                    .update(|d| {
-                                        d.prefs.theme = p.id.into();
-                                        d.prefs.colors.clear();
-                                    })
-                            },
-                            span {
-                                class: "theme-swatches",
-                                style: "background: {p.colors[0]}",
-                                for c in [p.colors[9], p.colors[10], p.colors[11], p.colors[6]] {
-                                    span { style: "background: {c}" }
+            div { class: "segmented prefs-tabs", role: "tablist",
+                button {
+                    class: if tab() == PrefsTab::Theme { "seg active" } else { "seg" },
+                    role: "tab",
+                    onclick: move |_| tab.set(PrefsTab::Theme),
+                    Icon { icon: LdPalette }
+                    "Theme"
+                }
+                button {
+                    class: if tab() == PrefsTab::General { "seg active" } else { "seg" },
+                    role: "tab",
+                    onclick: move |_| tab.set(PrefsTab::General),
+                    Icon { icon: LdSettings2 }
+                    "General"
+                }
+                button {
+                    class: if tab() == PrefsTab::Shortcuts { "seg active" } else { "seg" },
+                    role: "tab",
+                    onclick: move |_| tab.set(PrefsTab::Shortcuts),
+                    Icon { icon: LdKeyboard }
+                    "Shortcuts"
+                }
+            }
+            div { class: "prefs-body", hidden: tab() != PrefsTab::Theme,
+                for (skin, style) in STYLES {
+                    div { key: "{style}", class: "theme-style",
+                        span { class: "section-label", "{style}" }
+                        div { class: "theme-list",
+                            for p in PRESETS.iter().filter(|p| p.skin == skin) {
+                                button {
+                                    key: "{p.id}",
+                                    class: if prefs.theme == p.id { "theme-card on" } else { "theme-card" },
+                                    title: "Use the {p.name} theme (resets custom colours)",
+                                    // Picking a theme starts over from its colours.
+                                    onclick: move |_| {
+                                        state
+                                            .update(|d| {
+                                                d.prefs.theme = p.id.into();
+                                                d.prefs.colors.clear();
+                                            })
+                                    },
+                                    span {
+                                        class: "theme-swatches",
+                                        style: "background: {p.colors[0]}",
+                                        for c in [p.colors[9], p.colors[10], p.colors[11], p.colors[6]] {
+                                            span { style: "background: {c}" }
+                                        }
+                                    }
+                                    span { class: "theme-name",
+                                        if prefs.theme == p.id {
+                                            Icon { icon: LdCheck }
+                                        }
+                                        "{p.name}"
+                                    }
                                 }
-                            }
-                            span { class: "theme-name",
-                                if prefs.theme == p.id {
-                                    Icon { icon: LdCheck }
-                                }
-                                "{p.name}"
                             }
                         }
                     }
                 }
+                div { class: "prefs-row",
+                    span { class: "section-label", "Colours" }
+                    span { class: "spacer" }
+                    button {
+                        class: "btn",
+                        disabled: prefs.colors.is_empty(),
+                        onclick: move |_| state.update(|d| d.prefs.colors.clear()),
+                        Icon { icon: LdRotateCcw }
+                        "Reset to theme"
+                    }
+                }
+                for (group, list) in TOKENS {
+                    div { key: "{group}", class: "color-group",
+                        span { class: "muted color-group-name", "{group}" }
+                        for (token, label) in list.iter().copied() {
+                            label { key: "{token}", class: "color-field",
+                                input {
+                                    r#type: "color",
+                                    value: prefs.color(token),
+                                    oninput: move |e| {
+                                        data.write().prefs.colors.insert(token.into(), e.value());
+                                    },
+                                    onchange: move |_| save(),
+                                }
+                                span { "{label}" }
+                                if prefs.colors.contains_key(token) {
+                                    span {
+                                        class: "muted",
+                                        title: "Changed from the theme",
+                                        "•"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: "prefs-body", hidden: tab() != PrefsTab::General,
                 div { class: "prefs-row",
                     span { class: "section-label", "Text size" }
                     input {
@@ -381,38 +523,24 @@ pub fn PrefsDialog(open: Signal<bool>) -> Element {
                         "Reopen the tabs from last time"
                     }
                 }
-                div { class: "prefs-row",
-                    span { class: "section-label", "Colours" }
-                    span { class: "spacer" }
-                    button {
-                        class: "btn",
-                        disabled: prefs.colors.is_empty(),
-                        onclick: move |_| state.update(|d| d.prefs.colors.clear()),
-                        Icon { icon: LdRotateCcw }
-                        "Reset to theme"
-                    }
-                }
-                for (group, list) in TOKENS {
-                    div { key: "{group}", class: "color-group",
-                        span { class: "muted color-group-name", "{group}" }
-                        for (token, label) in list.iter().copied() {
-                            label { key: "{token}", class: "color-field",
-                                input {
-                                    r#type: "color",
-                                    value: prefs.color(token),
-                                    oninput: move |e| {
-                                        data.write().prefs.colors.insert(token.into(), e.value());
-                                    },
-                                    onchange: move |_| save(),
-                                }
-                                span { "{label}" }
-                                if prefs.colors.contains_key(token) {
-                                    span {
-                                        class: "muted",
-                                        title: "Changed from the theme",
-                                        "•"
+            }
+            div { class: "prefs-body", hidden: tab() != PrefsTab::Shortcuts,
+                for (group, keys) in KEYS {
+                    div { key: "{group}", class: "keys-group",
+                        span { class: "section-label", "{group}" }
+                        for (combo, what) in keys.iter().copied() {
+                            div { key: "{combo}{what}", class: "keys-row",
+                                span { class: "keys-combo",
+                                    for (i, k) in combo.split(" / ").enumerate() {
+                                        if i > 0 {
+                                            span { class: "muted", "/" }
+                                        }
+                                        for part in k.split('+') {
+                                            kbd { "{part}" }
+                                        }
                                     }
                                 }
+                                span { class: "keys-what", "{what}" }
                             }
                         }
                     }

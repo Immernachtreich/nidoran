@@ -210,6 +210,20 @@ svg {
   padding: 0 10px 12px;
   overflow-y: auto;
 }
+.pane-top {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 10px;
+}
+.pane-top .search {
+  margin-bottom: 4px;
+}
+.saved-bottom {
+  margin-top: auto;
+  padding-top: 8px;
+}
 .pane-divider {
   position: relative;
   height: 1px;
@@ -1432,9 +1446,11 @@ select:focus {
   .shell > .mobile-bar {
     display: flex;
   }
+  /* Above the content and its pop-ups (≤ 31), below dialogs and the palette (≥ 40), so a
+     dialog opened while the drawer is out shows in front of it. */
   .sidebar {
     position: fixed;
-    z-index: 51;
+    z-index: 33;
     top: 0;
     bottom: 0;
     left: 0;
@@ -3319,6 +3335,18 @@ th:hover .col-menu-btn,
 /* Preferences dialog */
 .modal.prefs {
   width: min(560px, calc(100vw - 32px));
+  /* Same height on both tabs, so switching doesn't make the dialog jump. */
+  height: 76vh;
+}
+.prefs-tabs {
+  flex-shrink: 0;
+}
+.prefs-tabs .seg svg {
+  width: 14px;
+  height: 14px;
+}
+.prefs-body[hidden] {
+  display: none;
 }
 .prefs-body {
   display: flex;
@@ -3386,6 +3414,50 @@ th:hover .col-menu-btn,
 .prefs-value {
   width: 40px;
   text-align: right;
+}
+.theme-style {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.theme-style .section-label {
+  color: var(--faint);
+}
+.keys-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 8px;
+}
+.keys-group .section-label {
+  margin-bottom: 4px;
+}
+.keys-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 46%) 1fr;
+  align-items: center;
+  gap: 12px;
+  padding: 3px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+.keys-combo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+}
+.keys-combo kbd {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--input);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+}
+.keys-what {
+  color: var(--muted);
 }
 .color-group {
   display: grid;
@@ -3482,7 +3554,7 @@ th:hover .col-menu-btn,
   display: none;
   position: fixed;
   inset: 0;
-  z-index: 50;
+  z-index: 32;
   background: rgba(0, 0, 0, 0.45);
 }
 

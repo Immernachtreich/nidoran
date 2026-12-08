@@ -147,6 +147,7 @@ pub(crate) struct AppState {
     pub log_open: Signal<bool>,
     pub history_open: Signal<bool>,
     pub prefs_open: Signal<bool>,
+    pub prefs_tab: Signal<crate::prefs::PrefsTab>,
     /// Current SQL of each query tab, by tab id, kept by `QueryView` so a closed query tab
     /// is remembered with what was typed. Only read when a tab closes.
     pub query_texts: Signal<HashMap<u64, String>>,
@@ -430,6 +431,51 @@ impl AppState {
         }
     }
 
+    /// Open Preferences on the Shortcuts tab.
+    pub fn show_shortcuts(self) {
+        let (mut tab, mut open) = (self.prefs_tab, self.prefs_open);
+        tab.set(crate::prefs::PrefsTab::Shortcuts);
+        open.set(true);
+    }
+
+    /// Close every tab without unsaved edits. Tabs with unsaved edits stay open, and the
+    /// first of them asks whether to discard its edits.
+    pub fn close_all_tabs(mut self) {
+        let ids: Vec<u64> = self.tabs.peek().iter().map(|t| t.id).collect();
+        let dirty = self.dirty_tabs.peek().clone();
+        for &id in ids.iter().filter(|id| !dirty.contains(id)) {
+            self.discard_tab(id);
+        }
+        if let Some(&id) = ids.iter().find(|id| dirty.contains(id)) {
+            self.active_tab.set(Some(id));
+            self.form_open.set(false);
+            self.close_tab(id);
+        }
+    }
+
+    /// The connection and database a new query should go to: the active tab's, else the one
+    /// picked in the sidebar. Only open connections count.
+    pub fn current_db(self) -> Option<(u64, String)> {
+        let sessions = self.sessions.peek();
+        let from_tab = (!*self.form_open.peek())
+            .then(|| *self.active_tab.peek())
+            .flatten()
+            .and_then(|id| self.tabs.peek().iter().find(|t| t.id == id).map(|t| (t.conn, t.table.database.clone())));
+        from_tab.or_else(|| self.selected_db.peek().clone()).filter(|(conn, _)| sessions.contains_key(conn))
+    }
+
+    /// Ctrl+T: a new query on [`Self::current_db`]: a SQL tab, the Redis console or a
+    /// MongoDB query tab, by engine.
+    pub fn new_query(self) {
+        let Some((conn, db)) = self.current_db() else { return };
+        let Some(engine) = self.sessions.peek().get(&conn).map(|s| s.config.engine) else { return };
+        match engine {
+            Engine::Redis => self.open_tool(conn, db, Tool::RedisConsole),
+            Engine::Mongo => self.open_tool(conn, db, Tool::MongoQuery),
+            _ => self.open_query(conn, db, String::new()),
+        }
+    }
+
     /// Close a tab, dropping any unsaved edits. The active tab passes to its
     /// right-hand neighbour, else its left.
     pub fn discard_tab(mut self, id: u64) {
@@ -615,6 +661,9 @@ fn closed_tab(tab: Tab, text: Option<String>) -> Option<ClosedTab> {
 /// Ctrl/Cmd+B: sent to Rust to hide or show the sidebar.
 /// Ctrl/Cmd+W: sent to Rust to close the active tab.
 /// Ctrl/Cmd+Shift+T: sent to Rust to reopen the last closed tab.
+/// Ctrl/Cmd+T: sent to Rust to open a new query (`AppState::new_query`).
+/// Ctrl/Cmd+Shift+W: sent to Rust to close every tab (`AppState::close_all_tabs`).
+/// Ctrl/Cmd+Shift+/: sent to Rust to show the keyboard shortcuts (Preferences, Shortcuts tab).
 /// Ctrl/Cmd+S: sent to Rust to save the active structure tab.
 /// Ctrl/Cmd+Shift+P or F1: sent to Rust to open the command palette.
 const SHORTCUTS: &str = r#"
@@ -642,6 +691,25 @@ if (!window.__nidoranFit) {
   }).observe(document.body, { childList: true, subtree: true });
 }
 document.addEventListener('keydown', (e) => {
+  // Objects pane: Down from the search box goes to the first match, then Up/Down move
+  // between the listed items (Enter opens one); Up from the first goes back to the search.
+  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+    const pane = e.target.closest && e.target.closest('.objects-pane');
+    if (pane) {
+      const items = [...pane.querySelectorAll('.pane-body [tabindex="0"]')].filter((el) => el.offsetParent !== null);
+      const search = pane.querySelector('.pane-top input[type=search]');
+      const at = items.indexOf(e.target);
+      let next = null;
+      if (e.target === search) next = e.key === 'ArrowDown' ? items[0] : null;
+      else if (at >= 0) next = e.key === 'ArrowDown' ? items[at + 1] : (at === 0 ? search : items[at - 1]);
+      if (next) {
+        e.preventDefault();
+        next.focus();
+        next.scrollIntoView({ block: 'nearest' });
+      }
+      if (e.target === search || at >= 0) return;
+    }
+  }
   if (e.key === 'F1' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
     e.preventDefault();
     dioxus.send('palette');
@@ -668,6 +736,16 @@ document.addEventListener('keydown', (e) => {
     dioxus.send('reopen-tab');
     return;
   }
+  if (e.shiftKey && key === 'w') {
+    e.preventDefault();
+    dioxus.send('close-all');
+    return;
+  }
+  if (e.shiftKey && (key === '?' || key === '/')) {
+    e.preventDefault();
+    dioxus.send('shortcuts');
+    return;
+  }
   if (e.shiftKey) return;
   // Let the re-render land before focusing.
   const focusSearch = (root) => setTimeout(() => {
@@ -692,6 +770,9 @@ document.addEventListener('keydown', (e) => {
   } else if (key === 'w') {
     e.preventDefault();
     dioxus.send('close-tab');
+  } else if (key === 't') {
+    e.preventDefault();
+    dioxus.send('new-query');
   } else if (key === 's') {
     e.preventDefault();
     dioxus.send('save');
@@ -852,6 +933,7 @@ pub fn App() -> Element {
             log_open: Signal::new(false),
             history_open: Signal::new(false),
             prefs_open: Signal::new(false),
+            prefs_tab: Signal::new(crate::prefs::PrefsTab::Theme),
             query_texts: Signal::new(HashMap::new()),
         }
     });
@@ -912,6 +994,20 @@ pub fn App() -> Element {
             }
             if command == "reopen-tab" {
                 state.reopen_closed(0);
+                continue;
+            }
+            if command == "new-query" {
+                state.new_query();
+                continue;
+            }
+            if command == "close-all" {
+                if !*state.form_open.peek() {
+                    state.close_all_tabs();
+                }
+                continue;
+            }
+            if command == "shortcuts" {
+                state.show_shortcuts();
                 continue;
             }
             if command == "undo" || command == "redo" {

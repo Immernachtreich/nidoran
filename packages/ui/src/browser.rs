@@ -324,7 +324,8 @@ fn SqlObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
             }
             // Body stays mounted so the pane can animate shut.
             div { class: "pane-clip",
-                div { class: "pane-body",
+                // Sticky: stays put while the list below scrolls.
+                div { class: "pane-top",
                     div { class: "pane-sub",
                         Icon { icon: LdDatabase }
                         span { class: "conn-name", "{db}" }
@@ -334,7 +335,8 @@ fn SqlObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                         value: query,
                         placeholder: "Search tables, views…  (Ctrl+P)",
                     }
-                    SavedQueries { conn, database: db.clone(), filter: q.clone() }
+                }
+                div { class: "pane-body",
                     match groups {
                         None => rsx! {
                             Loading { text: "Loading objects…" }
@@ -408,6 +410,10 @@ fn SqlObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                                 }
                             }
                         },
+                    }
+                    // Last, after the objects; pushed to the bottom when the list is short.
+                    div { class: "saved-bottom",
+                        SavedQueries { conn, database: db.clone(), filter: q.clone() }
                     }
                 }
             }

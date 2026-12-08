@@ -612,6 +612,63 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                         }
                     }
                 }
+                // Ctrl+V: tab-separated lines (a copied row, or cells from a spreadsheet) fill
+                // the cell's row from that column on; a whole copied row fills the row from
+                // the first column. Lines past the picked row go into existing rows below
+                // it, then into new rows.
+                "paste" => {
+                    let Some(text) = m.text.filter(|_| !locked()) else { continue };
+                    let names: Vec<String> = columns.peek().iter().map(|c| c.name.clone()).collect();
+                    let hidden_now = hidden.peek().clone();
+                    let visible: Vec<usize> = (0..names.len()).filter(|&i| !hidden_now.contains(&names[i])).collect();
+                    let plan = crate::rowedit::plan_paste(crate::rowedit::parse_tsv(&text), &visible, &names, m.ci);
+                    let pk = primary_key.peek().clone().flatten().unwrap_or_default();
+                    let skip_pk = |ci: usize| plan.whole_rows && pk.contains(&names[ci]);
+                    let types: Vec<String> = columns.peek().iter().map(|c| c.data_type.clone()).collect();
+                    let loaded_count = rows.peek().len();
+                    let target_new = m.news.first().copied();
+                    let target_row = if target_new.is_some() { None } else { m.rows.first().copied() };
+                    for (k, line) in plan.lines.into_iter().enumerate() {
+                        let new_value = |v: Option<String>| match v {
+                            Some(v) => NewValue::Value(Some(v)),
+                            None => NewValue::Default,
+                        };
+                        // The picked new row takes the first line.
+                        if let (0, Some(rid)) = (k, target_new) {
+                            if let Some(r) = new_rows.write().iter_mut().find(|r| r.id == rid) {
+                                for (ci, v) in line.into_iter().filter(|(ci, _)| !skip_pk(*ci)) {
+                                    if let Some(slot) = r.values.get_mut(ci) {
+                                        *slot = new_value(v);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        // Existing rows from the picked one down.
+                        // (Without a primary key they can't be edited; those lines are dropped.)
+                        if let Some(i) = target_row.map(|t| t + k).filter(|&i| i < loaded_count) {
+                            let Some(Some(key)) = keys_of(i) else { continue };
+                            if deleted.peek().contains(&key) {
+                                continue;
+                            }
+                            let row = rows.peek()[i].clone();
+                            for (ci, v) in line.into_iter().filter(|(ci, _)| !skip_pk(*ci)) {
+                                let loaded = row.get(ci).cloned().flatten();
+                                if editable(&types[ci], loaded.as_deref()) {
+                                    record(&mut edits.write(), key.clone(), &names[ci], loaded, v);
+                                }
+                            }
+                            continue;
+                        }
+                        let mut values = vec![NewValue::Default; names.len()];
+                        for (ci, v) in line.into_iter().filter(|(ci, _)| !skip_pk(*ci)) {
+                            values[ci] = new_value(v);
+                        }
+                        let id = next_new();
+                        next_new += 1;
+                        new_rows.write().push(NewRow { id, anchor: None, copy_of: None, values, copied: Vec::new() });
+                    }
+                }
                 "hide" => {
                     if let Some(col) = column {
                         hidden.write().insert(col.name);
@@ -1665,6 +1722,9 @@ pub(crate) struct GridAction {
     pub rows: Vec<usize>,
     pub news: Vec<u64>,
     pub ci: Option<usize>,
+    /// Pasted text (`paste`).
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 /// Receives the actions of the grid marked `data-grid="{grid_id}"`.
@@ -2520,6 +2580,28 @@ if (!window.__nidoranGridNav) {
       e.preventDefault();
       copyText(rows.length ? delimited('\t', rows, null, selCols(tbody)) : quote('\t')(cellValue(td)));
       flash(rows.length ? selCells(tbody) : [td]);
+      return;
+    }
+    // Ctrl+V: the browser only pastes into text fields, so let it paste into a hidden
+    // one, then hand the text to Rust (`paste`), aimed at this cell.
+    if (ctrl && !e.shiftKey && e.key.toLowerCase() === 'v') {
+      const grid = td.closest('[data-grid]');
+      // Not in the form view (a row per column).
+      if (!grid || td.parentElement.dataset.ci !== undefined) return;
+      const ta = Object.assign(document.createElement('textarea'), { className: 'paste-catcher' });
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+      document.body.appendChild(ta);
+      ta.focus();
+      setTimeout(() => {
+        const text = ta.value;
+        ta.remove();
+        td.focus({ preventScroll: true });
+        const f = window.__nidoranGrids && window.__nidoranGrids[grid.dataset.grid];
+        if (!f || !text) return;
+        const tr = td.parentElement;
+        const id = (k) => (tr.dataset[k] !== undefined ? [Number(tr.dataset[k])] : []);
+        f({ a: 'paste', rows: id('row'), news: id('new'), ci: colIndex(td), text });
+      }, 0);
       return;
     }
     if (ctrl && !e.shiftKey && e.key.toLowerCase() === 'a') {
