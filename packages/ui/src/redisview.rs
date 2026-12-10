@@ -504,8 +504,10 @@ fn NewKeyDialog(conn: u64, db: String, on_close: EventHandler<Option<String>>) -
 enum Op {
     SetString(String),
     /// Entry being changed (field/member/index; None: new), then the two fields.
+    /// For lists the first field is the value loaded for that index (see `Redis::put`).
     Put(Option<String>, String, String),
-    Remove(String),
+    /// The entry, and for lists the value loaded for that index.
+    Remove(String, String),
     Ttl(Option<u64>),
     Rename(String),
     Delete,
@@ -526,7 +528,7 @@ fn describe(key: &str, kind: &str, op: &Op) -> String {
             "zset" => format!("ZADD {key} {b} {a}"),
             _ => format!("XADD {key} * {b}"),
         },
-        Op::Remove(e) => match kind {
+        Op::Remove(e, _) => match kind {
             "hash" => format!("HDEL {key} {e}"),
             "set" => format!("SREM {key} {e}"),
             "zset" => format!("ZREM {key} {e}"),
@@ -544,7 +546,7 @@ async fn apply(r: &Redis, db: i64, key: &str, kind: &str, op: &Op) -> Result<(),
     match op {
         Op::SetString(v) => r.set_string(db, key, v).await,
         Op::Put(old, a, b) => r.put(db, key, kind, old.as_deref(), a, b).await,
-        Op::Remove(e) => r.remove(db, key, kind, e).await,
+        Op::Remove(e, expected) => r.remove(db, key, kind, e, expected).await,
         Op::Ttl(s) => r.set_ttl(db, key, *s).await,
         Op::Rename(to) => r.rename(db, key, to).await,
         Op::Delete => r.delete(db, &[key.to_string()]).await.map(drop),
@@ -881,14 +883,20 @@ pub fn RedisKeyView(id: u64, conn: u64, db: String, name: String, visible: bool)
                         .and_then(|r| r.first())
                         .cloned()
                         .unwrap_or_default();
-                    let partial = p.total > original.len() as u64;
+                    let partial = p.partial;
                     let shown = draft().unwrap_or_else(|| original.clone());
                     rsx! {
                         div { class: "string-editor",
                             if partial {
                                 div { class: "alert",
                                     Icon { icon: LdCircleAlert }
-                                    span { "Showing the first megabyte of {p.total} bytes; edit larger values in the console." }
+                                    span {
+                                        if p.total > 1_048_576 {
+                                            "Showing the first megabyte of {p.total} bytes; edit larger values in the console."
+                                        } else {
+                                            "This value isn't plain text (binary bytes are shown as �), so it can't be edited here; use the console."
+                                        }
+                                    }
                                 }
                             }
                             textarea {
@@ -990,7 +998,16 @@ pub fn RedisKeyView(id: u64, conn: u64, db: String, name: String, visible: bool)
                                         .set(
                                             Some(
                                                 match kind.as_str() {
-                                                    "list" | "stream" => {
+                                                    // A list's loaded value goes in `a` (not shown) so
+                                                    // the write can check the slot still holds it.
+                                                    "list" => {
+                                                        Entry {
+                                                            old: Some(first),
+                                                            a: second.clone(),
+                                                            b: second,
+                                                        }
+                                                    }
+                                                    "stream" => {
                                                         Entry {
                                                             old: Some(first),
                                                             a: String::new(),
@@ -1066,7 +1083,8 @@ pub fn RedisKeyView(id: u64, conn: u64, db: String, name: String, visible: bool)
                                             onclick: {
                                                 let request = request.clone();
                                                 let old = e.old.clone().unwrap_or_default();
-                                                move |_| request(Op::Remove(old.clone()))
+                                                let loaded = e.a.clone();
+                                                move |_| request(Op::Remove(old.clone(), loaded.clone()))
                                             },
                                             Icon { icon: LdTrash2 }
                                             "Remove"

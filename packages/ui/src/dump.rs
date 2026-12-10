@@ -17,8 +17,8 @@ use dioxus_free_icons::{
 
 use crate::{
     app::AppState,
-    dataexport::insert_sql,
-    db::{is_binary, is_numeric, Column, Engine, ObjectKind, Pool, QuerySession, RowSink, RunId, Safety, TableRef},
+    dataexport::{insert_into, literal},
+    db::{is_binary, is_numeric, quote_ident, quote_mysql, Column, Engine, ObjectKind, Pool, QuerySession, RowSink, RunId, Safety, TableRef},
     importwizard::FilePickerButton,
     schemacompare::{plan_create, Phase, TablePlan},
 };
@@ -27,7 +27,9 @@ use crate::{
 struct DumpSink<'a> {
     out: &'a mut BufWriter<std::fs::File>,
     engine: Engine,
-    table: TableRef,
+    /// The table as the INSERTs name it: not database-qualified, so a restore writes into
+    /// the database it runs in (the CREATEs aren't qualified either).
+    target: String,
     columns: Vec<Column>,
     numeric: Vec<bool>,
     binary: Vec<bool>,
@@ -42,7 +44,14 @@ impl RowSink for DumpSink<'_> {
     }
 
     fn row(&mut self, values: Vec<Option<String>>) -> Result<(), String> {
-        let line = insert_sql(self.engine, &self.table, &self.columns, &self.numeric, &self.binary, &values);
+        let quote = if self.engine == Engine::MySql { quote_mysql } else { quote_ident };
+        let names: Vec<String> = self.columns.iter().map(|c| quote(&c.name)).collect();
+        let literals: Vec<String> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| literal(self.engine, v.as_deref(), self.numeric[i], self.binary[i]))
+            .collect();
+        let line = insert_into(&self.target, &names, &literals);
         self.out.write_all(line.as_bytes()).map_err(|e| e.to_string())
     }
 }
@@ -74,11 +83,13 @@ pub async fn dump(
     mut progress: impl FnMut(usize),
 ) -> Result<u64, String> {
     let mut plans = Vec::new();
+    let mut structures = Vec::new();
     for t in tables {
         let structure = pool.structure(t).await?;
         let ddl = pool.create_ddl(t).await?;
         // The target of a dump is "the same table", so the plan is written for `t` itself.
         plans.push(plan_create(engine, t, &structure, ddl));
+        structures.push(structure);
     }
     let order = creation_order(&plans);
     let file = std::fs::File::create(path).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
@@ -105,8 +116,32 @@ pub async fn dump(
         for (n, &i) in order.iter().enumerate() {
             let t = &tables[i];
             w(&mut out, &format!("-- Data: {}\n", t.display))?;
-            let mut sink = DumpSink { out: &mut out, engine, table: t.clone(), columns: Vec::new(), numeric: Vec::new(), binary: Vec::new() };
-            rows += pool.export_rows(t, &[], None, None, &mut sink).await?;
+            let target = match engine {
+                Engine::Postgres => crate::structure::relation(t, engine),
+                Engine::MySql => quote_mysql(&t.name),
+                _ => quote_ident(&t.name),
+            };
+            // Generated columns can't be inserted into; they're computed again on restore.
+            let columns = &structures[i].columns;
+            let insertable: Vec<String> = columns.iter().filter(|c| c.computed.trim().is_empty()).map(|c| c.name.clone()).collect();
+            let only = (insertable.len() < columns.len()).then_some(insertable.as_slice());
+            let mut sink = DumpSink { out: &mut out, engine, target: target.clone(), columns: Vec::new(), numeric: Vec::new(), binary: Vec::new() };
+            rows += pool.export_rows(t, &[], None, only, &mut sink).await?;
+            // Postgres sequences (serial and identity columns) carry on after the restored
+            // rows, so the next insert doesn't collide with them.
+            if engine == Engine::Postgres {
+                let table_literal = literal(engine, Some(&target), false, false);
+                for c in columns.iter().filter(|c| !c.identity.is_empty() || c.default.starts_with("nextval(")) {
+                    let col = quote_ident(&c.name);
+                    let col_literal = literal(engine, Some(&c.name), false, false);
+                    w(
+                        &mut out,
+                        &format!(
+                            "SELECT setval(pg_get_serial_sequence({table_literal}, {col_literal}), COALESCE(MAX({col}), 0) + 1, false) FROM {target};\n"
+                        ),
+                    )?;
+                }
+            }
             w(&mut out, "\n")?;
             progress(n + 1);
         }
@@ -412,7 +447,8 @@ mod tests {
         assert_eq!(rows, 2);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.find("CREATE TABLE parent").unwrap() < text.find("CREATE TABLE child").unwrap(), "{text}");
-        assert!(text.find("INSERT INTO \"main\".\"parent\"").unwrap() < text.find("INSERT INTO \"main\".\"child\"").unwrap());
+        // Not database-qualified, so a restore writes into the database it runs in.
+        assert!(text.find("INSERT INTO \"parent\"").unwrap() < text.find("INSERT INTO \"child\"").unwrap(), "{text}");
 
         let (target, _, _) = connect(&open(&dst)).await.unwrap();
         let session = QuerySession::default();

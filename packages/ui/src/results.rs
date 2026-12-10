@@ -49,6 +49,7 @@ pub fn ResultGrid(
     let applied = use_signal(HashMap::<String, String>::new);
     let flash = use_signal(|| None::<String>);
     let grid_id = use_hook(|| NEXT_GRID_ID.fetch_add(1, AtomicOrdering::Relaxed));
+    crate::table::use_grid_cleanup(grid_id);
     let mut panel_open = state.columns_panel_open;
 
     let columns: Vec<Column> = out
@@ -105,6 +106,14 @@ pub fn ResultGrid(
     let values = use_signal(|| out.rows.clone());
     let names = use_signal(|| out.columns.clone());
     let types = use_signal(|| out.types.iter().map(|t| t.to_lowercase()).collect::<Vec<_>>());
+    // Kept in step with new rows for the same grid (Server activity refreshes in place), so
+    // the menu actions read what's on screen.
+    if *values.peek() != out.rows || *names.peek() != out.columns {
+        let (mut values, mut names, mut types) = (values, names, types);
+        values.set(out.rows.clone());
+        names.set(out.columns.clone());
+        types.set(out.types.iter().map(|t| t.to_lowercase()).collect());
+    }
     let viewing = use_signal(|| None::<CellView>);
     let mut chart_open = use_signal(|| false);
     use_future(move || async move {
@@ -322,6 +331,7 @@ pub fn ResultGrid(
                                             JsonCell {
                                                 class: if flashing.as_ref() == Some(&columns[ci].name) { "flash" } else { "" },
                                                 doc: JsonDoc {
+                                                    error: None,
                                                     conn,
                                                     database: database.clone(),
                                                     title: format!("{} · row {}", columns[ci].name, r + 1),
@@ -334,6 +344,8 @@ pub fn ResultGrid(
                                                 class: if flashing.as_ref() == Some(&columns[ci].name) { "flash" },
                                                 class: if numeric[ci] { "num-cell" },
                                                 tabindex: "-1",
+                                                // Copied, it isn't the whole value (see the paste in table.rs).
+                                                "data-cut": crate::db::maybe_clipped(value),
                                                 "{value}"
                                             }
                                         } else {

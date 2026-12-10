@@ -96,6 +96,14 @@ fn dollar_quoted(rest: &str) -> Option<usize> {
 /// Split `sql` into tokens covering every byte. Unterminated strings and comments
 /// run to the end, which is what the user sees while typing them.
 pub fn tokenize(sql: &str) -> Vec<Token> {
+    tokenize_as(sql, true)
+}
+
+/// [`tokenize`] with MySQL's lexing (`mysql`: `#` comments, `\` escapes in strings) or
+/// standard SQL's (Postgres with standard_conforming_strings, SQLite), where `#` is an
+/// operator and `\` an ordinary character. The safety checks ([`writes`], [`risky`],
+/// [`read_only`]) look at both, so a statement hidden by one reading is still seen.
+pub fn tokenize_as(sql: &str, mysql: bool) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut chars = sql.char_indices().peekable();
     // Byte offset just past the char at `i`, or the end.
@@ -105,7 +113,7 @@ pub fn tokenize(sql: &str) -> Vec<Token> {
         let kind = if c.is_whitespace() {
             while chars.next_if(|&(_, c)| c.is_whitespace()).is_some() {}
             Kind::Space
-        } else if rest.starts_with("--") || c == '#' {
+        } else if rest.starts_with("--") || (mysql && c == '#') {
             while chars.next_if(|&(_, c)| c != '\n').is_some() {}
             Kind::Comment
         } else if let Some(body) = rest.strip_prefix("/*") {
@@ -121,7 +129,7 @@ pub fn tokenize(sql: &str) -> Vec<Token> {
                             break;
                         }
                     }
-                    Some((_, '\\')) if c == '\'' => {
+                    Some((_, '\\')) if mysql && c == '\'' => {
                         chars.next();
                     }
                     Some(_) => {}
@@ -426,7 +434,12 @@ pub fn byte_to_utf16(s: &str, b: usize) -> usize {
 /// triggers). A MySQL `DELIMITER x` line changes the delimiter: those lines are left out,
 /// and so is the custom delimiter (see [`strip_delimiters`]).
 pub fn statements(sql: &str) -> Vec<std::ops::Range<usize>> {
-    let tokens = tokenize(sql);
+    statements_as(sql, true)
+}
+
+/// [`statements`] with the given lexing (see [`tokenize_as`]).
+pub fn statements_as(sql: &str, mysql: bool) -> Vec<std::ops::Range<usize>> {
+    let tokens = tokenize_as(sql, mysql);
     let mut out = Vec::new();
     let mut has_code = false;
     let mut first_code: Option<usize> = None;
@@ -641,18 +654,48 @@ fn literal(value: &str, engine: Engine) -> String {
     }
 }
 
+/// The words (keywords, names, quoted names) of each statement of `sql`, under MySQL's
+/// lexing and then standard SQL's (see [`tokenize_as`]). `EXPLAIN ANALYZE <statement>`
+/// runs the statement, so it reads as that statement.
+fn statement_words(sql: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for mysql in [true, false] {
+        for range in statements_as(sql, mysql) {
+            let text = &sql[range];
+            let mut words: Vec<String> = tokenize_as(text, mysql)
+                .iter()
+                .filter(|t| matches!(t.kind, Kind::Keyword | Kind::Ident | Kind::Quoted))
+                .map(|t| text[t.start..t.end].to_string())
+                .collect();
+            let upper = |w: &String| w.to_ascii_uppercase();
+            if words.first().map(upper).as_deref() == Some("EXPLAIN")
+                && words.iter().any(|w| matches!(upper(w).as_str(), "ANALYZE" | "ANALYSE"))
+            {
+                const VERBS: [&str; 6] = ["INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "WITH"];
+                if let Some(at) = words.iter().position(|w| VERBS.contains(&upper(w).as_str())) {
+                    words.drain(..at);
+                }
+            }
+            if !words.is_empty() {
+                out.push(words);
+            }
+        }
+    }
+    out
+}
+
+/// Each item once, in first-seen order.
+fn dedup(list: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    list.into_iter().filter(|x| seen.insert(x.clone())).collect()
+}
+
 /// Why running `sql` could lose data: one line per DROP, TRUNCATE, or DELETE/UPDATE
 /// without a WHERE.
 pub fn risky(sql: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for range in statements(sql) {
-        let text = &sql[range];
-        let words: Vec<String> = tokenize(text)
-            .iter()
-            .filter(|t| matches!(t.kind, Kind::Keyword | Kind::Ident | Kind::Quoted))
-            .map(|t| text[t.start..t.end].to_string())
-            .collect();
-        let Some(first) = words.first().map(|w| w.to_ascii_uppercase()) else { continue };
+    for words in statement_words(sql) {
+        let first = words[0].to_ascii_uppercase();
         let has_where = words.iter().any(|w| w.eq_ignore_ascii_case("WHERE"));
         let head = words.iter().take(4).cloned().collect::<Vec<_>>().join(" ");
         match first.as_str() {
@@ -661,20 +704,14 @@ pub fn risky(sql: &str) -> Vec<String> {
             _ => {}
         }
     }
-    out
+    dedup(out)
 }
 
 /// Statements of `sql` that change data or schema, as their first few words.
 pub fn writes(sql: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for range in statements(sql) {
-        let text = &sql[range];
-        let words: Vec<String> = tokenize(text)
-            .iter()
-            .filter(|t| matches!(t.kind, Kind::Keyword | Kind::Ident | Kind::Quoted))
-            .map(|t| text[t.start..t.end].to_string())
-            .collect();
-        let Some(first) = words.first().map(|w| w.to_ascii_uppercase()) else { continue };
+    for words in statement_words(sql) {
+        let first = words[0].to_ascii_uppercase();
         let modifies_in_cte = first == "WITH"
             && words.iter().any(|w| matches!(w.to_ascii_uppercase().as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE"));
         let writes = modifies_in_cte
@@ -688,22 +725,17 @@ pub fn writes(sql: &str) -> Vec<String> {
             out.push(words.iter().take(4).cloned().collect::<Vec<_>>().join(" "));
         }
     }
-    out
+    dedup(out)
 }
 
 /// Whether `sql` only reads: every statement is a SELECT, SHOW, EXPLAIN… with no
 /// INSERT/UPDATE/DELETE inside (a Postgres CTE can modify data). Such a query is safe
 /// to run again, e.g. to fetch more rows.
 pub fn read_only(sql: &str) -> bool {
-    let all = statements(sql);
+    let all = statement_words(sql);
     !all.is_empty()
-        && all.into_iter().all(|range| {
-            let text = &sql[range];
-            let words: Vec<String> = tokenize(text)
-                .iter()
-                .filter(|t| matches!(t.kind, Kind::Keyword | Kind::Ident))
-                .map(|t| text[t.start..t.end].to_ascii_uppercase())
-                .collect();
+        && all.into_iter().all(|words| {
+            let words: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
             let reads = matches!(
                 words.first().map(String::as_str),
                 Some("SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "DESC" | "PRAGMA" | "VALUES" | "TABLE")
@@ -779,6 +811,25 @@ pub fn find_all(haystack: &str, needle: &str, match_case: bool) -> Vec<std::ops:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn safety_checks_see_statements_either_lexing_hides() {
+        // Postgres: `#>>` is an operator, not a comment.
+        let pg = "SELECT data #>> '{a}' FROM t; DELETE FROM t;";
+        assert!(!writes(pg).is_empty() && !risky(pg).is_empty() && !read_only(pg));
+        // Standard SQL: a backslash doesn't escape the quote.
+        let std = "SELECT 'C:\\'; DELETE FROM t; --'";
+        assert!(!writes(std).is_empty() && !read_only(std));
+        // MySQL: it does.
+        let my = "SELECT 'it\\'s'; DELETE FROM t; -- '";
+        assert!(!writes(my).is_empty() && !read_only(my));
+        // EXPLAIN ANALYZE runs the statement; plain EXPLAIN only reads.
+        assert_eq!(writes("EXPLAIN ANALYZE DELETE FROM t").len(), 1);
+        assert!(!risky("EXPLAIN (ANALYZE, BUFFERS) DELETE FROM t").is_empty());
+        assert!(writes("EXPLAIN SELECT 1").is_empty() && read_only("EXPLAIN SELECT 1"));
+        // A plain statement isn't reported twice.
+        assert_eq!(writes("DELETE FROM t WHERE id = 1").len(), 1);
+    }
+
     use super::*;
     use crate::db::Column;
 

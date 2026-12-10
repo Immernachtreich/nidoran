@@ -248,7 +248,12 @@ pub(crate) fn insert_sql(
         .enumerate()
         .map(|(i, v)| literal(engine, v.as_deref(), numeric.get(i) == Some(&true), binary.get(i) == Some(&true)))
         .collect();
-    format!("INSERT INTO {} ({}) VALUES ({});\n", relation(engine, table), names.join(", "), literals.join(", "))
+    insert_into(&relation(engine, table), &names, &literals)
+}
+
+/// `INSERT INTO target (names) VALUES (literals);` and a line break.
+pub(crate) fn insert_into(target: &str, names: &[String], literals: &[String]) -> String {
+    format!("INSERT INTO {target} ({}) VALUES ({});\n", names.join(", "), literals.join(", "))
 }
 
 /// Export options, then a native save dialog. `filters`/`sort`/`visible` are the tab's

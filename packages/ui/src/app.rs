@@ -198,10 +198,13 @@ impl AppState {
         }
         entry.conn = conn;
         entry.at = querylog::now();
+        querylog::tidy(&mut entry);
         if let Err(e) = querylog::append(&entry) {
             self.save_error.set(Some(e));
         }
-        self.query_log.write().insert(0, entry);
+        let mut log = self.query_log.write();
+        log.insert(0, entry);
+        log.truncate(querylog::KEEP_ENTRIES);
     }
 
     /// Change saved data and write it to disk.
@@ -231,6 +234,17 @@ impl AppState {
         if self.sessions.peek().contains_key(&id) || !self.connecting.write().insert(id) {
             return Ok(());
         }
+        // Cleared even if this future is dropped half way (its task cancelled), so the
+        // connection doesn't stay "connecting" for good.
+        struct Connecting(Signal<HashSet<u64>>, u64);
+        impl Drop for Connecting {
+            fn drop(&mut self) {
+                if let Ok(mut set) = self.0.try_write() {
+                    set.remove(&self.1);
+                }
+            }
+        }
+        let _connecting = Connecting(self.connecting, id);
         self.connect_errors.write().remove(&id);
         let result = match config.engine {
             Engine::Redis => crate::rediskv::connect(&config).await.map(|(r, v, t)| (Backend::Redis(Box::new(r)), v, t)),
@@ -348,7 +362,8 @@ impl AppState {
             return;
         }
         let Some(config) = self.data.peek().connections.iter().find(|c| c.id == conn).cloned() else { return };
-        spawn(async move {
+        // In the root scope: the caller (e.g. the palette) may unmount first.
+        dioxus::dioxus_core::spawn_forever(async move {
             if self.connect(config).await.is_ok() {
                 self.open_query(conn, database, sql);
             }
@@ -443,9 +458,8 @@ impl AppState {
     pub fn close_all_tabs(mut self) {
         let ids: Vec<u64> = self.tabs.peek().iter().map(|t| t.id).collect();
         let dirty = self.dirty_tabs.peek().clone();
-        for &id in ids.iter().filter(|id| !dirty.contains(id)) {
-            self.discard_tab(id);
-        }
+        let clean: Vec<u64> = ids.iter().copied().filter(|id| !dirty.contains(id)).collect();
+        self.discard_tabs(&clean);
         if let Some(&id) = ids.iter().find(|id| dirty.contains(id)) {
             self.active_tab.set(Some(id));
             self.form_open.set(false);
@@ -478,19 +492,28 @@ impl AppState {
 
     /// Close a tab, dropping any unsaved edits. The active tab passes to its
     /// right-hand neighbour, else its left.
-    pub fn discard_tab(mut self, id: u64) {
-        self.dirty_tabs.write().remove(&id);
-        let Some(i) = self.tabs.peek().iter().position(|t| t.id == id) else { return };
-        let tab = self.tabs.write().remove(i);
-        let text = self.query_texts.write().remove(&id);
-        if let Some(closed) = closed_tab(tab, text) {
-            self.update(|d| d.remember_closed(closed));
+    pub fn discard_tab(self, id: u64) {
+        self.discard_tabs(&[id]);
+    }
+
+    /// [`Self::discard_tab`] for several tabs, remembering them with one write to disk.
+    pub fn discard_tabs(mut self, ids: &[u64]) {
+        let mut closed = Vec::new();
+        for &id in ids {
+            self.dirty_tabs.write().remove(&id);
+            let Some(i) = self.tabs.peek().iter().position(|t| t.id == id) else { continue };
+            let tab = self.tabs.write().remove(i);
+            let text = self.query_texts.write().remove(&id);
+            closed.extend(closed_tab(tab, text));
+            if *self.active_tab.peek() == Some(id) {
+                let tabs = self.tabs.peek();
+                let next = tabs.get(i).or_else(|| tabs.last()).map(|t| t.id);
+                drop(tabs);
+                self.active_tab.set(next);
+            }
         }
-        if *self.active_tab.peek() == Some(id) {
-            let tabs = self.tabs.peek();
-            let next = tabs.get(i).or_else(|| tabs.last()).map(|t| t.id);
-            drop(tabs);
-            self.active_tab.set(next);
+        if !closed.is_empty() {
+            self.update(|d| closed.into_iter().for_each(|t| d.remember_closed(t)));
         }
     }
 
@@ -513,18 +536,24 @@ impl AppState {
     pub fn reopen_closed(self, index: usize) {
         loop {
             let Some(tab) = self.data.peek().closed_tabs.get(index).cloned() else { return };
-            self.update(|d| {
-                d.closed_tabs.remove(index);
-            });
             let Some(config) = self.data.peek().connections.iter().find(|c| c.id == tab.conn).cloned() else {
+                self.update(|d| {
+                    d.closed_tabs.remove(index);
+                });
                 continue;
             };
-            if self.sessions.peek().contains_key(&tab.conn) {
+            // Forgotten only once it's open again, so a failed connect keeps it.
+            let reopen = move |tab: ClosedTab| {
+                self.update(|d| d.closed_tabs.retain(|t| *t != tab));
                 self.open_closed(tab);
+            };
+            if self.sessions.peek().contains_key(&tab.conn) {
+                reopen(tab);
             } else {
-                spawn(async move {
+                // In the root scope: the caller (e.g. the palette) may unmount first.
+                dioxus::dioxus_core::spawn_forever(async move {
                     if self.connect(config).await.is_ok() {
-                        self.open_closed(tab);
+                        reopen(tab);
                     }
                 });
             }
@@ -560,12 +589,13 @@ impl AppState {
     }
 
     /// Reopen the tabs that were open when the app last ran, connecting first (all at
-    /// once) to whatever they need. Tabs whose connection fails or was deleted are skipped.
-    pub async fn restore_open_tabs(mut self) {
+    /// once) to whatever they need. Tabs whose connection was deleted are dropped; those
+    /// whose connection fails are returned, to keep remembering them for next time.
+    pub async fn restore_open_tabs(mut self) -> Vec<ClosedTab> {
         let (tabs, active) = {
             let data = self.data.peek();
             if !data.prefs.restore_tabs {
-                return;
+                return Vec::new();
             }
             (data.open_tabs.clone(), data.active_open)
         };
@@ -580,8 +610,12 @@ impl AppState {
         }
         futures_util::future::join_all(conns.into_iter().map(|c| self.connect(c))).await;
         let mut active_id = None;
+        let mut pending = Vec::new();
         for (i, tab) in tabs.into_iter().enumerate() {
             if !self.sessions.peek().contains_key(&tab.conn) {
+                if self.data.peek().connections.iter().any(|c| c.id == tab.conn) {
+                    pending.push(tab);
+                }
                 continue;
             }
             self.open_closed(tab);
@@ -592,6 +626,19 @@ impl AppState {
         if active_id.is_some() {
             self.active_tab.set(active_id);
         }
+        pending
+    }
+
+    /// Write the open tabs to disk now (before a restart).
+    pub fn save_open_tabs(self) {
+        let now = self.open_snapshot();
+        self.update(|d| {
+            // Keep tabs remembered for connections that aren't open (see the snapshot loop).
+            let sessions = self.sessions.peek();
+            let keep: Vec<ClosedTab> = d.open_tabs.iter().filter(|t| !sessions.contains_key(&t.conn)).cloned().collect();
+            (d.open_tabs, d.active_open) = now;
+            d.open_tabs.extend(keep);
+        });
     }
 
     /// The open tabs as [`Data::open_tabs`] keeps them, and the active one's place among them.
@@ -619,9 +666,7 @@ impl AppState {
             self.selected_db.set(None);
         }
         let closing: Vec<u64> = self.tabs.peek().iter().filter(|t| t.conn == id).map(|t| t.id).collect();
-        for tab in closing {
-            self.discard_tab(tab);
-        }
+        self.discard_tabs(&closing);
         if *self.focused.peek() == Some(id) {
             self.focused.set(None);
         }
@@ -690,6 +735,10 @@ if (!window.__nidoranFit) {
     }
   }).observe(document.body, { childList: true, subtree: true });
 }
+if (!window.__nidoranKeys) {
+window.__nidoranKeys = true;
+// A dialog is open: tab shortcuts (Ctrl+W, Ctrl+Shift+W, Ctrl+T) leave the tabs behind it alone.
+const dialogOpen = () => !!document.querySelector('.modal, .json-dialog, .palette');
 document.addEventListener('keydown', (e) => {
   // Objects pane: Down from the search box goes to the first match, then Up/Down move
   // between the listed items (Enter opens one); Up from the first goes back to the search.
@@ -738,7 +787,7 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.shiftKey && key === 'w') {
     e.preventDefault();
-    dioxus.send('close-all');
+    if (!dialogOpen()) dioxus.send('close-all');
     return;
   }
   if (e.shiftKey && (key === '?' || key === '/')) {
@@ -769,15 +818,16 @@ document.addEventListener('keydown', (e) => {
     dioxus.send('toggle-sidebar');
   } else if (key === 'w') {
     e.preventDefault();
-    dioxus.send('close-tab');
+    if (!dialogOpen()) dioxus.send('close-tab');
   } else if (key === 't') {
     e.preventDefault();
-    dioxus.send('new-query');
+    if (!dialogOpen()) dioxus.send('new-query');
   } else if (key === 's') {
     e.preventDefault();
     dioxus.send('save');
   }
 });
+}
 "#;
 
 /// GNOME's text scaling factor. The system WebKitGTK multiplies the page zoom by it, but the
@@ -908,7 +958,7 @@ pub fn App() -> Element {
             // First run: nothing saved yet, so start on the form.
             form_open: Signal::new(data.connections.is_empty()),
             data: Signal::new(data),
-            save_error: Signal::new(None),
+            save_error: Signal::new(store::load_error()),
             sessions: Signal::new(HashMap::new()),
             connecting: Signal::new(HashSet::new()),
             connect_errors: Signal::new(HashMap::new()),
@@ -939,31 +989,45 @@ pub fn App() -> Element {
     });
     // Styles are sized in px for a compact look; on desktop the whole page is scaled up a
     // notch, times the user's text size. (Other platforms scale with CSS, see `Prefs::css`.)
+    // Prefs on their own, so App re-renders when they change, not on every save.
+    let prefs = use_memo(move || state.data.read().prefs.clone());
     #[cfg(feature = "desktop")]
     use_effect(move || {
-        let size = state.data.read().prefs.text_size();
+        let size = prefs.read().text_size();
         let _ = dioxus::desktop::window().webview.zoom(1.15 * f64::from(size) / 100.0 / system_text_scale());
     });
     #[cfg(feature = "desktop")]
     crate::winstate::use_window_state();
-    let theme_css = state.data.read().prefs.css();
-    let skin = state.data.read().prefs.skin();
+    let theme_css = prefs.read().css();
+    let skin = prefs.read().skin();
     let phosphor = skin == crate::prefs::Skin::Phosphor;
     let show_table = !(state.form_open)() && state.active_tab.read().is_some();
     let focused = state.focused.read().filter(|id| state.sessions.read().contains_key(id));
 
-    // Reopen last time's tabs, then keep the saved list in step with the tab bar (checked
-    // every two seconds, so typing in a query tab doesn't write the file per key).
+    // Reopen last time's tabs, then keep the saved list in step with the tab bar: checked
+    // every two seconds; written at once when tabs open, close or move, but only every
+    // ten seconds while just query text changes, since each write rewrites the whole file.
     use_future(move || async move {
-        state.restore_open_tabs().await;
+        // Tabs whose connection failed at startup stay remembered until it opens (or is
+        // deleted), so a server that's down for one start doesn't lose them.
+        let mut pending = state.restore_open_tabs().await;
+        let mut written = std::time::Instant::now();
         loop {
-            let now = state.open_snapshot();
+            {
+                let (sessions, data) = (state.sessions.peek(), state.data.peek());
+                pending.retain(|t| !sessions.contains_key(&t.conn) && data.connections.iter().any(|c| c.id == t.conn));
+            }
+            let mut now = state.open_snapshot();
+            now.0.extend(pending.iter().cloned());
             let saved = {
                 let d = state.data.peek();
                 (d.open_tabs.clone(), d.active_open)
             };
-            if now != saved {
+            let shape = |tabs: &[ClosedTab]| -> Vec<ClosedTab> { tabs.iter().map(|t| ClosedTab { sql: None, ..t.clone() }).collect() };
+            let moved = now.1 != saved.1 || shape(&now.0) != shape(&saved.0);
+            if now != saved && (moved || written.elapsed() >= std::time::Duration::from_secs(10)) {
                 state.update(|d| (d.open_tabs, d.active_open) = now);
+                written = std::time::Instant::now();
             }
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
@@ -1113,7 +1177,7 @@ pub fn App() -> Element {
         }
         if skin == crate::prefs::Skin::Instrument {
             style { {INSTRUMENT_CSS} }
-            if state.data.read().prefs.light() {
+            if prefs.read().light() {
                 style { {INSTRUMENT_LIGHT_CSS} }
             }
         }
@@ -1184,6 +1248,7 @@ pub fn App() -> Element {
                             JsonTab {
                                 key: "{tab.id}",
                                 doc: JsonDoc {
+                                    error: None,
                                     conn: tab.conn,
                                     database: tab.table.database,
                                     title: tab.table.display,
@@ -1498,7 +1563,8 @@ fn SslForm(draft: Signal<ConnConfig>) -> Element {
 #[component]
 fn PathField(label: String, value: String, oninput: EventHandler<String>, #[props(default)] placeholder: String) -> Element {
     rsx! {
-        label { class: "field",
+        // A div, not a label: the Browse control on Android is itself a label.
+        div { class: "field",
             span { class: "field-label", "{label}" }
             div { class: "path-input",
                 input {
@@ -1508,6 +1574,12 @@ fn PathField(label: String, value: String, oninput: EventHandler<String>, #[prop
                     autocomplete: "off",
                     autocapitalize: "off",
                     oninput: move |e| oninput.call(e.value()),
+                }
+                // Android: the system picker gives a content:// URI the app can read once, while
+                // a typed path (say in Download) is off limits under scoped storage, so the file
+                // is copied into the app's own storage and the field points there.
+                if cfg!(not(feature = "desktop")) {
+                    MobileBrowse { oninput }
                 }
                 if cfg!(feature = "desktop") {
                     button {
@@ -1528,6 +1600,83 @@ fn PathField(label: String, value: String, oninput: EventHandler<String>, #[prop
             }
         }
     }
+}
+
+/// Browse on Android: a real file input (the tap must open the picker itself), whose file
+/// the page reads and hands over; it is saved under `files/` in the app's storage.
+#[cfg(not(feature = "desktop"))]
+#[component]
+fn MobileBrowse(oninput: EventHandler<String>) -> Element {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let input_id = use_hook(|| format!("path-pick-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let mut error = use_signal(|| None::<String>);
+    let script = crate::importwizard::READ_PICKED.replace("INPUT_ID", &format!("{input_id:?}"));
+    use_future(move || {
+        let script = script.clone();
+        async move {
+            let mut eval = document::eval(&script);
+            while let Ok(picked) = eval.recv::<crate::importwizard::PickedFile>().await {
+                let saved = match (picked.data, picked.error) {
+                    (Some(data), _) => tokio::task::spawn_blocking(move || {
+                        let dir = crate::store::dir().ok_or("No app storage found")?.join("files");
+                        save_private_file(&dir, &picked.name, &data)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r),
+                    (None, e) => Err(e.unwrap_or_else(|| "Could not read the file".into())),
+                };
+                match saved {
+                    Ok(path) => {
+                        error.set(None);
+                        oninput.call(path);
+                    }
+                    Err(e) => error.set(Some(e)),
+                }
+            }
+        }
+    });
+    rsx! {
+        label { class: "btn file-input",
+            input { id: "{input_id}", r#type: "file" }
+            "Browse"
+        }
+        if let Some(e) = error() {
+            span { class: "field-error", "{e}" }
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[component]
+fn MobileBrowse(oninput: EventHandler<String>) -> Element {
+    let _ = oninput;
+    rsx! {}
+}
+
+/// Save a picked file (base64) into `dir`, readable by the owner only since it is usually
+/// a private key. Earlier picks stay: other connections may point at them.
+#[cfg(not(feature = "desktop"))]
+fn save_private_file(dir: &std::path::Path, name: &str, base64_data: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(base64_data).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("Could not save the file: {e}"))?;
+    // Keep the name readable, nothing that could leave the folder, and a stamp so a pick
+    // never replaces a file another connection uses.
+    let safe: String = name.chars().map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c }).collect();
+    let safe = if safe.trim_matches('.').is_empty() { "file".to_string() } else { safe };
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let path = dir.join(format!("{stamp}-{safe}"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path).map_err(|e| format!("Could not save the file: {e}"))?;
+    std::io::Write::write_all(&mut file, &bytes).map_err(|e| format!("Could not save the file: {e}"))?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 #[cfg(feature = "desktop")]
@@ -1580,8 +1729,17 @@ fn ConnectionForm() -> Element {
         });
     };
 
+    // Tabs of connection `id` with unsaved edits, which reconnecting or deleting would close.
+    let unsaved_tabs = move |id: u64| {
+        let dirty = state.dirty_tabs.peek();
+        state.tabs.peek().iter().filter(|t| t.conn == id && dirty.contains(&t.id)).count()
+    };
     let delete = move |_| {
         let Some(id) = editing() else { return };
+        if unsaved_tabs(id) > 0 {
+            status.set(Status::Err("Save or discard the unsaved edits in this connection's tabs first".into()));
+            return;
+        }
         state.disconnect(id);
         state.update(|d| d.remove_connection(id));
         state.new_connection(None);
@@ -1592,14 +1750,28 @@ fn ConnectionForm() -> Element {
     };
 
     // Connecting saves first: open connections are keyed by saved id, and it keeps the
-    // sidebar entry in step with what is connected. Changed params replace an open session.
+    // sidebar entry in step with what is connected. Changed params replace an open session;
+    // unchanged ones keep it (and its tabs).
     let connect = move |_| async move {
+        let open = editing().and_then(|id| state.sessions.peek().get(&id).map(|s| s.config.clone()));
+        let changed = open.as_ref().is_some_and(|c| *c != draft());
+        if let (true, Some(id)) = (changed, editing()) {
+            if unsaved_tabs(id) > 0 {
+                status.set(Status::Err("Save or discard the unsaved edits in this connection's tabs first: reconnecting closes them".into()));
+                return;
+            }
+        }
         let mut id = 0;
         state.update(|d| id = d.upsert(draft()));
         draft.write().id = id;
         editing.set(Some(id));
         if let Some(e) = state.save_error.cloned() {
             status.set(Status::Err(e));
+            return;
+        }
+        if open.is_some() && !changed {
+            status.set(Status::Idle);
+            form_open.set(false);
             return;
         }
         state.disconnect(id);
@@ -2098,5 +2270,29 @@ pub(crate) fn engine_icon(engine: Engine) -> Element {
             "aria-hidden": "true",
             path { d }
         }
+    }
+}
+
+#[cfg(all(test, not(feature = "desktop")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picked_files_stay_private_and_inside_the_folder() {
+        let dir = std::env::temp_dir().join(format!("nidoran-keys-{}", std::process::id()));
+        // "key" in base64.
+        let a = save_private_file(&dir, "../../id_ed25519", "a2V5").unwrap();
+        let a = std::path::Path::new(&a);
+        assert_eq!(a.parent(), Some(dir.as_path()));
+        assert_eq!(std::fs::read_to_string(a).unwrap(), "key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(a).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let b = save_private_file(&dir, "id_ed25519", "a2V5").unwrap();
+        assert!(a.exists() && std::path::Path::new(&b).exists(), "an earlier pick is kept");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

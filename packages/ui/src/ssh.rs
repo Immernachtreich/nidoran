@@ -128,6 +128,9 @@ async fn session(ssh: &SshConfig) -> Result<Ssh, String> {
     }
 }
 
+/// How long re-opening a dropped SSH session may take.
+const RECONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Open a tunnel to `target_host:target_port` as seen from the SSH server. If the SSH
 /// session drops (network change, sleep, server restart), the next connection through
 /// the tunnel opens a new one, so the pool recovers without reconnecting by hand.
@@ -150,10 +153,12 @@ pub async fn open(ssh: &SshConfig, target_host: &str, target_port: u16) -> Resul
                         let mut guard = current.lock().await;
                         if attempt > 0 || guard.as_ref().is_none_or(|s| s.is_closed()) {
                             *guard = None;
-                            match session(&ssh).await {
-                                Ok(s) => *guard = Some(Arc::new(s)),
+                            // With a time limit: the lock is held meanwhile, and every other
+                            // connection through the tunnel waits on it.
+                            match tokio::time::timeout(RECONNECT_TIMEOUT, session(&ssh)).await {
+                                Ok(Ok(s)) => *guard = Some(Arc::new(s)),
                                 // The database client sees the socket close and reports it.
-                                Err(_) => return,
+                                _ => return,
                             }
                         }
                         guard.clone().expect("set above")
@@ -189,6 +194,19 @@ async fn authenticate<H: client::Handler>(session: &mut Handle<H>, ssh: &SshConf
         SshAuth::Key => {
             if ssh.key_file.trim().is_empty() {
                 return Err("SSH private key file is required".into());
+            }
+            // A clearer message than the key parser's for a file the app may not read (on
+            // Android, anything outside its own storage unless picked with Browse).
+            if let Err(e) = std::fs::File::open(expand_home(&ssh.key_file)) {
+                return Err(match e.kind() {
+                    std::io::ErrorKind::PermissionDenied if cfg!(target_os = "android") => format!(
+                        "No permission to read the SSH key {}. Android only lets the app read files you choose: use Browse to pick the key",
+                        ssh.key_file.trim()
+                    ),
+                    std::io::ErrorKind::PermissionDenied => format!("No permission to read the SSH key {}", ssh.key_file.trim()),
+                    std::io::ErrorKind::NotFound => format!("SSH key {} not found", ssh.key_file.trim()),
+                    _ => format!("SSH key {}: {e}", ssh.key_file.trim()),
+                });
             }
             let passphrase = Some(ssh.passphrase.as_str()).filter(|p| !p.is_empty());
             let key = russh::keys::load_secret_key(expand_home(&ssh.key_file), passphrase)

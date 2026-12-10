@@ -149,38 +149,85 @@ pub fn parse_tsv(text: &str) -> Vec<Vec<String>> {
     rows
 }
 
+/// One pasted field.
+#[derive(Debug, PartialEq, Clone)]
+pub enum Field {
+    Text(String),
+    /// Copied from a NULL cell.
+    Null,
+    /// Empty, from elsewhere (a spreadsheet): the column default in a new row, NULL in an
+    /// existing one.
+    Blank,
+}
+
 /// Where pasted lines go, per line: fields matched to grid columns.
 #[derive(Debug, PartialEq)]
 pub struct Paste {
-    /// Per line, `(grid column, value)`; an empty field is None.
-    pub lines: Vec<Vec<(usize, Option<String>)>>,
-    /// Every visible column was pasted (a whole copied row), so primary keys are left to
-    /// their defaults, as when cloning a row.
+    /// Per line, `(grid column, value)`.
+    pub lines: Vec<Vec<(usize, Field)>>,
+    /// Every visible column was pasted, starting at the first.
     pub whole_rows: bool,
+    /// Whole rows copied from this app's grid: their primary keys are left to the
+    /// defaults, as when cloning a row.
+    pub copied_rows: bool,
+    /// Fields left out because the grid showed them cut short.
+    pub skipped: usize,
 }
 
 /// Lines its fields up with the `visible` grid columns (indices into the table's columns,
 /// named `names`), starting at the visible column `start` (a grid column index), or at the
-/// first when a line is as wide as the grid. A first line that repeats the column names
-/// (copied with headers) is skipped.
-pub fn plan_paste(mut rows: Vec<Vec<String>>, visible: &[usize], names: &[String], start: Option<usize>) -> Paste {
+/// first when a line is as wide as the grid. A first line that repeats column names
+/// (copied with headers) is skipped. `marks` (for text the grid copied itself) gives per
+/// line and field 1 for a value shown cut short (left out), 2 for NULL.
+pub fn plan_paste(
+    mut rows: Vec<Vec<String>>,
+    visible: &[usize],
+    names: &[String],
+    start: Option<usize>,
+    marks: Option<Vec<Vec<u8>>>,
+) -> Paste {
+    let from_copy = marks.is_some();
+    let mut marks = marks.unwrap_or_default();
     let shown: Vec<&String> = visible.iter().filter_map(|&i| names.get(i)).collect();
-    if rows.first().is_some_and(|r| r.len() > 1 && r.iter().zip(&shown).all(|(a, b)| a == *b)) {
+    let picked = start.and_then(|ci| visible.iter().position(|&v| v == ci)).unwrap_or(0);
+    let is_header = |r: &Vec<String>, at: usize| {
+        r.len() > 1 && shown.len() >= at + r.len() && r.iter().zip(&shown[at..]).all(|(a, b)| a == *b)
+    };
+    if rows.first().is_some_and(|r| is_header(r, 0) || is_header(r, picked)) {
         rows.remove(0);
+        if !marks.is_empty() {
+            marks.remove(0);
+        }
     }
     let widest = rows.iter().map(Vec::len).max().unwrap_or(0);
     let whole_rows = widest == visible.len() && widest > 1;
-    let from = if whole_rows { 0 } else { start.and_then(|ci| visible.iter().position(|&v| v == ci)).unwrap_or(0) };
+    let from = if whole_rows { 0 } else { picked };
+    let mut skipped = 0;
     let lines = rows
         .into_iter()
-        .map(|r| {
-            r.into_iter()
+        .enumerate()
+        .map(|(r, fields)| {
+            let line_marks = marks.get(r).cloned().unwrap_or_default();
+            fields
+                .into_iter()
                 .zip(visible.iter().skip(from))
-                .map(|(v, &ci)| (ci, (!v.is_empty()).then_some(v)))
+                .enumerate()
+                .filter_map(|(f, (v, &ci))| {
+                    let field = match line_marks.get(f).copied().unwrap_or(0) {
+                        1 => {
+                            skipped += 1;
+                            return None;
+                        }
+                        2 => Field::Null,
+                        _ if v.is_empty() && !from_copy => Field::Blank,
+                        _ => Field::Text(v),
+                    };
+                    Some((ci, field))
+                })
                 .collect()
         })
         .collect();
-    Paste { lines, whole_rows }
+    Paste { lines, whole_rows, copied_rows: whole_rows && from_copy, skipped }
 }
 
 /// One INSERT per new row.
@@ -452,21 +499,29 @@ mod tests {
     #[test]
     fn pastes_line_up_with_visible_columns() {
         let names: Vec<String> = ["id", "name", "secret", "email"].map(String::from).to_vec();
+        let text = |v: &str| Field::Text(v.into());
         // `secret` is hidden.
         let visible = [0, 1, 3];
         // A whole row goes from the first column, whatever cell was picked.
-        let p = plan_paste(parse_tsv("7\tAda\t"), &visible, &names, Some(3));
-        assert!(p.whole_rows);
-        assert_eq!(p.lines, vec![vec![(0, Some("7".into())), (1, Some("Ada".into())), (3, None)]]);
-        // Copied with headers: the header line is dropped.
-        let p = plan_paste(parse_tsv("id\tname\temail\n1\tB\tb@x"), &visible, &names, None);
+        let p = plan_paste(parse_tsv("7\tAda\t"), &visible, &names, Some(3), None);
+        assert!(p.whole_rows && !p.copied_rows);
+        assert_eq!(p.lines, vec![vec![(0, text("7")), (1, text("Ada")), (3, Field::Blank)]]);
+        // Copied from the grid: NULL and cut-short fields are told apart from empty text.
+        let p = plan_paste(parse_tsv("7\t\t"), &visible, &names, None, Some(vec![vec![0, 2, 1]]));
+        assert!(p.copied_rows);
+        assert_eq!(p.skipped, 1);
+        assert_eq!(p.lines, vec![vec![(0, text("7")), (1, Field::Null)]]);
+        let p = plan_paste(parse_tsv("\tx"), &visible, &names, Some(1), Some(vec![vec![0, 0]]));
+        assert_eq!(p.lines, vec![vec![(1, text("")), (3, text("x"))]]);
+        // Copied with headers: the header line is dropped, also when it starts mid-grid.
+        let p = plan_paste(parse_tsv("id\tname\temail\n1\tB\tb@x"), &visible, &names, None, None);
         assert_eq!(p.lines.len(), 1);
+        let p = plan_paste(parse_tsv("name\temail\nB\tb@x"), &visible, &names, Some(1), None);
+        assert_eq!(p.lines, vec![vec![(1, text("B")), (3, text("b@x"))]]);
         // Narrower than the grid: from the picked cell, cut at the last column.
-        let p = plan_paste(parse_tsv("Bo\tbo@x"), &visible, &names, Some(1));
+        let p = plan_paste(parse_tsv("a@x\textra"), &visible, &names, Some(3), None);
         assert!(!p.whole_rows);
-        assert_eq!(p.lines, vec![vec![(1, Some("Bo".into())), (3, Some("bo@x".into()))]]);
-        let p = plan_paste(parse_tsv("a@x\textra"), &visible, &names, Some(3));
-        assert_eq!(p.lines, vec![vec![(3, Some("a@x".into()))]]);
+        assert_eq!(p.lines, vec![vec![(3, text("a@x"))]]);
     }
 
     use super::*;

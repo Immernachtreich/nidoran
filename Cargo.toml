@@ -18,3 +18,6 @@ ui = { path = "packages/ui" }
 lto = true
 codegen-units = 1
 strip = true
+# Optimise for size: about a quarter smaller, and the app's time goes to the webview and
+# the network, not to Rust code.
+opt-level = "s"

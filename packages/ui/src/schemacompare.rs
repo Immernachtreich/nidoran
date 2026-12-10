@@ -903,7 +903,7 @@ pub(crate) fn SidePicker(label: String, side: Signal<Side>, on_change: EventHand
                     on_change.call(());
                     let config = state.data.peek().connections.iter().find(|c| c.id == id).cloned();
                     if let Some(config) = config {
-                        spawn(async move {
+                        dioxus::dioxus_core::spawn_forever(async move {
                             let _ = state.connect(config).await;
                         });
                     }
@@ -1034,7 +1034,7 @@ mod tests {
                     sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string())).execute(p).await.unwrap();
                 }
                 Pool::Postgres(p) => {
-                    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string())).execute(p).await.unwrap();
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string())).execute(&**p).await.unwrap();
                 }
                 Pool::Sqlite(_) => unreachable!(),
             }

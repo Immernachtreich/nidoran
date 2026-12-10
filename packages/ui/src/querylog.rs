@@ -20,6 +20,33 @@ use crate::app::{AppState, SearchBox};
 
 const FILE: &str = "query-log.jsonl";
 pub const KEEP_DAYS: u64 = 30;
+/// At most this many entries are kept in memory (and loaded at start).
+pub const KEEP_ENTRIES: usize = 5_000;
+/// Logged SQL is cut at this many characters.
+const SQL_LIMIT: usize = 20_000;
+
+/// Make an entry fit for the log: very long SQL cut short, and the secrets of Redis
+/// commands that carry them (AUTH, ACL SETUSER, CONFIG SET requirepass…) masked.
+pub fn tidy(entry: &mut LogEntry) {
+    if let Some((cut, _)) = entry.sql.char_indices().nth(SQL_LIMIT) {
+        entry.sql.truncate(cut);
+        entry.sql.push_str(" …");
+    }
+    if entry.engine == "Redis" || entry.source == "Console" {
+        let words: Vec<&str> = entry.sql.split_whitespace().collect();
+        let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
+        let secret = match upper.first().map(String::as_str) {
+            Some("AUTH" | "MIGRATE") => true,
+            Some("ACL") => upper.get(1).is_some_and(|s| s == "SETUSER"),
+            Some("CONFIG") => upper.iter().any(|w| matches!(w.as_str(), "REQUIREPASS" | "MASTERAUTH" | "MASTERUSER")),
+            Some("HELLO") => upper.iter().any(|w| w == "AUTH"),
+            _ => false,
+        };
+        if secret {
+            entry.sql = format!("{} …(arguments hidden)", words.iter().take(2).copied().collect::<Vec<_>>().join(" "));
+        }
+    }
+}
 /// Entries drawn at once; the search narrows the rest.
 const SHOWN: usize = 300;
 
@@ -75,6 +102,7 @@ fn load_from(path: &Path, now: u64) -> Vec<LogEntry> {
         }
     }
     entries.reverse();
+    entries.truncate(KEEP_ENTRIES);
     entries
 }
 

@@ -826,16 +826,16 @@ pub(crate) fn FilePickerButton(
 /// What the page script sends for a picked file: its name and base64 contents, or an error.
 #[cfg(not(feature = "desktop"))]
 #[derive(serde::Deserialize)]
-struct PickedFile {
-    name: String,
-    data: Option<String>,
-    error: Option<String>,
+pub(crate) struct PickedFile {
+    pub name: String,
+    pub data: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Reads the file chosen in the hidden input and sends it to Rust (Android).
 /// The system picker hands back a content:// URI, not a path, so the page reads the bytes.
 #[cfg(not(feature = "desktop"))]
-const READ_PICKED: &str = r#"
+pub(crate) const READ_PICKED: &str = r#"
 let input;
 while (!(input = document.getElementById(INPUT_ID))) await new Promise((r) => setTimeout(r, 50));
 // Dioxus cancels clicks on file inputs on `window` to show a native dialog instead, which

@@ -47,6 +47,9 @@ pub struct Data {
     /// reopened at startup when [`crate::prefs::Prefs::restore_tabs`] is on.
     pub open_tabs: Vec<ClosedTab>,
     pub active_open: Option<usize>,
+    /// The highest project/connection id ever given out, so a deleted connection's id
+    /// (still named by remembered tabs elsewhere) is never reused.
+    pub last_id: u64,
 }
 
 /// A SQL snippet: typing its name in the editor offers its body; `{{placeholders}}` in
@@ -194,9 +197,11 @@ pub struct Pin {
 }
 
 impl Data {
-    fn next_id(&self) -> u64 {
+    fn next_id(&mut self) -> u64 {
         let ids = self.projects.iter().map(|p| p.id);
-        ids.chain(self.connections.iter().map(|c| c.id)).max().unwrap_or(0) + 1
+        let id = ids.chain(self.connections.iter().map(|c| c.id)).max().unwrap_or(0).max(self.last_id) + 1;
+        self.last_id = id;
+        id
     }
 
     fn conn_pos(&self, id: u64) -> Option<usize> {
@@ -237,6 +242,10 @@ impl Data {
         self.pins.retain(|p| p.conn != id);
         self.queries.retain(|q| q.conn != id);
         self.history.retain(|h| h.conn != id);
+        self.closed_tabs.retain(|t| t.conn != id);
+        let active = self.active_open.and_then(|i| self.open_tabs.get(i)).filter(|t| t.conn != id).cloned();
+        self.open_tabs.retain(|t| t.conn != id);
+        self.active_open = active.and_then(|a| self.open_tabs.iter().position(|t| *t == a));
     }
 
     /// Save a new query, or overwrite saved query `id`. Returns its id.
@@ -452,11 +461,23 @@ fn path() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("no config directory found"))
 }
 
+/// Set when the config file exists but couldn't be read: saving would replace it with
+/// empty data, so saves are refused for the rest of the run.
+static UNREADABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 pub fn load() -> Data {
     path().map(|p| load_from(&p)).unwrap_or_default()
 }
 
+/// Why the config file couldn't be read at startup, if it couldn't.
+pub fn load_error() -> Option<String> {
+    UNREADABLE.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|why| format!("{why}; changes won't be saved"))
+}
+
 pub fn save(data: &Data) -> Result<(), String> {
+    if let Some(why) = UNREADABLE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Err(format!("Not saving: {why}. Fix the file's permissions and restart"));
+    }
     path()
         .and_then(|p| save_to(&p, data))
         .map_err(|e| format!("Could not save: {e}"))
@@ -473,14 +494,21 @@ pub fn parse(bytes: &[u8]) -> Result<Data, serde_json::Error> {
 }
 
 fn load_from(path: &Path) -> Data {
-    let Ok(bytes) = fs::read(path) else {
-        return Data::default();
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Data::default(),
+        Err(e) => {
+            *UNREADABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{} couldn't be read ({e})", path.display()));
+            return Data::default();
+        }
     };
     match parse(&bytes) {
         Ok(data) => data,
         Err(e) => {
-            // Move the unreadable file aside so the next save doesn't destroy it.
-            let backup = path.with_extension("json.bak");
+            // Move the unreadable file aside so the next save doesn't destroy it; named by
+            // time so an earlier backup isn't overwritten.
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let backup = path.with_extension(format!("json.{stamp}.bak"));
             eprintln!("{} is invalid ({e}), moved to {}", path.display(), backup.display());
             let _ = fs::rename(path, backup);
             Data::default()
@@ -506,17 +534,37 @@ pub fn export(data: &Data, passwords: bool, history: bool) -> Data {
     out
 }
 
-/// `scheme://user:secret@host/db` to `scheme://user@host/db`; anything else unchanged.
+/// `scheme://user:secret@host/db?password=x` to `scheme://user@host/db`; anything else
+/// unchanged. The user info ends at the last `@` before any query string, so a password
+/// with an unescaped `/` in it is still caught.
 fn strip_url_password(url: &str) -> String {
     let Some(scheme_end) = url.find("://").map(|i| i + 3) else { return url.to_string() };
-    let rest = &url[scheme_end..];
-    // The credentials end at the last '@' before the path.
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    let Some(at) = rest[..authority_end].rfind('@') else { return url.to_string() };
-    match rest[..at].find(':') {
-        Some(colon) => format!("{}{}{}", &url[..scheme_end], &rest[..colon], &rest[at..]),
-        None => url.to_string(),
+    let (head, query) = match url.find('?') {
+        Some(q) if q > scheme_end => (&url[..q], Some(&url[q + 1..])),
+        _ => (url, None),
+    };
+    let rest = &head[scheme_end..];
+    let mut out = match rest.rfind('@') {
+        Some(at) => match rest[..at].find(':') {
+            Some(colon) => format!("{}{}{}", &head[..scheme_end], &rest[..colon], &rest[at..]),
+            None => head.to_string(),
+        },
+        None => head.to_string(),
+    };
+    if let Some(query) = query {
+        let kept: Vec<&str> = query
+            .split('&')
+            .filter(|kv| {
+                let key = kv.split('=').next().unwrap_or_default().to_ascii_lowercase();
+                !matches!(key.as_str(), "password" | "pass" | "pwd" | "sslpassword" | "authpassword")
+            })
+            .collect();
+        if !kept.is_empty() {
+            out.push('?');
+            out.push_str(&kept.join("&"));
+        }
     }
+    out
 }
 
 /// Write an export, owner-readable only like the config file itself.
@@ -531,7 +579,8 @@ fn save_to(path: &Path, data: &Data) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    // Per process, so two running copies of the app don't write into the same temp file.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -606,9 +655,36 @@ mod tests {
 
         fs::write(&path, "{not json").unwrap();
         assert_eq!(load_from(&path), Data::default());
-        assert_eq!(fs::read_to_string(path.with_extension("json.bak")).unwrap(), "{not json");
+        let backup = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.to_string_lossy().ends_with(".bak"))
+            .unwrap();
+        assert_eq!(fs::read_to_string(backup).unwrap(), "{not json");
 
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn deleted_connection_ids_are_not_reused() {
+        let mut data = Data::default();
+        let a = data.upsert(ConnConfig { name: "a".into(), ..Default::default() });
+        let b = data.upsert(ConnConfig { name: "b".into(), ..Default::default() });
+        let tab = ClosedTab {
+            conn: b,
+            kind: ClosedKind::Query,
+            table: TableRef { database: "db".into(), schema: None, name: String::new(), display: "Query".into() },
+            sql: Some("select 1".into()),
+            saved: None,
+            filter: Vec::new(),
+        };
+        data.remember_closed(tab.clone());
+        data.open_tabs = vec![tab];
+        data.active_open = Some(0);
+        data.remove_connection(b);
+        assert!(data.closed_tabs.is_empty() && data.open_tabs.is_empty() && data.active_open.is_none());
+        let c = data.upsert(ConnConfig { name: "c".into(), ..Default::default() });
+        assert!(c > b && c > a);
     }
 
     #[test]
@@ -630,6 +706,8 @@ mod tests {
         assert_eq!(safe.connections[0].password, "");
         assert_eq!(safe.connections[1].url, "postgres://me@db.example.com:5432/app?sslmode=require");
         assert_eq!(safe.connections[2].url, "sqlite:///tmp/a.db");
+        assert_eq!(strip_url_password("mysql://u:a/b@h/db?password=x&ssl=1"), "mysql://u@h/db?ssl=1");
+        assert_eq!(strip_url_password("redis://:secret@h:6379/0"), "redis://@h:6379/0");
         let text = serde_json::to_string(&safe).unwrap();
         for secret in ["hunter2", "sshpw", "keypass", "p%40ss"] {
             assert!(!text.contains(secret), "{secret} leaked");

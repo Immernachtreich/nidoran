@@ -42,6 +42,8 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
     let columns = use_signal(Vec::<Column>::new);
     let rows = use_signal(Vec::<Vec<Option<String>>>::new);
     let has_more = use_signal(|| false);
+    // What the last paste left out, and why.
+    let mut paste_note = use_signal(|| None::<String>);
     let error = use_signal(|| None::<String>);
     let loading = use_signal(|| true);
     // What is typed under each column header, by column name…
@@ -204,6 +206,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
     let flash = use_signal(|| None::<String>);
     // Unique per tab, for the DOM ids used to scroll to a column.
     let grid_id = use_hook(|| NEXT_GRID_ID.fetch_add(1, Ordering::Relaxed));
+    use_grid_cleanup(grid_id);
 
     // Show a column if hidden, scroll it into view and highlight it for a second.
     let focus_column = move |name: String| {
@@ -617,21 +620,29 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                 // the first column. Lines past the picked row go into existing rows below
                 // it, then into new rows.
                 "paste" => {
+                    use crate::rowedit::Field;
                     let Some(text) = m.text.filter(|_| !locked()) else { continue };
                     let names: Vec<String> = columns.peek().iter().map(|c| c.name.clone()).collect();
                     let hidden_now = hidden.peek().clone();
                     let visible: Vec<usize> = (0..names.len()).filter(|&i| !hidden_now.contains(&names[i])).collect();
-                    let plan = crate::rowedit::plan_paste(crate::rowedit::parse_tsv(&text), &visible, &names, m.ci);
+                    let plan = crate::rowedit::plan_paste(crate::rowedit::parse_tsv(&text), &visible, &names, m.ci, m.cut);
                     let pk = primary_key.peek().clone().flatten().unwrap_or_default();
-                    let skip_pk = |ci: usize| plan.whole_rows && pk.contains(&names[ci]);
+                    let skip_pk = |ci: usize| plan.copied_rows && pk.contains(&names[ci]);
                     let types: Vec<String> = columns.peek().iter().map(|c| c.data_type.clone()).collect();
                     let loaded_count = rows.peek().len();
+                    let more_rows = has_more();
                     let target_new = m.news.first().copied();
                     let target_row = if target_new.is_some() { None } else { m.rows.first().copied() };
+                    let mut notes = Vec::new();
+                    if plan.skipped > 0 {
+                        notes.push(format!("{} value(s) left out: the grid showed them cut short, so the copy isn't the whole value", plan.skipped));
+                    }
+                    let (mut no_key, mut past_page) = (0, 0);
                     for (k, line) in plan.lines.into_iter().enumerate() {
-                        let new_value = |v: Option<String>| match v {
-                            Some(v) => NewValue::Value(Some(v)),
-                            None => NewValue::Default,
+                        let new_value = |v: Field| match v {
+                            Field::Text(v) => NewValue::Value(Some(v)),
+                            Field::Null => NewValue::Value(None),
+                            Field::Blank => NewValue::Default,
                         };
                         // The picked new row takes the first line.
                         if let (0, Some(rid)) = (k, target_new) {
@@ -645,20 +656,35 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                             continue;
                         }
                         // Existing rows from the picked one down.
-                        // (Without a primary key they can't be edited; those lines are dropped.)
-                        if let Some(i) = target_row.map(|t| t + k).filter(|&i| i < loaded_count) {
-                            let Some(Some(key)) = keys_of(i) else { continue };
-                            if deleted.peek().contains(&key) {
+                        if let Some(t) = target_row {
+                            let i = t + k;
+                            if i < loaded_count {
+                                let Some(Some(key)) = keys_of(i) else {
+                                    no_key += 1;
+                                    continue;
+                                };
+                                if deleted.peek().contains(&key) {
+                                    continue;
+                                }
+                                let row = rows.peek()[i].clone();
+                                for (ci, v) in line.into_iter().filter(|(ci, _)| !skip_pk(*ci)) {
+                                    let loaded = row.get(ci).cloned().flatten();
+                                    let new = match v {
+                                        Field::Text(v) => Some(v),
+                                        Field::Null | Field::Blank => None,
+                                    };
+                                    if editable(&types[ci], loaded.as_deref()) {
+                                        record(&mut edits.write(), key.clone(), &names[ci], loaded, new);
+                                    }
+                                }
                                 continue;
                             }
-                            let row = rows.peek()[i].clone();
-                            for (ci, v) in line.into_iter().filter(|(ci, _)| !skip_pk(*ci)) {
-                                let loaded = row.get(ci).cloned().flatten();
-                                if editable(&types[ci], loaded.as_deref()) {
-                                    record(&mut edits.write(), key.clone(), &names[ci], loaded, v);
-                                }
+                            // Past the loaded page while the table has more rows: those
+                            // lines were meant for rows not loaded, not for new ones.
+                            if more_rows {
+                                past_page += 1;
+                                continue;
                             }
-                            continue;
                         }
                         let mut values = vec![NewValue::Default; names.len()];
                         for (ci, v) in line.into_iter().filter(|(ci, _)| !skip_pk(*ci)) {
@@ -668,6 +694,13 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                         next_new += 1;
                         new_rows.write().push(NewRow { id, anchor: None, copy_of: None, values, copied: Vec::new() });
                     }
+                    if no_key > 0 {
+                        notes.push(format!("{no_key} line(s) not pasted: rows of a table without a primary key can't be edited"));
+                    }
+                    if past_page > 0 {
+                        notes.push(format!("{past_page} line(s) not pasted: they go past the loaded rows (load more rows first)"));
+                    }
+                    paste_note.set((!notes.is_empty()).then(|| notes.join(". ")));
                 }
                 "hide" => {
                     if let Some(col) = column {
@@ -756,14 +789,18 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                                     initial: row.text(ci),
                                     on_commit: move |v: Option<String>| {
                                         if let Some(r) = new_rows.write().iter_mut().find(|r| r.id == rid) {
-                                            r.values[ci] = NewValue::Value(v);
+                                            if let Some(slot) = r.values.get_mut(ci) {
+                                                *slot = NewValue::Value(v);
+                                            }
                                         }
                                         editing_new.set(None);
                                     },
                                     on_cancel: move |_| editing_new.set(None),
                                     on_default: move |_| {
                                         if let Some(r) = new_rows.write().iter_mut().find(|r| r.id == rid) {
-                                            r.values[ci] = NewValue::Default;
+                                            if let Some(slot) = r.values.get_mut(ci) {
+                                                *slot = NewValue::Default;
+                                            }
                                         }
                                         editing_new.set(None);
                                     },
@@ -794,18 +831,20 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
 
     // One grid cell: the edited value if any, an input while editing, JSON viewer for JSON.
     let render_cell = |i: usize, ci: usize, loaded: &Option<String>| -> Element {
-        let key = keys.get(i).cloned().flatten();
-        let Some(column) = columns.read().get(ci).cloned() else { return rsx! {} };
-        let edit = key.as_ref().and_then(|k| find(&pending, k, &column.name));
+        // Borrowed: this runs for every cell on the page.
+        let key = keys.get(i).and_then(Option::as_ref);
+        let cols = columns.read();
+        let Some(column) = cols.get(ci) else { return rsx! {} };
+        let edit = key.filter(|_| !pending.is_empty()).and_then(|k| find(&pending, k, &column.name));
         let value = edit.map_or_else(|| loaded.clone(), |e| e.new.clone());
-        let can_edit = key.as_ref().is_some_and(|k| !doomed.contains(k)) && editable(&column.data_type, loaded.as_deref());
+        let can_edit = key.is_some_and(|k| !doomed.contains(k)) && editable(&column.data_type, loaded.as_deref());
         let class = format!(
             "{}{}",
             cell_class(ci, value.is_none()),
             if edit.is_some() { " edited-cell" } else { "" }
         );
         if editing() == Some((i, ci)) && can_edit {
-            let (key, loaded, name) = (key.clone().unwrap_or_default(), loaded.clone(), column.name.clone());
+            let (key, loaded, name) = (key.cloned().unwrap_or_default(), loaded.clone(), column.name.clone());
             // Put focus back on the cell afterwards, so arrow keys carry on from it.
             // nth-child counts the row-number cell and skips hidden columns.
             let place = shown[..ci].iter().filter(|s| **s).count() + 2;
@@ -814,7 +853,8 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                 let target = if in_form {
                     format!("#form-{grid_id} tbody tr[data-ci=\"{ci}\"] > td:nth-child(2)")
                 } else {
-                    format!("#grid-{grid_id} tbody tr:nth-child({}) > td:nth-child({place})", i + 1)
+                    // By row index: new rows sit among the loaded ones, so nth-child would miss.
+                    format!("#grid-{grid_id} tbody tr[data-row=\"{i}\"] > td:nth-child({place})")
                 };
                 let _ = document::eval(&format!("setTimeout(() => document.querySelector('{target}')?.focus(), 0)"));
             };
@@ -846,12 +886,13 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                 JsonCell {
                     class,
                     doc: JsonDoc {
+                        error: None,
                         conn,
                         database: table.database.clone(),
                         title: format!("{} · {} row {}", table.display, column.name, i + 1),
                         text,
                         // Editing in the viewer records a pending edit, like the cell editor.
-                        on_save: match (can_edit, key.clone()) {
+                        on_save: match (can_edit, key.cloned()) {
                             (true, Some(key)) => {
                                 let (loaded, name) = (loaded.clone(), column.name.clone());
                                 Some(
@@ -879,7 +920,6 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
         let link = foreign_keys.read().iter().find(|f| f.columns.contains(&column.name)).and_then(|fk| {
             let all = rows.read();
             let row = all.get(i)?;
-            let cols = columns.read();
             let filter = fk
                 .columns
                 .iter()
@@ -894,7 +934,12 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
         let class = if link.is_some() { format!("{class} fk-cell") } else { class };
         rsx! {
             // Editing on double-click / Enter and the tooltip come from GRID_NAV.
-            td { class, tabindex: if can_edit { "0" } else { "-1" },
+            td {
+                class,
+                tabindex: if can_edit { "0" } else { "-1" },
+                // A loaded value that may be cut short (or a binary preview): copying it
+                // doesn't give the whole value, so a paste skips it.
+                "data-cut": edit.is_none() && loaded.is_some() && !editable(&column.data_type, loaded.as_deref()),
                 {value.clone().unwrap_or_else(|| "NULL".into())}
                 if let Some((target, filter)) = link {
                     button {
@@ -1165,6 +1210,18 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                 div { class: "alert err table-note",
                     Icon { icon: LdCircleAlert }
                     span { "{e}" }
+                }
+            }
+            if let Some(note) = paste_note() {
+                div { class: "alert warn table-note",
+                    Icon { icon: LdCircleAlert }
+                    span { class: "spacer", "{note}" }
+                    button {
+                        class: "icon-btn",
+                        title: "Dismiss",
+                        onclick: move |_| paste_note.set(None),
+                        Icon { icon: LdX }
+                    }
                 }
             }
             if grouping {
@@ -1725,11 +1782,23 @@ pub(crate) struct GridAction {
     /// Pasted text (`paste`).
     #[serde(default)]
     pub text: Option<String>,
+    /// For a paste of what the grid last copied: per line and field, 1 if the grid showed
+    /// it cut short, 2 if it was NULL, 0 otherwise.
+    #[serde(default)]
+    pub cut: Option<Vec<Vec<u8>>>,
 }
 
 /// Receives the actions of the grid marked `data-grid="{grid_id}"`.
 pub(crate) fn grid_channel(grid_id: u64) -> document::Eval {
     document::eval(&format!("(window.__nidoranGrids ??= {{}})[{grid_id}] = (m) => dioxus.send(m);"))
+}
+
+/// Unregisters a grid's [`grid_channel`] when the grid goes away (result grids get a new id
+/// per run, so they'd otherwise pile up).
+pub(crate) fn use_grid_cleanup(grid_id: u64) {
+    use_drop(move || {
+        let _ = document::eval(&format!("if (window.__nidoranGrids) delete window.__nidoranGrids[{grid_id}];"));
+    });
 }
 
 /// Key values (one per grouped column) of row `r` of the groups' output.
@@ -2349,7 +2418,14 @@ if (!window.__nidoranGridNav) {
   const quote = (sep) => (v) => v === null ? '' : (new RegExp('[' + sep + '\\n\\r"]').test(v) ? '"' + v.replace(/"/g, '""') + '"' : v);
   // Only columns `cols` ([first, last]) when given.
   const pick = (list, cols) => (cols ? list.slice(cols[0], cols[1] + 1) : list);
+  // What the last copy put on the clipboard, and which of its fields were cut short in the
+  // grid (`data-cut`), so a paste of that text can skip them.
+  let lastCopy = null, lastCut = null;
+  // Per field: 1 cut short, 2 NULL, 0 a whole value.
+  const cutOf = (cells) => cells.map((c) => (c.getAttribute('data-cut') === 'true' ? 1 : c.classList.contains('null') ? 2 : 0));
   const delimited = (sep, rows, headers, cols) => {
+    lastCut = rows.map((r) => cutOf(pick(dataCells(r), cols)));
+    if (headers) lastCut.unshift(pick(headers, cols).map(() => 0));
     const q = quote(sep);
     const lines = rows.map((r) => pick(dataCells(r), cols).map((c) => q(cellValue(c))).join(sep));
     if (headers) lines.unshift(pick(headers, cols).map(q).join(sep));
@@ -2361,6 +2437,8 @@ if (!window.__nidoranGridNav) {
   };
   // Copies through a temporary textarea, then gives focus back so the grid keys keep working.
   const copyText = (text) => {
+    lastCopy = { text: text.replace(/\r\n/g, '\n'), cut: lastCut };
+    lastCut = null;
     const back = document.activeElement;
     const ta = Object.assign(document.createElement('textarea'), { value: text });
     document.body.appendChild(ta);
@@ -2476,7 +2554,7 @@ if (!window.__nidoranGridNav) {
     const locked = grid.dataset.editable !== 'true';
     const copy = (text, els) => () => { copyText(text()); flash(els || marked); };
     const act = (a) => () => send(grid, a, td);
-    const copyCell = ['Copy cell', null, copy(() => cellValue(td) ?? '', [td])];
+    const copyCell = ['Copy cell', null, copy(() => { lastCut = [cutOf([td])]; return cellValue(td) ?? ''; }, [td])];
     const items = [
       table && ['Refresh', 'F5 | Ctrl+R', act('refresh')],
       kind === 'table' && ['Toggle auto refresh', 'Ctrl+Shift+R', act('autorefresh')],
@@ -2578,6 +2656,7 @@ if (!window.__nidoranGridNav) {
       if (sel && !sel.isCollapsed && sel.toString()) return;
       const rows = selRows(tbody);
       e.preventDefault();
+      if (!rows.length) lastCut = [cutOf([td])];
       copyText(rows.length ? delimited('\t', rows, null, selCols(tbody)) : quote('\t')(cellValue(td)));
       flash(rows.length ? selCells(tbody) : [td]);
       return;
@@ -2600,7 +2679,8 @@ if (!window.__nidoranGridNav) {
         if (!f || !text) return;
         const tr = td.parentElement;
         const id = (k) => (tr.dataset[k] !== undefined ? [Number(tr.dataset[k])] : []);
-        f({ a: 'paste', rows: id('row'), news: id('new'), ci: colIndex(td), text });
+        const same = lastCopy && lastCopy.text === text.replace(/\r\n/g, '\n');
+        f({ a: 'paste', rows: id('row'), news: id('new'), ci: colIndex(td), text, cut: same ? lastCopy.cut : null });
       }, 0);
       return;
     }

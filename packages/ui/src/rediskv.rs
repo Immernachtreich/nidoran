@@ -51,6 +51,9 @@ pub struct Page {
     pub total: u64,
     /// Where the next page starts (SCAN cursor, offset or stream id), if there is one.
     pub next: Option<String>,
+    /// A string shown only in part or not as its exact bytes (over a megabyte, or not
+    /// UTF-8), so it mustn't be edited and saved back.
+    pub partial: bool,
 }
 
 /// Database of a `redis://host:port/3` URL: "3"; "0" if none.
@@ -179,7 +182,7 @@ impl Redis {
     pub async fn cmd(&self, db: i64, args: &[String]) -> Result<Value, String> {
         let (name, rest) = args.split_first().ok_or("Empty command")?;
         let upper = name.to_ascii_uppercase();
-        if let Some(why) = refused(&upper) {
+        if let Some(why) = refused(&upper, rest) {
             return Err(why.into());
         }
         if self.read_only && is_write(&upper, rest.first().map(String::as_str)) {
@@ -195,6 +198,66 @@ impl Redis {
             return Err(format!("{e:?}"));
         }
         Ok(value)
+    }
+
+    /// Writes run together in MULTI/EXEC, so a renamed field or member never ends up
+    /// half done (old one removed, new one not written).
+    async fn atomic(&self, db: i64, commands: &[&[&str]]) -> Result<(), String> {
+        if self.read_only {
+            return Err("Read-only connection".into());
+        }
+        let mut conn = self.conn(db).await?;
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for args in commands {
+            let (name, rest) = args.split_first().ok_or("Empty command")?;
+            let cmd = pipe.cmd(name);
+            for a in rest {
+                cmd.arg(*a);
+            }
+        }
+        let _: Value = pipe.query_async(&mut conn).await.map_err(err)?;
+        Ok(())
+    }
+
+    /// Change list slot `index` only if it still holds `expected` (lists are edited by
+    /// index, which shifts when someone else pushes or pops meanwhile). `new` None
+    /// removes the slot.
+    async fn list_slot(&self, db: i64, key: &str, index: &str, expected: &str, new: Option<&str>) -> Result<(), String> {
+        if self.read_only {
+            return Err("Read-only connection".into());
+        }
+        const SCRIPT: &str = r#"
+            if redis.call('LINDEX', KEYS[1], ARGV[1]) ~= ARGV[2] then
+                return redis.error_reply('The list changed since it was loaded (index ' .. ARGV[1] .. ' holds something else now); reload and try again')
+            end
+            redis.call('LSET', KEYS[1], ARGV[1], ARGV[4])
+            if ARGV[3] == '0' then
+                redis.call('LREM', KEYS[1], 1, ARGV[4])
+            end
+            return 1
+        "#;
+        let mut conn = self.conn(db).await?;
+        let mark = "\u{0}nidoran-removed\u{0}";
+        let (set, value) = match new {
+            Some(v) => ("1", v),
+            None => ("0", mark),
+        };
+        let value: Value = redis::cmd("EVAL")
+            .arg(SCRIPT)
+            .arg(1)
+            .arg(key)
+            .arg(index)
+            .arg(expected)
+            .arg(set)
+            .arg(value)
+            .query_async(&mut conn)
+            .await
+            .map_err(err)?;
+        if let Value::ServerError(e) = &value {
+            return Err(format!("{e:?}"));
+        }
+        Ok(())
     }
 
     async fn run(&self, db: i64, args: &[&str]) -> Result<Value, String> {
@@ -270,18 +333,22 @@ impl Redis {
                 let total = int(&self.run(db, &["STRLEN", key]).await?);
                 // A megabyte is plenty to look at; the full value is fetched for saving.
                 let value = self.run(db, &["GETRANGE", key, "0", "1048575"]).await?;
-                Page { columns: vec!["value".into()], rows: vec![vec![text(&value)]], total, next: None }
+                let exact = match &value {
+                    Value::BulkString(b) => b.len() as u64 == total && std::str::from_utf8(b).is_ok(),
+                    _ => total == 0,
+                };
+                Page { columns: vec!["value".into()], rows: vec![vec![text(&value)]], total, next: None, partial: !exact }
             }
             "hash" => {
                 let total = int(&self.run(db, &["HLEN", key]).await?);
                 let (next, items) = scan_reply(self.run(db, &["HSCAN", key, from.unwrap_or("0"), "COUNT", &n]).await?)?;
                 let rows = items.chunks(2).map(|p| p.to_vec()).collect();
-                Page { columns: vec!["field".into(), "value".into()], rows, total, next }
+                Page { columns: vec!["field".into(), "value".into()], rows, total, next, partial: false }
             }
             "set" => {
                 let total = int(&self.run(db, &["SCARD", key]).await?);
                 let (next, items) = scan_reply(self.run(db, &["SSCAN", key, from.unwrap_or("0"), "COUNT", &n]).await?)?;
-                Page { columns: vec!["member".into()], rows: items.into_iter().map(|m| vec![m]).collect(), total, next }
+                Page { columns: vec!["member".into()], rows: items.into_iter().map(|m| vec![m]).collect(), total, next, partial: false }
             }
             "list" => {
                 let total = int(&self.run(db, &["LLEN", key]).await?);
@@ -289,7 +356,7 @@ impl Redis {
                 let stop = start + PAGE as u64 - 1;
                 let items = strings(&self.run(db, &["LRANGE", key, &start.to_string(), &stop.to_string()]).await?);
                 let rows = items.into_iter().enumerate().map(|(i, v)| vec![(start + i as u64).to_string(), v]).collect();
-                Page { columns: vec!["index".into(), "value".into()], rows, total, next: (stop + 1 < total).then(|| (stop + 1).to_string()) }
+                Page { columns: vec!["index".into(), "value".into()], rows, total, next: (stop + 1 < total).then(|| (stop + 1).to_string()), partial: false }
             }
             "zset" => {
                 let total = int(&self.run(db, &["ZCARD", key]).await?);
@@ -297,7 +364,7 @@ impl Redis {
                 let stop = start + PAGE as u64 - 1;
                 let items = strings(&self.run(db, &["ZRANGE", key, &start.to_string(), &stop.to_string(), "WITHSCORES"]).await?);
                 let rows = items.chunks(2).map(|p| p.to_vec()).collect();
-                Page { columns: vec!["member".into(), "score".into()], rows, total, next: (stop + 1 < total).then(|| (stop + 1).to_string()) }
+                Page { columns: vec!["member".into(), "score".into()], rows, total, next: (stop + 1 < total).then(|| (stop + 1).to_string()), partial: false }
             }
             "stream" => {
                 let total = int(&self.run(db, &["XLEN", key]).await?);
@@ -315,7 +382,7 @@ impl Redis {
                     }
                 }
                 let next = (rows.len() == PAGE).then(|| rows.last().map(|r| r[0].clone())).flatten();
-                Page { columns: vec!["id".into(), "fields".into()], rows, total, next }
+                Page { columns: vec!["id".into(), "fields".into()], rows, total, next, partial: false }
             }
             other => return Err(format!("Keys of type {other} can only be read in the console")),
         })
@@ -354,31 +421,28 @@ impl Redis {
 
     /// Add or change one entry: hash field, list index, set member, zset member's score,
     /// or a stream entry (`field=value` pairs, new id). `old` is the entry's current
-    /// field/member/index when it's being changed.
+    /// field/member/index when it's being changed. For a list `a` is the value the slot
+    /// held when loaded: the change is refused if it holds something else now.
     pub async fn put(&self, db: i64, key: &str, kind: &str, old: Option<&str>, a: &str, b: &str) -> Result<(), String> {
         match kind {
-            "hash" => {
-                if let Some(old) = old.filter(|o| *o != a) {
-                    self.run(db, &["HDEL", key, old]).await?;
-                }
-                self.run(db, &["HSET", key, a, b]).await
-            }
+            "hash" => match old.filter(|o| *o != a) {
+                Some(old) => self.atomic(db, &[&["HDEL", key, old], &["HSET", key, a, b]]).await.map(|_| Value::Okay),
+                None => self.run(db, &["HSET", key, a, b]).await,
+            },
             "list" => match old {
-                Some(index) => self.run(db, &["LSET", key, index, b]).await,
+                Some(index) => self.list_slot(db, key, index, a, Some(b)).await.map(|_| Value::Okay),
                 None => self.run(db, &["RPUSH", key, b]).await,
             },
-            "set" => {
-                if let Some(old) = old.filter(|o| *o != a) {
-                    self.run(db, &["SREM", key, old]).await?;
-                }
-                self.run(db, &["SADD", key, a]).await
-            }
+            "set" => match old.filter(|o| *o != a) {
+                Some(old) => self.atomic(db, &[&["SREM", key, old], &["SADD", key, a]]).await.map(|_| Value::Okay),
+                None => self.run(db, &["SADD", key, a]).await,
+            },
             "zset" => {
                 b.trim().parse::<f64>().map_err(|_| format!("Score \"{b}\" isn't a number"))?;
-                if let Some(old) = old.filter(|o| *o != a) {
-                    self.run(db, &["ZREM", key, old]).await?;
+                match old.filter(|o| *o != a) {
+                    Some(old) => self.atomic(db, &[&["ZREM", key, old], &["ZADD", key, b.trim(), a]]).await.map(|_| Value::Okay),
+                    None => self.run(db, &["ZADD", key, b.trim(), a]).await,
                 }
-                self.run(db, &["ZADD", key, b.trim(), a]).await
             }
             "stream" => {
                 let mut args = vec!["XADD".to_string(), key.to_string(), "*".to_string()];
@@ -397,19 +461,16 @@ impl Redis {
         .map(drop)
     }
 
-    /// Remove one entry (hash field, list index, set/zset member, stream id).
-    pub async fn remove(&self, db: i64, key: &str, kind: &str, entry: &str) -> Result<(), String> {
+    /// Remove one entry (hash field, list index, set/zset member, stream id). For a list,
+    /// `expected` is the value the slot held when loaded (see [`Self::put`]).
+    pub async fn remove(&self, db: i64, key: &str, kind: &str, entry: &str, expected: &str) -> Result<(), String> {
         match kind {
             "hash" => self.run(db, &["HDEL", key, entry]).await,
             "set" => self.run(db, &["SREM", key, entry]).await,
             "zset" => self.run(db, &["ZREM", key, entry]).await,
             "stream" => self.run(db, &["XDEL", key, entry]).await,
-            "list" => {
-                // Lists have no "remove at index": mark the slot, then remove the mark.
-                let mark = "\u{0}nidoran-removed\u{0}";
-                self.run(db, &["LSET", key, entry, mark]).await?;
-                self.run(db, &["LREM", key, "1", mark]).await
-            }
+            // Lists have no "remove at index": mark the slot, then remove the mark.
+            "list" => self.list_slot(db, key, entry, expected, None).await.map(|_| Value::Okay),
             other => Err(format!("Can't edit keys of type {other}")),
         }
         .map(drop)
@@ -595,13 +656,27 @@ pub fn split_args(line: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
-/// Commands the console won't send: they'd switch or hold the connection all views share.
-fn refused(cmd: &str) -> Option<&'static str> {
+/// Commands the console won't send: they'd switch, hold or reconfigure the connection all
+/// views of the database share. `args` are the arguments after the command.
+fn refused(cmd: &str, args: &[String]) -> Option<&'static str> {
+    let sub = args.first().map(|a| a.to_ascii_uppercase());
+    let blocking_read = matches!(cmd, "XREAD" | "XREADGROUP") && args.iter().any(|a| a.eq_ignore_ascii_case("BLOCK"));
     match cmd {
         "SELECT" => Some("Pick the database in the sidebar instead of SELECT"),
         "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" | "MONITOR" | "SYNC" | "PSYNC" | "RESET" | "QUIT" => {
             Some("This command would take over the connection and isn't supported here")
         }
+        "MULTI" | "EXEC" | "DISCARD" | "WATCH" | "UNWATCH" => {
+            Some("Transactions aren't supported in the console: it shares its connection with the other views")
+        }
+        "AUTH" | "HELLO" => Some("This would change the connection every view shares; edit the connection instead"),
+        "CLIENT" if matches!(sub.as_deref(), Some("REPLY" | "TRACKING" | "CACHING")) => {
+            Some("This would change the connection every view shares")
+        }
+        "BLPOP" | "BRPOP" | "BLMOVE" | "BLMPOP" | "BRPOPLPUSH" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP" | "WAIT" | "WAITAOF" => {
+            Some("Blocking commands would hold the connection every view shares; use the non-blocking form")
+        }
+        _ if blocking_read => Some("XREAD BLOCK would hold the connection every view shares; leave out BLOCK"),
         _ => None,
     }
 }
@@ -621,14 +696,26 @@ pub fn is_write(cmd: &str, sub: Option<&str>) -> bool {
         "XGROUP", "XSETID", "XTRIM", "ZADD", "ZDIFFSTORE", "ZINCRBY", "ZINTERSTORE", "ZMPOP", "ZPOPMAX", "ZPOPMIN",
         "ZRANGESTORE", "ZREM", "ZREMRANGEBYLEX", "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE", "ZUNIONSTORE",
         "BGREWRITEAOF", "BGSAVE", "SAVE", "REPLICAOF", "SLAVEOF", "FAILOVER", "DEBUG", "MODULE", "ACL",
-        "PUBLISH", "SPUBLISH",
+        "PUBLISH", "SPUBLISH", "XREADGROUP", "HEXPIREAT", "HPEXPIREAT", "RESTORE-ASKING", "VADD", "VREM", "VSETATTR",
+        "XACKDEL", "XDELEX", "DELEX", "MSETEX",
     ];
+    // Module commands (RedisJSON, Search, TimeSeries, Bloom…): writes unless a known read.
+    const MODULE_READS: &[&str] = &[
+        "GET", "MGET", "TYPE", "STRLEN", "OBJKEYS", "OBJLEN", "ARRLEN", "ARRINDEX", "RESP", "DEBUG", "SEARCH",
+        "AGGREGATE", "INFO", "_LIST", "EXPLAIN", "EXPLAINCLI", "PROFILE", "SPELLCHECK", "TAGVALS", "SYNDUMP",
+        "DICTDUMP", "RANGE", "REVRANGE", "MRANGE", "MREVRANGE", "QUERYINDEX", "EXISTS", "MEXISTS", "CARD", "COUNT",
+        "QUERY", "LIST", "QUANTILE", "CDF", "MIN", "MAX", "RANK", "REVRANK", "BYRANK", "BYREVRANK", "TRIMMED_MEAN",
+    ];
+    if let Some((_, op)) = cmd.split_once('.') {
+        return !MODULE_READS.contains(&op);
+    }
     let sub = sub.map(str::to_ascii_uppercase);
     match cmd {
         "CONFIG" => !matches!(sub.as_deref(), Some("GET" | "HELP")),
         "CLIENT" => matches!(sub.as_deref(), Some("KILL" | "PAUSE" | "UNPAUSE" | "NO-EVICT" | "NO-TOUCH")),
         "SLOWLOG" | "LATENCY" | "MEMORY" => matches!(sub.as_deref(), Some("RESET" | "PURGE")),
         "CLUSTER" => !matches!(sub.as_deref(), Some("INFO" | "NODES" | "SLOTS" | "SHARDS" | "MYID" | "KEYSLOT" | "COUNTKEYSINSLOT" | "HELP")),
+        "SENTINEL" => matches!(sub.as_deref(), Some("SET" | "REMOVE" | "FAILOVER" | "MONITOR" | "RESET" | "FLUSHCONFIG" | "CONFIG")),
         _ => WRITES.contains(&cmd),
     }
 }
@@ -686,7 +773,8 @@ mod tests {
         r.create(db, "nid:list", "list", "", "a").await.unwrap();
         r.put(db, "nid:list", "list", None, "", "b").await.unwrap();
         r.put(db, "nid:list", "list", None, "", "c").await.unwrap();
-        r.remove(db, "nid:list", "list", "1").await.unwrap();
+        assert!(r.remove(db, "nid:list", "list", "1", "not there").await.is_err());
+        r.remove(db, "nid:list", "list", "1", "b").await.unwrap();
         r.create(db, "nid:set", "set", "m1", "").await.unwrap();
         r.create(db, "nid:zset", "zset", "m", "2.5").await.unwrap();
         assert!(r.create(db, "nid:zset2", "zset", "m", "high").await.is_err());
@@ -744,7 +832,13 @@ mod tests {
         assert!(!is_write("GET", None) && !is_write("HGETALL", None) && !is_write("SCAN", None));
         assert!(!is_write("CONFIG", Some("get")) && is_write("CONFIG", Some("SET")));
         assert!(is_write("CLIENT", Some("kill")) && !is_write("CLIENT", Some("LIST")));
-        assert!(refused("SELECT").is_some() && refused("MONITOR").is_some() && refused("GET").is_none());
+        let none: [String; 0] = [];
+        assert!(refused("SELECT", &none).is_some() && refused("MONITOR", &none).is_some() && refused("GET", &none).is_none());
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(refused("MULTI", &none).is_some() && refused("HELLO", &args(&["3"])).is_some());
+        assert!(refused("CLIENT", &args(&["REPLY", "OFF"])).is_some() && refused("CLIENT", &args(&["LIST"])).is_none());
+        assert!(refused("XREAD", &args(&["BLOCK", "0", "STREAMS", "s", "$"])).is_some());
+        assert!(refused("XREAD", &args(&["STREAMS", "s", "0"])).is_none());
     }
 
     #[test]

@@ -2678,6 +2678,14 @@ th:hover .col-menu-btn,
 .path-input .btn {
   flex-shrink: 0;
 }
+.path-input {
+  flex-wrap: wrap;
+}
+.path-input .field-error {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--err);
+}
 
 /* Query log dialog */
 .modal.log-modal {

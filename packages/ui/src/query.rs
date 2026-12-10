@@ -331,11 +331,50 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     let mut match_case = use_signal(|| false);
     let mut find_index = use_signal(|| 0usize);
     let mut goto = use_signal(|| None::<String>);
+    // Worked out once per change of the text, not on every render (caret moves, the find
+    // bar and the completion popup re-render too).
+    let tokens = use_memo(move || sql::tokenize(&sql.read()));
+    let statements = use_memo(move || sql::statements(&sql.read()));
+    // Highlighted HTML, one span per token, and where each token starts in it: one DOM
+    // update per change instead of a node per token to diff.
+    let highlight = use_memo(move || {
+        let text = sql.read();
+        let mut html = String::with_capacity(text.len() * 2);
+        let mut at = Vec::with_capacity(tokens.read().len() + 1);
+        for t in tokens.read().iter() {
+            at.push(html.len());
+            let escaped = escape_html(&text[t.start..t.end]);
+            match t.kind.class() {
+                "" => html.push_str(&escaped),
+                class => {
+                    html.push_str("<span class=\"");
+                    html.push_str(class);
+                    html.push_str("\">");
+                    html.push_str(&escaped);
+                    html.push_str("</span>");
+                }
+            }
+        }
+        at.push(html.len());
+        (html, at)
+    });
+    // Each statement's range, by the line it starts on, for the gutter's run buttons.
+    let starts = use_memo(move || {
+        let text = sql.read();
+        let mut out = HashMap::new();
+        let (mut line, mut scanned) = (0, 0);
+        for r in statements.read().iter() {
+            line += text[scanned..r.start].matches('\n').count();
+            scanned = r.start;
+            out.insert(line, r.clone());
+        }
+        out
+    });
 
+    // Hooks below run on every render, so the "no connection" return comes after them.
     let session = state.sessions.read().get(&conn).map(|s| (s.config.engine, s.config.display_name(), s.config.safety));
-    let Some((engine, conn_name, safety)) = session else {
-        return rsx! {};
-    };
+    let connected = session.is_some();
+    let (engine, conn_name, safety) = session.unwrap_or((Engine::Sqlite, String::new(), Safety::default()));
     let pool = move || state.sessions.peek().get(&conn).and_then(|s| s.sql());
     let mut schema = use_resource(move || async move {
         let pool = state.sessions.peek().get(&conn).and_then(|s| s.sql());
@@ -733,12 +772,12 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     let item_count = completion.as_ref().map_or(0, |c| c.items.len());
     let selected = if item_count == 0 { 0 } else { ac_index().min(item_count - 1) };
     let text = sql.read().clone();
-    let tokens = sql::tokenize(&text);
+    let tokens = tokens.read();
     // The suggestion list hangs off the start of the word being completed.
     let split = completion.as_ref().map_or(tokens.len(), |c| tokens.partition_point(|t| t.start < c.start));
     let (sel_start, sel_end) = selection();
     let has_selection = sel_start < sel_end;
-    let statement_count = sql::statements(&text).len();
+    let statement_count = statements.read().len();
 
     // Search matches, and which one is current.
     let found: Vec<Range<usize>> =
@@ -768,8 +807,9 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     // Marks drawn under the text.
     let mut marks: Vec<(Range<usize>, &'static str)> = Vec::new();
     if !has_selection && statement_count > 1 {
-        if let Some(r) = sql::statement_at(&text, sel_end) {
-            marks.push((r, "mk-stmt"));
+        let all = statements.read();
+        if let Some(r) = all.iter().rev().find(|r| r.start <= sel_end).or(all.first()) {
+            marks.push((r.clone(), "mk-stmt"));
         }
     }
     for (i, m) in found.iter().enumerate().take(MAX_MARKS) {
@@ -786,9 +826,7 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     }
     let segments = mark_segments(text.len(), &marks);
     let line_count = text.matches('\n').count() + 1;
-    // Each statement's range, by the line it starts on, for the gutter's run buttons.
-    let starts: HashMap<usize, Range<usize>> =
-        sql::statements(&text).into_iter().map(|r| (text[..r.start].matches('\n').count(), r)).collect();
+    let starts = starts.read();
 
     let run_label = if has_selection {
         "Run selection"
@@ -798,6 +836,9 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
         "Run"
     };
 
+    if !connected {
+        return rsx! {};
+    }
     rsx! {
         div { class: "table-view query-view", hidden: !visible,
             div { class: "table-head",
@@ -1184,9 +1225,7 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                         "\n "
                     }
                     pre { class: "sql-highlight", aria_hidden: "true",
-                        for t in tokens[..split].iter() {
-                            span { class: t.kind.class(), "{&text[t.start..t.end]}" }
-                        }
+                        span { dangerous_inner_html: "{&highlight.read().0[..highlight.read().1[split]]}" }
                         if completion.is_some() {
                             span { class: "ac-anchor",
                                 Popup {
@@ -1196,9 +1235,7 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                                 }
                             }
                         }
-                        for t in tokens[split..].iter() {
-                            span { class: t.kind.class(), "{&text[t.start..t.end]}" }
-                        }
+                        span { dangerous_inner_html: "{&highlight.read().0[highlight.read().1[split]..]}" }
                         // Keeps a trailing empty line as tall as the textarea's.
                         "\n "
                     }
@@ -1283,7 +1320,9 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                 }
             } else {
                 Results {
-                    result: result(),
+                    // The signal, not a copy: cloning and comparing up to 100k rows on every
+                    // keystroke in the editor made typing lag.
+                    result,
                     seq: run_seq(),
                     elapsed: elapsed(),
                     running: running(),
@@ -1415,7 +1454,7 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
 /// Below the editor: what the last run returned, one tab per result set.
 #[component]
 fn Results(
-    result: Option<Result<QueryOutput, RunError>>,
+    result: ReadSignal<Option<Result<QueryOutput, RunError>>>,
     seq: u64,
     elapsed: u64,
     running: bool,
@@ -1429,15 +1468,16 @@ fn Results(
     let mut picked = use_signal(|| 0usize);
     // A new run shows its last result set.
     let mut seen = use_signal(|| seq);
+    let result = result.read();
     if *seen.peek() != seq {
         seen.set(seq);
-        let last = match &result {
+        let last = match &*result {
             Some(Ok(out)) => out.sets.len().saturating_sub(1),
             _ => 0,
         };
         picked.set(last);
     }
-    let out = match result {
+    let out = match &*result {
         None if running => {
             return rsx! {
                 div { class: "table-note",
@@ -1452,10 +1492,11 @@ fn Results(
             }
         }
         Some(Err(e)) => {
+            let message = e.message.clone();
             return rsx! {
                 div { class: "alert err table-note",
                     Icon { icon: LdCircleAlert }
-                    span { class: "pre-wrap", "{e.message}" }
+                    span { class: "pre-wrap", "{message}" }
                     if let Some(line) = err_line {
                         button {
                             class: "link-btn",
@@ -1566,6 +1607,14 @@ fn Popup(completion: Option<Completion>, selected: usize, on_pick: EventHandler<
     }
 }
 
+
+/// `s` safe as HTML text.
+fn escape_html(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(['&', '<', '>']) {
+        return s.into();
+    }
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").into()
+}
 
 #[cfg(test)]
 mod tests {

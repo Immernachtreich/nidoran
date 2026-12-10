@@ -216,7 +216,13 @@ impl Pool {
     /// Every section of the health dashboard for `database`, run at once.
     pub async fn health(&self, engine: Engine, database: &str) -> Vec<Section> {
         let runs = queries(engine, database).into_iter().map(|(title, hint, sql, chart, needs)| async move {
-            let result = self.run(database, &sql).await.map_err(|e| if needs.is_empty() { e } else { format!("{needs}\n\n{e}") });
+            // Each section has a time limit, so one waiting on a lock doesn't keep the
+            // whole page loading.
+            let result = match tokio::time::timeout(crate::db::BROWSE_TIMEOUT, self.run(database, &sql)).await {
+                Ok(r) => r,
+                Err(_) => Err(format!("Timed out after {}s", crate::db::BROWSE_TIMEOUT.as_secs())),
+            };
+            let result = result.map_err(|e| if needs.is_empty() { e } else { format!("{needs}\n\n{e}") });
             Section { title, hint, result, chart }
         });
         futures_util::future::join_all(runs).await

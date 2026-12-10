@@ -226,6 +226,15 @@ pub fn Sidebar() -> Element {
                             onmousedown: move |e| e.stop_propagation(),
                             onclick: move |_| {
                                 let release = release.clone();
+                                // Restarting would lose unsaved grid edits; and the open tabs
+                                // are saved now, not up to ten seconds later.
+                                if release.in_place() {
+                                    if !state.dirty_tabs.peek().is_empty() {
+                                        update_error.set(Some("Save or discard the unsaved edits in your tabs first".into()));
+                                        return;
+                                    }
+                                    state.save_open_tabs();
+                                }
                                 updating.set(true);
                                 update_error.set(None);
                                 spawn(async move {
@@ -658,7 +667,7 @@ fn activate(state: AppState, conn: ConnConfig, mut expanded: Signal<bool>) {
             selected_db.set(Some((id, db)));
         }
     } else {
-        spawn(async move {
+        dioxus::dioxus_core::spawn_forever(async move {
             // Failures are shown under the item via `connect_errors`.
             let _ = state.connect(conn).await;
         });

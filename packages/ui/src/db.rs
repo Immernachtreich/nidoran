@@ -365,10 +365,58 @@ impl Options {
     }
 }
 
+/// A Postgres server: the pool for the connection's own database, plus a small pool per
+/// other database browsed (a Postgres connection reaches one database), made on first use.
+/// Browsing used to open (and handshake, through any SSH tunnel) a new connection per call.
+#[derive(Clone)]
+pub struct Pg {
+    pool: PgPool,
+    dbs: std::sync::Arc<std::sync::Mutex<HashMap<String, PgPool>>>,
+}
+
+impl std::ops::Deref for Pg {
+    type Target = PgPool;
+    fn deref(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
+impl Pg {
+    fn new(pool: PgPool) -> Self {
+        Self { pool, dbs: Default::default() }
+    }
+
+    /// A pooled connection to `database`, for statements that leave no session state
+    /// behind (raw SQL and query tabs get connections of their own).
+    pub(crate) async fn conn(&self, database: &str) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, sqlx::Error> {
+        let pool = {
+            let mut dbs = self.dbs.lock().unwrap_or_else(|e| e.into_inner());
+            dbs.entry(database.to_string())
+                .or_insert_with(|| {
+                    PgPoolOptions::new()
+                        .max_connections(3)
+                        .min_connections(0)
+                        .idle_timeout(Duration::from_secs(60))
+                        .connect_lazy_with((*self.pool.connect_options()).clone().database(database))
+                })
+                .clone()
+        };
+        pool.acquire().await
+    }
+
+    pub async fn close(&self) {
+        self.pool.close().await;
+        let pools: Vec<PgPool> = self.dbs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        for p in pools {
+            p.close().await;
+        }
+    }
+}
+
 /// A live connection pool. Cloning is cheap (shared handle).
 #[derive(Clone)]
 pub enum Pool {
-    Postgres(PgPool),
+    Postgres(Pg),
     MySql(MySqlPool),
     Sqlite(SqlitePool),
 }
@@ -511,7 +559,7 @@ async fn open(opts: Options, read_only: bool) -> Result<(Pool, String), String> 
             let pool = PgPoolOptions::new()
                 .max_connections(MAX_CONNECTIONS)
                 .connect_lazy_with(opts);
-            Ok((Pool::Postgres(pool), version))
+            Ok((Pool::Postgres(Pg::new(pool)), version))
         }
         Options::MySql(opts) => {
             let mut conn = MySqlConnection::connect_with(&opts).await.map_err(err)?;
@@ -637,7 +685,7 @@ impl Pool {
                     "SELECT datname::text FROM pg_database \
                      WHERE datallowconn AND NOT datistemplate ORDER BY datname",
                 )
-                .fetch_all(p)
+                .fetch_all(&**p)
                 .await
             }
             // CAST: MySQL 8 reports information_schema names as binary strings.
@@ -696,8 +744,7 @@ impl Pool {
                 }
             }
             Self::Postgres(p) => {
-                let opts = (*p.connect_options()).clone().database(db);
-                let mut conn = PgConnection::connect_with(&opts).await?;
+                let mut conn = p.conn(db).await?;
                 let schema = o.schema.clone().unwrap_or_else(|| "public".into());
                 // Overloads share a name; show them all. Statements end with `;` so the tab runs.
                 let sql = match o.kind {
@@ -715,7 +762,7 @@ impl Pool {
                     Table | View | Event => return Ok(None),
                 };
                 let def: Option<String> =
-                    sqlx::query_scalar(sql).bind(&schema).bind(&o.table).fetch_one(&mut conn).await?;
+                    sqlx::query_scalar(sql).bind(&schema).bind(&o.table).fetch_one(&mut *conn).await?;
                 let _ = conn.close().await;
                 def
             }
@@ -805,8 +852,7 @@ impl Pool {
             // A Postgres connection only sees the database it opened, so browse
             // `db` over its own short-lived connection.
             Self::Postgres(p) => {
-                let opts = (*p.connect_options()).clone().database(db);
-                let mut conn = PgConnection::connect_with(&opts).await?;
+                let mut conn = p.conn(db).await?;
 
                 let relations: Vec<(String, String, String, i64, i64)> = sqlx::query_as(
                     sqlx::AssertSqlSafe(format!(
@@ -817,7 +863,7 @@ impl Pool {
                          ORDER BY n.nspname, c.relname"
                     )),
                 )
-                .fetch_all(&mut conn)
+                .fetch_all(&mut *conn)
                 .await?;
                 for (schema, name, kind, rows, size) in relations {
                     out.push(match kind.as_str() {
@@ -838,7 +884,7 @@ impl Pool {
                          ORDER BY n.nspname, p.proname"
                     )),
                 )
-                .fetch_all(&mut conn)
+                .fetch_all(&mut *conn)
                 .await?;
                 for (schema, name, kind) in routines {
                     let kind = if kind == "p" { Procedure } else { Function };
@@ -854,7 +900,7 @@ impl Pool {
                          ORDER BY n.nspname, t.tgname"
                     )),
                 )
-                .fetch_all(&mut conn)
+                .fetch_all(&mut *conn)
                 .await?;
                 for (schema, name, table) in triggers {
                     out.push(DbObject::pg(Trigger, schema, name, format!("on {table}")));
@@ -968,14 +1014,17 @@ impl Pool {
         tiebreak: &[String],
     ) -> Result<Page, sqlx::Error> {
         use sqlx::Row;
-        // Unsorted, paging relies on the engine's natural order, which is stable for an
-        // unchanged table in practice.
+        // Unsorted, MySQL (InnoDB) and SQLite page in key / rowid order anyway; Postgres has
+        // no natural order (an updated row moves), so it pages by the primary key when known.
         // Sorts by the column itself, not its text cast, so numbers and dates order properly.
-        let order = |quote: fn(&str) -> String| match sort {
+        let order = |quote: fn(&str) -> String, by_key: bool| match sort {
             Some(s) => {
                 let mut keys = vec![format!("{} {}", quote(&s.column), if s.descending { "DESC" } else { "ASC" })];
                 keys.extend(tiebreak.iter().filter(|k| **k != s.column).map(|k| quote(k)));
                 format!(" ORDER BY {}", keys.join(", "))
+            }
+            None if by_key && !tiebreak.is_empty() => {
+                format!(" ORDER BY {}", tiebreak.iter().map(|k| quote(k)).collect::<Vec<_>>().join(", "))
             }
             None => String::new(),
         };
@@ -1003,7 +1052,7 @@ impl Pool {
                         select.join(", "),
                         quote_mysql(&t.database),
                         quote_mysql(&t.name),
-                        order(quote_mysql),
+                        order(quote_mysql, false),
                         window(select.len()),
                     );
                     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
@@ -1021,8 +1070,7 @@ impl Pool {
 
             Self::Postgres(p) => {
                 // Like objects(), a Postgres database needs its own connection.
-                let opts = (*p.connect_options()).clone().database(&t.database);
-                let mut conn = PgConnection::connect_with(&opts).await?;
+                let mut conn = p.conn(&t.database).await?;
                 let relation = match &t.schema {
                     Some(schema) => format!("{}.{}", quote_ident(schema), quote_ident(&t.name)),
                     None => quote_ident(&t.name),
@@ -1033,7 +1081,7 @@ impl Pool {
                      AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
                 )
                 .bind(&relation)
-                .fetch_all(&mut conn)
+                .fetch_all(&mut *conn)
                 .await?;
                 let select: Vec<String> =
                     cols.iter().map(|(name, ty)| select_expr(Engine::Postgres, name, ty, ty, false)).collect();
@@ -1045,14 +1093,14 @@ impl Pool {
                     let sql = format!(
                         "SELECT {} FROM {relation}{filter_sql}{} {}",
                         select.join(", "),
-                        order(quote_ident),
+                        order(quote_ident, true),
                         window(select.len())
                     );
                     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
                     for param in params {
                         query = query.bind(param);
                     }
-                    let rows = query.fetch_all(&mut conn).await?;
+                    let rows = query.fetch_all(&mut *conn).await?;
                     rows.iter()
                         .map(|r| (0..cols.len()).map(|i| r.try_get(i)).collect())
                         .collect::<Result<_, _>>()?
@@ -1081,7 +1129,7 @@ impl Pool {
                         select.join(", "),
                         quote_ident(&t.database),
                         quote_ident(&t.name),
-                        order(quote_ident),
+                        order(quote_ident, false),
                         window(select.len()),
                     );
                     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
@@ -1180,8 +1228,7 @@ impl Pool {
                 (columns, rows)
             }
             Self::Postgres(p) => {
-                let opts = (*p.connect_options()).clone().database(&t.database);
-                let mut conn = PgConnection::connect_with(&opts).await?;
+                let mut conn = p.conn(&t.database).await?;
                 let relation = match &t.schema {
                     Some(schema) => format!("{}.{}", quote_ident(schema), quote_ident(&t.name)),
                     None => quote_ident(&t.name),
@@ -1192,7 +1239,7 @@ impl Pool {
                      AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
                 )
                 .bind(&relation)
-                .fetch_all(&mut conn)
+                .fetch_all(&mut *conn)
                 .await?;
                 let cols: Vec<(String, String, String)> = cols.into_iter().map(|(n, ty)| (n, ty.clone(), ty)).collect();
                 let (sql, params, columns) = aggregate_sql(Engine::Postgres, &relation, &cols, filters, group, aggs)?;
@@ -1200,7 +1247,7 @@ impl Pool {
                 for param in params {
                     query = query.bind(param);
                 }
-                let rows = query.fetch_all(&mut conn).await;
+                let rows = query.fetch_all(&mut *conn).await;
                 let _ = conn.close().await;
                 let rows = rows?.iter().map(|r| (0..columns.len()).map(|i| r.try_get(i)).collect()).collect::<Result<_, _>>()?;
                 (columns, rows)
@@ -1252,7 +1299,9 @@ fn aggregate_sql(
     let find = |name: &str| cols.iter().find(|c| c.0 == name);
     let (mut select, mut names, mut keys) = (Vec::new(), Vec::new(), Vec::new());
     for (name, ty, base) in group.iter().filter_map(|g| find(g)) {
-        select.push(select_expr(engine, name, ty, base, false));
+        // Whole values: they become `=` filters for the group's rows, which a cut-short
+        // value wouldn't match.
+        select.push(select_expr(engine, name, ty, base, true));
         names.push(name.clone());
         keys.push(quote(name));
     }
@@ -1361,15 +1410,14 @@ impl Pool {
                 .await?
             }
             Self::Postgres(p) => {
-                let opts = (*p.connect_options()).clone().database(&t.database);
-                let mut conn = PgConnection::connect_with(&opts).await?;
+                let mut conn = p.conn(&t.database).await?;
                 let cols: Vec<(String, String)> = sqlx::query_as(
                     "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) \
                      FROM pg_attribute a WHERE a.attrelid = $1::regclass \
                      AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
                 )
                 .bind(relation(engine, t))
-                .fetch_all(&mut conn)
+                .fetch_all(&mut *conn)
                 .await?;
                 pg_conn = Some(conn);
                 cols.into_iter().map(|(n, ty)| (n, ty.clone(), ty)).collect()
@@ -1420,7 +1468,7 @@ impl Pool {
             }};
         }
         match (self, pg_conn.as_mut()) {
-            (Self::Postgres(_), Some(conn)) => drain!(&mut *conn),
+            (Self::Postgres(_), Some(conn)) => drain!(&mut **conn),
             (Self::MySql(p), _) => drain!(p),
             (Self::Sqlite(p), _) => drain!(p),
             _ => {}
@@ -1766,7 +1814,7 @@ impl Pool {
     /// Ask the server to stop the query running on connection `id` (see [`RunId`]).
     pub async fn cancel(&self, id: u64) -> Result<(), String> {
         let result = match self {
-            Self::Postgres(p) => sqlx::query("SELECT pg_cancel_backend($1)").bind(id as i32).execute(p).await.map(drop),
+            Self::Postgres(p) => sqlx::query("SELECT pg_cancel_backend($1)").bind(id as i32).execute(&**p).await.map(drop),
             Self::MySql(p) => sqlx::raw_sql(sqlx::AssertSqlSafe(format!("KILL QUERY {id}"))).execute(p).await.map(drop),
             Self::Sqlite(_) => return Err("SQLite queries can't be cancelled on the server".into()),
         };
@@ -1931,7 +1979,7 @@ impl Pool {
         };
         let out = tokio::time::timeout(BROWSE_TIMEOUT, async {
             match self {
-                Self::Postgres(p) => collect_raw!(p, sql, 5000, pg_cell),
+                Self::Postgres(p) => collect_raw!(&**p, sql, 5000, pg_cell),
                 Self::MySql(p) => collect_raw!(p, sql, 5000, mysql_cell),
                 Self::Sqlite(_) => unreachable!("returned above"),
             }
@@ -1959,7 +2007,7 @@ impl Pool {
                 let f = if connection { "pg_terminate_backend" } else { "pg_cancel_backend" };
                 sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!("SELECT {f}($1)")))
                     .bind(id as i32)
-                    .fetch_one(p)
+                    .fetch_one(&**p)
                     .await
                     .map(|ok| if ok { Ok(()) } else { Err("The server didn't stop it (it may have ended already, or you lack the permission)".to_string()) })
             }
@@ -2089,8 +2137,7 @@ impl Pool {
                 .await?
             }
             Self::Postgres(p) => {
-                let opts = (*p.connect_options()).clone().database(db);
-                let mut conn = PgConnection::connect_with(&opts).await?;
+                let mut conn = p.conn(db).await?;
                 let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                     "SELECT n.nspname::text, c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod) \
                      FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
@@ -2098,7 +2145,7 @@ impl Pool {
                      WHERE c.relkind IN ('r', 'v', 'm', 'p', 'f') AND a.attnum > 0 AND NOT a.attisdropped \
                      AND {PG_SYSTEM} ORDER BY n.nspname, c.relname, a.attnum"
                 )))
-                .fetch_all(&mut conn)
+                .fetch_all(&mut *conn)
                 .await;
                 let _ = conn.close().await;
                 rows?
@@ -2162,6 +2209,12 @@ fn error_line(e: &sqlx::Error, sql: &str) -> Option<usize> {
 /// Characters kept of a cell of this declared type.
 fn cell_limit(data_type: &str) -> u32 {
     if data_type.to_ascii_lowercase().contains("json") { JSON_LIMIT } else { CELL_LIMIT }
+}
+
+/// Whether a raw-result value (see [`clip`]) may have been cut short.
+pub fn maybe_clipped(s: &str) -> bool {
+    let limit = if crate::json::looks_like_json(s) { JSON_LIMIT } else { CELL_LIMIT };
+    s.chars().count() >= limit as usize
 }
 
 /// Cut a cell like table pages do in SQL. Raw results have no declared types,
@@ -3042,7 +3095,7 @@ mod tests {
                 CREATE OR REPLACE FUNCTION def_add(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1'; \
                 CREATE OR REPLACE FUNCTION def_add(x int, y int) RETURNS int LANGUAGE sql AS 'SELECT x + y'; \
                 CREATE OR REPLACE FUNCTION def_touch() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$; \
-                CREATE TRIGGER def_trg BEFORE INSERT ON def_t FOR EACH ROW EXECUTE FUNCTION def_touch();").execute(p).await.unwrap();
+                CREATE TRIGGER def_trg BEFORE INSERT ON def_t FOR EACH ROW EXECUTE FUNCTION def_touch();").execute(&**p).await.unwrap();
             let objects = pool.objects("postgres").await.unwrap();
             let def = pool.definition("postgres", &check(&objects, Function, "def_add")).await.unwrap();
             // Both overloads.
@@ -3050,7 +3103,7 @@ mod tests {
             let def = pool.definition("postgres", &check(&objects, Trigger, "def_trg")).await.unwrap();
             assert!(def.starts_with("CREATE TRIGGER def_trg BEFORE INSERT ON def_t") && def.ends_with(';'), "{def}");
             sqlx::raw_sql("DROP TABLE def_t CASCADE; DROP FUNCTION def_add(int); DROP FUNCTION def_add(int, int); DROP FUNCTION def_touch();")
-                .execute(p)
+                .execute(&**p)
                 .await
                 .unwrap();
         }

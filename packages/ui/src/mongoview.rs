@@ -359,6 +359,14 @@ pub fn MongoCollectionView(id: u64, conn: u64, db: String, coll: String, visible
     let mut new_unique = use_signal(|| false);
     let mut pending = use_signal(|| None::<Write>);
     let mut took = use_signal(|| None::<u128>);
+    // The document editor last opened, to reopen on the failing text if saving fails.
+    let last_edit = use_signal(|| None::<JsonDoc>);
+    let reopen = move |text: String, e: String| {
+        let Some(doc) = last_edit.peek().clone() else { return false };
+        let mut modal = state.json_modal;
+        modal.set(Some(JsonDoc { text, error: Some(e), ..doc }));
+        true
+    };
 
     let load = move || {
         spawn(async move {
@@ -433,7 +441,15 @@ pub fn MongoCollectionView(id: u64, conn: u64, db: String, coll: String, visible
                     }
                     _ => load(),
                 },
-                Err(e) => error.set(Some(e)),
+                Err(e) => {
+                    let failed = match &w {
+                        Write::Insert(d) | Write::Replace(_, d) => Some(mongo::pretty(d)),
+                        _ => None,
+                    };
+                    if !failed.is_some_and(|text| reopen(text, e.clone())) {
+                        error.set(Some(e));
+                    }
+                }
             }
         });
     };
@@ -447,34 +463,68 @@ pub fn MongoCollectionView(id: u64, conn: u64, db: String, coll: String, visible
     };
 
     let writable = !nosql::read_only(state, conn);
-    // Open a document in the JSON editor (None: a new document).
+    // Open a document in the JSON editor (None: a new document). An existing one is fetched
+    // again by `_id` first: the grid's copy may be cut down by the projection, and saving
+    // that would replace the stored document with it.
     let edit = move |doc: Option<Document>| {
+        let mut error = error;
         let (db, coll) = target.peek().clone();
         let id = doc.as_ref().and_then(|d| d.get("_id").cloned());
-        let text = match &doc {
-            Some(d) => mongo::pretty(d),
-            None => "{\n  \n}".to_string(),
-        };
+        if doc.is_some() && id.is_none() {
+            error.set(Some("This document has no _id here (is the projection hiding it?), so it can't be edited".into()));
+            return;
+        }
         let title = match &id {
             Some(i) => format!("{coll} · {}", mongo::cell(i).unwrap_or_default()),
             None => format!("{coll} · new document"),
         };
-        let mut modal = state.json_modal;
-        modal.set(Some(JsonDoc {
-            conn,
-            database: db,
-            title,
-            text,
-            on_save: writable.then(|| {
-                EventHandler::new(move |new: String| match relaxed::document(&new) {
-                    Ok(d) => match id.clone() {
-                        Some(i) => request(Write::Replace(i, d)),
-                        None => request(Write::Insert(d)),
-                    },
-                    Err(e) => error.set(Some(e)),
-                })
-            }),
-        }));
+        spawn(async move {
+            let full = match &id {
+                Some(i) => {
+                    let Some(m) = client(state, conn) else { return };
+                    let f = Find { filter: mongodb::bson::doc! { "_id": i.clone() }, sort: None, projection: None, skip: 0, limit: 1 };
+                    match m.find(&db, &coll, &f).await {
+                        Ok(mut docs) if !docs.is_empty() => Some(docs.remove(0)),
+                        Ok(_) => {
+                            error.set(Some("That document isn't in the collection any more".into()));
+                            return;
+                        }
+                        Err(e) => {
+                            error.set(Some(e));
+                            return;
+                        }
+                    }
+                }
+                None => None,
+            };
+            let text = match &full {
+                Some(d) => mongo::pretty(d),
+                None => "{\n  \n}".to_string(),
+            };
+            let doc = JsonDoc {
+                conn,
+                database: db,
+                title,
+                text,
+                on_save: writable.then(|| {
+                    EventHandler::new(move |new: String| match relaxed::document(&new) {
+                        Ok(d) => match (id.clone(), &full) {
+                            (Some(i), Some(original)) => request(Write::Replace(i, mongo::keep_types(original, d))),
+                            _ => request(Write::Insert(d)),
+                        },
+                        Err(e) => {
+                            if !reopen(new, e.clone()) {
+                                error.set(Some(e));
+                            }
+                        }
+                    })
+                }),
+                error: None,
+            };
+            let (mut modal, mut last_edit) = (state.json_modal, last_edit);
+            last_edit.set(Some(doc.clone()));
+            modal.set(Some(doc));
+        });
     };
 
     // F5-ish refresh on Ctrl+S isn't wanted here; nothing to save in this tab.

@@ -49,9 +49,14 @@ fn sibling(table: &TableRef, name: &str) -> TableRef {
 }
 
 /// Statements for `action`. `name` is the new name (Rename) or the backup's name (Backup).
-pub fn action_sql(engine: Engine, table: &TableRef, view: bool, action: TableAction, name: &str) -> Vec<String> {
+/// `materialized`: a Postgres materialized view, which DROP/ALTER must name as such.
+pub fn action_sql(engine: Engine, table: &TableRef, view: bool, materialized: bool, action: TableAction, name: &str) -> Vec<String> {
     let rel = relation(engine, table);
-    let kind = if view { "VIEW" } else { "TABLE" };
+    let kind = match (view, materialized) {
+        (true, true) => "MATERIALIZED VIEW",
+        (true, false) => "VIEW",
+        _ => "TABLE",
+    };
     match action {
         TableAction::Drop => vec![format!("DROP {kind} {rel};")],
         TableAction::Truncate => match engine {
@@ -89,6 +94,7 @@ pub fn TableActionDialog(
     conn: u64,
     table: TableRef,
     view: bool,
+    #[props(default)] materialized: bool,
     action: TableAction,
     on_close: EventHandler<()>,
     on_done: EventHandler<Option<String>>,
@@ -106,7 +112,7 @@ pub fn TableActionDialog(
     let engine = state.sessions.read().get(&conn).map(|s| s.config.engine);
     let Some(engine) = engine else { return rsx! {} };
     let typed = input.read().trim().to_string();
-    let statements = action_sql(engine, &table, view, action, &typed).join("\n");
+    let statements = action_sql(engine, &table, view, materialized, action, &typed).join("\n");
     let ready = match action {
         TableAction::Drop | TableAction::Truncate => typed == table.name,
         TableAction::Rename => !typed.is_empty() && typed != table.name,
@@ -141,6 +147,8 @@ pub fn TableActionDialog(
     rsx! {
         div {
             class: "modal-backdrop",
+            // Closable while running too: a lock (say, an open transaction in a query tab)
+            // can keep the statement waiting, and closing abandons it.
             onclick: move |_| {
                 if !running() {
                     on_close.call(());
@@ -152,7 +160,7 @@ pub fn TableActionDialog(
             role: "dialog",
             aria_label: title,
             onkeydown: move |e| {
-                if e.key() == Key::Escape && !running() {
+                if e.key() == Key::Escape {
                     on_close.call(());
                 }
             },
@@ -160,8 +168,7 @@ pub fn TableActionDialog(
                 span { class: "modal-title", "{title}" }
                 button {
                     class: "icon-btn",
-                    title: "Close",
-                    disabled: running(),
+                    title: if running() { "Stop waiting and close" } else { "Close" },
                     onclick: move |_| on_close.call(()),
                     Icon { icon: LdX }
                 }
@@ -291,7 +298,7 @@ mod tests {
         let t = table(None, "main", "t");
         let run = |action, name: &str| {
             let (pool, t) = (pool.clone(), t.clone());
-            let sql = action_sql(Engine::Sqlite, &t, false, action, name).join("\n");
+            let sql = action_sql(Engine::Sqlite, &t, false, false, action, name).join("\n");
             async move { pool.run("main", &sql).await }
         };
         run(TableAction::Backup, "t_bak").await.unwrap();
@@ -303,7 +310,7 @@ mod tests {
         assert_eq!(count("select count(*) from t").await.as_deref(), Some("0"));
         assert_eq!(count("select count(*) from t_bak").await.as_deref(), Some("2"));
         let bak = table(None, "main", "t_bak");
-        let sql = action_sql(Engine::Sqlite, &bak, false, TableAction::Rename, "t_old").join("\n");
+        let sql = action_sql(Engine::Sqlite, &bak, false, false, TableAction::Rename, "t_old").join("\n");
         pool.run("main", &sql).await.unwrap();
         run(TableAction::Drop, "").await.unwrap();
         assert_eq!(
@@ -317,14 +324,15 @@ mod tests {
     #[test]
     fn builds_statements_per_engine() {
         let pg = table(Some("public"), "app", "Users");
-        assert_eq!(action_sql(Engine::Postgres, &pg, false, TableAction::Drop, ""), [r#"DROP TABLE "public"."Users";"#]);
-        assert_eq!(action_sql(Engine::Postgres, &pg, true, TableAction::Drop, ""), [r#"DROP VIEW "public"."Users";"#]);
+        assert_eq!(action_sql(Engine::Postgres, &pg, false, false, TableAction::Drop, ""), [r#"DROP TABLE "public"."Users";"#]);
+        assert_eq!(action_sql(Engine::Postgres, &pg, true, false, TableAction::Drop, ""), [r#"DROP VIEW "public"."Users";"#]);
+        assert_eq!(action_sql(Engine::Postgres, &pg, true, true, TableAction::Drop, ""), [r#"DROP MATERIALIZED VIEW "public"."Users";"#]);
         assert_eq!(
-            action_sql(Engine::Postgres, &pg, false, TableAction::Rename, "people"),
+            action_sql(Engine::Postgres, &pg, false, false, TableAction::Rename, "people"),
             [r#"ALTER TABLE "public"."Users" RENAME TO "people";"#]
         );
         assert_eq!(
-            action_sql(Engine::Postgres, &pg, false, TableAction::Backup, "Users_bak"),
+            action_sql(Engine::Postgres, &pg, false, false, TableAction::Backup, "Users_bak"),
             [
                 r#"CREATE TABLE "public"."Users_bak" (LIKE "public"."Users" INCLUDING ALL);"#,
                 r#"INSERT INTO "public"."Users_bak" SELECT * FROM "public"."Users";"#,
@@ -332,16 +340,16 @@ mod tests {
         );
 
         let my = table(None, "shop", "order");
-        assert_eq!(action_sql(Engine::MySql, &my, false, TableAction::Truncate, ""), ["TRUNCATE TABLE `shop`.`order`;"]);
+        assert_eq!(action_sql(Engine::MySql, &my, false, false, TableAction::Truncate, ""), ["TRUNCATE TABLE `shop`.`order`;"]);
         assert_eq!(
-            action_sql(Engine::MySql, &my, false, TableAction::Rename, "orders"),
+            action_sql(Engine::MySql, &my, false, false, TableAction::Rename, "orders"),
             ["RENAME TABLE `shop`.`order` TO `shop`.`orders`;"]
         );
 
         let lite = table(None, "main", "t");
-        assert_eq!(action_sql(Engine::Sqlite, &lite, false, TableAction::Truncate, ""), [r#"DELETE FROM "main"."t";"#]);
+        assert_eq!(action_sql(Engine::Sqlite, &lite, false, false, TableAction::Truncate, ""), [r#"DELETE FROM "main"."t";"#]);
         assert_eq!(
-            action_sql(Engine::Sqlite, &lite, false, TableAction::Backup, "t2"),
+            action_sql(Engine::Sqlite, &lite, false, false, TableAction::Backup, "t2"),
             [r#"CREATE TABLE "main"."t2" AS SELECT * FROM "main"."t";"#]
         );
     }

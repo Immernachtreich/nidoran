@@ -15,6 +15,8 @@ pub struct Release {
     page: String,
     /// The asset this platform installs from, if the release has one.
     asset: Option<String>,
+    /// The release's SHA256SUMS file, which in-place updates are checked against.
+    sums: Option<String>,
 }
 
 impl Release {
@@ -42,17 +44,27 @@ pub async fn check() -> Result<Option<Release>, String> {
             return Ok(None);
         }
         let want = installer_suffix().or(browser_suffix());
-        let asset = json["assets"].as_array().and_then(|assets| {
-            assets.iter().find_map(|a| {
-                let name = a["name"].as_str()?;
-                let url = a["browser_download_url"].as_str()?;
-                // Only follow downloads from GitHub itself.
-                (want.is_some_and(|w| name.ends_with(w)) && url.starts_with("https://github.com/"))
-                    .then(|| url.to_string())
+        // Only follow downloads from GitHub itself.
+        let assets: Vec<(String, String)> = json["assets"]
+            .as_array()
+            .map(|assets| {
+                assets
+                    .iter()
+                    .filter_map(|a| Some((a["name"].as_str()?.to_string(), a["browser_download_url"].as_str()?.to_string())))
+                    .filter(|(_, url)| url.starts_with("https://github.com/"))
+                    .collect()
             })
-        });
+            .unwrap_or_default();
+        let matching: Vec<&(String, String)> = assets.iter().filter(|(name, _)| want.is_some_and(|w| name.ends_with(w))).collect();
+        // With builds for several architectures, the one for this machine.
+        let asset = matching
+            .iter()
+            .find(|(name, _)| arch_names().iter().any(|a| name.contains(a)))
+            .or(matching.first())
+            .map(|(_, url)| url.clone());
+        let sums = assets.iter().find(|(name, _)| name == "SHA256SUMS").map(|(_, url)| url.clone());
         let page = json["html_url"].as_str().unwrap_or_default().to_string();
-        Ok(Some(Release { tag, page, asset }))
+        Ok(Some(Release { tag, page, asset, sums }))
     })
     .await
 }
@@ -64,14 +76,36 @@ pub async fn install(release: Release) -> Result<(), String> {
         return webbrowser::open(&url).map_err(|e| e.to_string());
     }
     let url = release.asset.unwrap_or_default();
+    let Some(sums_url) = release.sums else {
+        return Err("This release has no checksums to verify the download against; install it from the release page".into());
+    };
     blocking(move || {
+        use sha2::Digest;
+        let name = url.rsplit('/').next().unwrap_or_default().to_string();
+        let sums = agent().get(&sums_url).call().map_err(|e| e.to_string())?.body_mut().read_to_string().map_err(|e| e.to_string())?;
+        let expected = expected_sum(&sums, &name).ok_or_else(|| format!("{name} isn't listed in the release's checksums"))?;
         let target = download_target()?;
         let part = target.with_extension("part");
         let mut resp = agent().get(&url).call().map_err(|e| e.to_string())?;
         let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
-        std::io::copy(&mut resp.body_mut().as_reader(), &mut file).map_err(|e| e.to_string())?;
+        let mut hasher = sha2::Sha256::new();
+        let mut reader = resp.body_mut().as_reader();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut reader, &mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            std::io::Write::write_all(&mut file, &buf[..n]).map_err(|e| e.to_string())?;
+        }
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
+        let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if got != expected {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("The download doesn't match the release's checksum ({name}); nothing was changed"));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -145,8 +179,28 @@ fn finish(target: &std::path::Path) -> Result<(), String> {
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .user_agent(concat!("nidoran/", env!("CARGO_PKG_VERSION")))
+        // A stalled download fails instead of spinning for ever.
+        .timeout_connect(Some(std::time::Duration::from_secs(20)))
+        .timeout_global(Some(std::time::Duration::from_secs(15 * 60)))
         .build()
         .into()
+}
+
+/// The SHA-256 that a `sha256sum` listing gives for file `name`.
+fn expected_sum(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (hash, file) = line.split_once(char::is_whitespace)?;
+        (file.trim_start().trim_start_matches('*') == name).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// How release file names spell this machine's architecture.
+fn arch_names() -> &'static [&'static str] {
+    match std::env::consts::ARCH {
+        "x86_64" => &["x86_64", "amd64", "x64"],
+        "aarch64" => &["aarch64", "arm64"],
+        _ => &[],
+    }
 }
 
 async fn blocking<T: Send + 'static>(
@@ -341,6 +395,16 @@ fn newer(tag: &str, current: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_sha256sum_listings() {
+        let sums = "abc123  nidoran_0.8.0_amd64.AppImage\nDEF456 *nidoran-setup.exe\n";
+        assert_eq!(expected_sum(sums, "nidoran_0.8.0_amd64.AppImage").as_deref(), Some("abc123"));
+        assert_eq!(expected_sum(sums, "nidoran-setup.exe").as_deref(), Some("def456"));
+        assert_eq!(expected_sum(sums, "other.apk"), None);
+    }
+
     use super::newer;
 
     #[test]

@@ -14,7 +14,6 @@ mod db;
 mod dbsearch;
 mod export;
 mod health;
-mod hero;
 mod history;
 mod import;
 mod importwizard;
@@ -51,4 +50,3 @@ mod winstate;
 pub use app::App;
 #[cfg(feature = "desktop")]
 pub use winstate::restore_window;
-pub use hero::Hero;

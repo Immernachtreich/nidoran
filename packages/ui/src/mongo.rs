@@ -138,13 +138,22 @@ fn combined_pem(cert: &std::path::Path, key: &std::path::Path) -> Result<std::pa
     let mut pem = read(cert)?;
     pem.push(b'\n');
     pem.extend(read(key)?);
-    let path = std::env::temp_dir().join(format!("nidoran-mongo-{}.pem", std::process::id()));
-    std::fs::write(&path, pem).map_err(err)?;
+    // One file per certificate and key pair (the driver re-reads it for new pooled
+    // connections, so connections with different certificates mustn't share one), created
+    // readable by the owner only since it holds the private key.
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (cert, key).hash(&mut h);
+    let path = std::env::temp_dir().join(format!("nidoran-mongo-{}-{:016x}.pem", std::process::id(), h.finish()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut file = opts.open(&path).map_err(err)?;
+    std::io::Write::write_all(&mut file, &pem).map_err(err)?;
     Ok(path)
 }
 
@@ -317,13 +326,15 @@ fn read_command(name: &str, cmd: &Document) -> bool {
         "find", "count", "distinct", "listCollections", "listIndexes", "listDatabases", "collStats", "dbStats",
         "dataSize", "serverStatus", "buildInfo", "hello", "isMaster", "ismaster", "ping", "explain", "currentOp",
         "connectionStatus", "hostInfo", "getParameter", "usersInfo", "rolesInfo", "top", "getLog", "getCmdLineOpts",
-        "replSetGetStatus", "replSetGetConfig", "listCommands", "whatsmyuri", "validate", "getMore", "killCursors",
+        "replSetGetStatus", "replSetGetConfig", "listCommands", "whatsmyuri", "getMore", "killCursors",
     ];
     match name {
         "aggregate" => !cmd
             .get_array("pipeline")
             .map(|p| p.iter().any(|s| s.as_document().is_some_and(|d| d.contains_key("$out") || d.contains_key("$merge"))))
             .unwrap_or(false),
+        // `repair: true` changes data.
+        "validate" => !cmd.get_bool("repair").unwrap_or(false),
         _ => READS.contains(&name),
     }
 }
@@ -367,6 +378,36 @@ pub fn rows(docs: &[Document]) -> (Vec<String>, Vec<Vec<Option<String>>>) {
 /// A document as pretty relaxed Extended JSON, for viewing and editing.
 pub fn pretty(d: &Document) -> String {
     serde_json::to_string_pretty(&Bson::Document(d.clone()).into_relaxed_extjson()).unwrap_or_default()
+}
+
+/// `edited` (parsed from [`pretty`] text) with the number types of `original` put back
+/// where the value still fits: relaxed JSON writes an Int64 as a plain number, which
+/// would come back as an Int32, and a whole Double such as `5.0` could come back as an
+/// integer if retyped.
+pub fn keep_types(original: &Document, edited: Document) -> Document {
+    edited.into_iter().map(|(k, v)| {
+        let v = match original.get(&k) {
+            Some(o) => keep_type(o, v),
+            None => v,
+        };
+        (k, v)
+    }).collect()
+}
+
+fn keep_type(original: &Bson, edited: Bson) -> Bson {
+    match (original, edited) {
+        (Bson::Int64(_), Bson::Int32(n)) => Bson::Int64(n.into()),
+        (Bson::Double(_), Bson::Int32(n)) => Bson::Double(n.into()),
+        (Bson::Double(_), Bson::Int64(n)) if n.unsigned_abs() < (1 << 53) => Bson::Double(n as f64),
+        (Bson::Document(o), Bson::Document(e)) => Bson::Document(keep_types(o, e)),
+        (Bson::Array(o), Bson::Array(e)) => {
+            Bson::Array(e.into_iter().enumerate().map(|(i, v)| match o.get(i) {
+                Some(ov) => keep_type(ov, v),
+                None => v,
+            }).collect())
+        }
+        (_, e) => e,
+    }
 }
 
 /// Mongosh-style input to BSON. See [`relaxed::to_json`].
@@ -471,6 +512,20 @@ pub mod relaxed {
                     }
                     i += 1;
                 }
+                // A number, copied whole so an exponent (`1e-5`, as serde_json prints small
+                // and large doubles) isn't read as a name.
+                c if c.is_ascii_digit() || (c == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit() || *n == '.')) => {
+                    let start = i;
+                    i += 1;
+                    while i < chars.len()
+                        && (chars[i].is_ascii_digit()
+                            || matches!(chars[i], '.' | 'e' | 'E')
+                            || (matches!(chars[i], '+' | '-') && matches!(chars[i - 1], 'e' | 'E')))
+                    {
+                        i += 1;
+                    }
+                    out.extend(&chars[start..i]);
+                }
                 c if c.is_alphabetic() || c == '_' || c == '$' => {
                     let start = i;
                     while i < chars.len() && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '$' | '.')) {
@@ -523,11 +578,24 @@ pub mod relaxed {
                         'n' => s.push('\n'),
                         't' => s.push('\t'),
                         'r' => s.push('\r'),
+                        'b' => s.push('\u{8}'),
+                        'f' => s.push('\u{c}'),
                         'u' => {
-                            let hex: String = chars.get(j + 1..j + 5).map(|h| h.iter().collect()).unwrap_or_default();
-                            let code = u32::from_str_radix(&hex, 16).map_err(|_| "Bad \\u escape".to_string())?;
-                            s.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                            let unit = |at: usize| -> Option<u32> {
+                                let hex: String = chars.get(at..at + 4)?.iter().collect();
+                                u32::from_str_radix(&hex, 16).ok()
+                            };
+                            let code = unit(j + 1).ok_or_else(|| "Bad \\u escape".to_string())?;
                             j += 4;
+                            // A surrogate pair (how JSON writes characters past U+FFFF, e.g. emoji).
+                            let low = (0xD800..0xDC00).contains(&code) && chars.get(j + 1) == Some(&'\\') && chars.get(j + 2) == Some(&'u');
+                            match (low, unit(j + 3)) {
+                                (true, Some(lo)) if (0xDC00..0xE000).contains(&lo) => {
+                                    s.push(char::from_u32(0x10000 + ((code - 0xD800) << 10) + (lo - 0xDC00)).unwrap_or('\u{fffd}'));
+                                    j += 6;
+                                }
+                                _ => s.push(char::from_u32(code).unwrap_or('\u{fffd}')),
+                            }
                         }
                         other => s.push(other),
                     }
@@ -655,6 +723,15 @@ mod tests {
         assert!(ro.aggregate(db, coll, vec![doc! { "$out": "x" }]).await.is_err());
         assert!(ro.find(db, coll, &Find { limit: 1, ..Default::default() }).await.is_ok());
         m.drop_collection(db, coll).await.unwrap();
+    }
+
+    #[test]
+    fn edited_documents_round_trip() {
+        let original = doc! { "n": 5i64, "small": 1e-5, "big": 1e20, "whole": 5.0, "s": "a\u{8}b\u{c}😀", "list": [7i64] };
+        let text = pretty(&original);
+        let back = keep_types(&original, relaxed::document(&text).unwrap());
+        assert_eq!(back, original);
+        assert_eq!(relaxed::document("{a: -2.5e-3, b: -4}").unwrap(), doc! { "a": -2.5e-3, "b": -4 });
     }
 
     #[test]

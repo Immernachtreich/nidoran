@@ -175,7 +175,7 @@ fn run(state: AppState, action: Action) {
             let config = state.data.peek().connections.iter().find(|c| c.id == id).cloned();
             if let Some(config) = config {
                 // Errors show under the connection in the sidebar.
-                spawn(async move {
+                dioxus::dioxus_core::spawn_forever(async move {
                     let _ = state.connect(config).await;
                 });
             }

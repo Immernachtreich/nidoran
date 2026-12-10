@@ -600,6 +600,7 @@ fn ObjectItem(object: DbObject, conn: u64, database: String, pinned: bool, on_ch
                 conn,
                 table: object.table_ref(&database),
                 view: is_view,
+                materialized: object.detail == "materialized",
                 action: a,
                 on_close: move |_| action.set(None),
                 on_done: {

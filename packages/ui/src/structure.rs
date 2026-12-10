@@ -12,7 +12,7 @@ use dioxus_free_icons::{
     },
     Icon,
 };
-use sqlx::{postgres::PgConnection, Connection};
+use sqlx::postgres::PgConnection;
 
 use crate::{
     app::AppState,
@@ -47,6 +47,8 @@ pub struct ColumnDef {
     pub stored: bool,
     /// Set only when it differs from the table's collation.
     pub collation: String,
+    /// Postgres identity column: "a" (GENERATED ALWAYS) or "d" (BY DEFAULT); empty otherwise.
+    pub identity: String,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -101,7 +103,7 @@ pub struct Structure {
 /// name, type, nullable, default, extra, generation, comment, collation
 type MySqlColumnRow = (String, String, String, Option<String>, String, Option<String>, String, Option<String>);
 /// name, type, nullable, default, attgenerated, comment
-type PgColumnRow = (String, String, bool, Option<String>, String, Option<String>);
+type PgColumnRow = (String, String, bool, Option<String>, String, Option<String>, String);
 /// name, columns, referenced table, referenced columns, on update, on delete
 type PgForeignKeyRow = (String, String, Vec<String>, String, String, Vec<String>, String, String);
 
@@ -161,6 +163,7 @@ impl Pool {
                         name,
                         nullable,
                         comment,
+                        identity: String::new(),
                     });
                 }
 
@@ -224,8 +227,7 @@ impl Pool {
 
             Self::Postgres(p) => {
                 // Like objects(), a Postgres database needs its own connection.
-                let opts = (*p.connect_options()).clone().database(&t.database);
-                let mut conn = PgConnection::connect_with(&opts).await?;
+                let mut conn = p.conn(&t.database).await?;
                 let result = pg_structure(&mut conn, &pg_relation(t), &mut s).await;
                 let _ = conn.close().await;
                 result?;
@@ -363,8 +365,7 @@ impl Pool {
         }
         match self {
             Self::Postgres(p) => {
-                let opts = (*p.connect_options()).clone().database(&t.database);
-                let mut conn = PgConnection::connect_with(&opts).await?;
+                let mut conn = p.conn(&t.database).await?;
                 let rows: Result<Vec<PgReferenceRow>, _> = sqlx::query_as(
                     "SELECT c.conname::text, n.nspname::text, r.relname::text, \
                      ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(n, o) \
@@ -376,7 +377,7 @@ impl Pool {
                      WHERE c.contype = 'f' AND c.confrelid = $1::regclass ORDER BY n.nspname, r.relname, c.conname",
                 )
                 .bind(pg_relation(t))
-                .fetch_all(&mut conn)
+                .fetch_all(&mut *conn)
                 .await;
                 let _ = conn.close().await;
                 for (name, schema, table, columns, ref_columns) in rows? {
@@ -446,14 +447,15 @@ async fn pg_structure(conn: &mut PgConnection, relation: &str, s: &mut Structure
 
     let cols: Vec<PgColumnRow> = sqlx::query_as(
         "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
-         pg_get_expr(d.adbin, d.adrelid), a.attgenerated::text, col_description(a.attrelid, a.attnum) \
+         pg_get_expr(d.adbin, d.adrelid), a.attgenerated::text, col_description(a.attrelid, a.attnum), \
+         a.attidentity::text \
          FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
          WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
     )
     .bind(relation)
     .fetch_all(&mut *conn)
     .await?;
-    for (i, (name, data_type, nullable, default, generated, comment)) in cols.into_iter().enumerate() {
+    for (i, (name, data_type, nullable, default, generated, comment, identity)) in cols.into_iter().enumerate() {
         // For a generated column the stored expression is its generation expression.
         let (default, computed) = match generated.as_str() {
             "s" => (String::new(), default.unwrap_or_default()),
@@ -468,6 +470,7 @@ async fn pg_structure(conn: &mut PgConnection, relation: &str, s: &mut Structure
             stored: !computed.is_empty(),
             computed,
             comment: comment.unwrap_or_default(),
+            identity: identity.trim().to_string(),
             ..Default::default()
         });
     }
@@ -511,7 +514,7 @@ async fn pg_structure(conn: &mut PgConnection, relation: &str, s: &mut Structure
          ARRAY(SELECT pg_get_indexdef(x.indexrelid, k, true) FROM generate_series(1, x.indnkeyatts) k ORDER BY k) \
          FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid \
          WHERE x.indrelid = $1::regclass \
-         AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = x.indexrelid) \
+         AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = x.indexrelid AND c.conrelid = x.indrelid AND c.contype IN ('p', 'u', 'x')) \
          ORDER BY i.relname",
     )
     .bind(relation)
@@ -615,8 +618,13 @@ pub(crate) fn column_sql(c: &ColumnDef, engine: Engine) -> String {
             _ => {}
         }
     }
+    match c.identity.as_str() {
+        "a" => out += " GENERATED ALWAYS AS IDENTITY",
+        "d" => out += " GENERATED BY DEFAULT AS IDENTITY",
+        _ => {}
+    }
     out += if c.nullable { " NULL" } else { " NOT NULL" };
-    if computed.is_empty() && !c.default.trim().is_empty() {
+    if computed.is_empty() && c.identity.is_empty() && !c.default.trim().is_empty() {
         out += &format!(" DEFAULT {}", c.default.trim());
     }
     if engine == Engine::MySql {

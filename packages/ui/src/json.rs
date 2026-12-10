@@ -19,6 +19,8 @@ pub struct JsonDoc {
     pub text: String,
     /// Set where the value can be edited: called with the new JSON (compact) on Apply.
     pub on_save: Option<EventHandler<String>>,
+    /// Why saving this text failed: the modal reopens on it, in edit mode, to fix and retry.
+    pub error: Option<String>,
 }
 
 /// Cheap check used for every cell: an object or array. Parsing happens only on open.
@@ -140,6 +142,8 @@ pub fn JsonCell(doc: JsonDoc, #[props(default)] class: String, on_edit: Option<E
     rsx! {
         td {
             class: "json-cell {class}",
+            // The cell shows (and copies) only a preview.
+            "data-cut": doc.text.chars().count() > PREVIEW_CHARS,
             title: if on_edit.is_some() { "Click to view, double-click to edit" } else { "Click to view" },
             tabindex: if on_edit.is_some() { "0" } else { "-1" },
             onclick: move |_| {
@@ -199,6 +203,13 @@ pub fn JsonModal() -> Element {
     let mut draft = use_signal(|| None::<String>);
     // Parsed once per value, not on every render (each keystroke while editing re-renders).
     let formatted = use_memo(move || modal.read().as_ref().map(|d| pretty(&d.text).ok()));
+    // Reopened after a failed save: straight back to editing the text that failed.
+    use_effect(move || {
+        let failed = modal.read().as_ref().filter(|d| d.error.is_some()).map(|d| d.text.clone());
+        if let Some(text) = failed {
+            draft.set(Some(text));
+        }
+    });
     let Some(doc) = modal() else { return rsx! {} };
     let formatted = formatted.read().clone().flatten();
     // Only valid JSON can be edited: an invalid value may have been cut off by the grid.
@@ -215,10 +226,11 @@ pub fn JsonModal() -> Element {
             return;
         };
         if let Ok(json) = compact(&text) {
-            save.call(json);
+            // Closed first: a save that fails reopens the modal (`JsonDoc.error`).
             let (mut draft, mut modal) = (draft, modal);
             draft.set(None);
             modal.set(None);
+            save.call(json);
         }
     };
 
@@ -311,6 +323,12 @@ pub fn JsonModal() -> Element {
                     }
                 }
                 if let Some(text) = draft() {
+                    if let Some(e) = &doc.error {
+                        div { class: "alert err json-note",
+                            Icon { icon: LdTriangleAlert }
+                            span { "Not saved: {e}" }
+                        }
+                    }
                     if let Some(e) = &problem {
                         div { class: "alert err json-note",
                             Icon { icon: LdTriangleAlert }
