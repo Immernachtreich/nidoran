@@ -94,6 +94,7 @@ cargo clippy -p ui -p desktop -p mobile --all-targets   # keep clean
 cargo test -p ui                                        # unit + SQLite tests
 dx fmt                                                  # rsx formatting
 cd packages/desktop && dx build --platform desktop      # or: dx serve --platform desktop
+scripts/bump-version.sh 0.9.0 [--commit]                # version in all crates + Cargo.lock
 ```
 
 Integration tests against real servers are ignored by default. Start the containers, load the fixtures, then run:
