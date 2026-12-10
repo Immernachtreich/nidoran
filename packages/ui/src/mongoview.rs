@@ -56,6 +56,7 @@ pub fn MongoCollectionsPanel(open: Signal<bool>, grow: f64, conn: u64, db: Strin
     let mut colls = use_signal(|| None::<Result<Vec<CollInfo>, String>>);
     let mut creating = use_signal(|| None::<String>);
     let mut dropping = use_signal(|| None::<String>);
+    let mut confirm_create = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let database = use_signal(|| db.clone());
 
@@ -70,7 +71,7 @@ pub fn MongoCollectionsPanel(open: Signal<bool>, grow: f64, conn: u64, db: Strin
         load();
     });
 
-    let create = move || {
+    let do_create = move || {
         spawn(async move {
             let Some(m) = client(state, conn) else { return };
             let name = creating.peek().clone().unwrap_or_default().trim().to_string();
@@ -91,6 +92,18 @@ pub fn MongoCollectionsPanel(open: Signal<bool>, grow: f64, conn: u64, db: Strin
                 Err(e) => error.set(Some(e)),
             }
         });
+    };
+    // "Confirm" connections ask before creating, as before any other change.
+    let create = move || {
+        let mut confirm_create = confirm_create;
+        if creating.peek().as_deref().is_none_or(|n| n.trim().is_empty()) {
+            return;
+        }
+        if nosql::needs_confirm(state, conn) {
+            confirm_create.set(true);
+        } else {
+            do_create();
+        }
     };
     let drop_coll = move |name: String| {
         spawn(async move {
@@ -301,6 +314,19 @@ pub fn MongoCollectionsPanel(open: Signal<bool>, grow: f64, conn: u64, db: Strin
                     drop_coll(name.clone());
                 },
                 on_cancel: move |_| dropping.set(None),
+            }
+        }
+        if confirm_create() {
+            ConfirmDialog {
+                title: "Create this collection?",
+                detail: format!("db.createCollection(\"{}\")", creating.read().as_deref().unwrap_or_default().trim()),
+                action: "Create".to_string(),
+                danger: false,
+                on_confirm: move |_| {
+                    confirm_create.set(false);
+                    do_create();
+                },
+                on_cancel: move |_| confirm_create.set(false),
             }
         }
     }
@@ -533,7 +559,8 @@ pub fn MongoCollectionView(id: u64, conn: u64, db: String, coll: String, visible
     let page = *limit.read();
     let count = total();
     let selected_doc = picked().and_then(|i| docs.read().get(i).cloned());
-    let out = grid(&docs.read());
+    // Converted once per fetch, not on every keystroke in the filter boxes.
+    let out = use_memo(move || grid(&docs.read()));
 
     rsx! {
         div { class: "table-view mongo-view", hidden: !visible,
@@ -747,7 +774,7 @@ pub fn MongoCollectionView(id: u64, conn: u64, db: String, coll: String, visible
                 div { class: "key-grid",
                     ResultGrid {
                         key: "{generation}",
-                        out,
+                        out: out(),
                         summary: String::new(),
                         conn,
                         database: db.clone(),
@@ -968,7 +995,8 @@ pub fn MongoQueryView(conn: u64, db: String, visible: bool) -> Element {
         }
     };
 
-    let out = grid(&docs.read());
+    // Converted once per fetch, not on every keystroke in the filter boxes.
+    let out = use_memo(move || grid(&docs.read()));
     let n = docs.read().len();
     let md = mode();
 
@@ -1078,7 +1106,7 @@ pub fn MongoQueryView(conn: u64, db: String, visible: bool) -> Element {
                 div { class: "key-grid",
                     ResultGrid {
                         key: "{generation}",
-                        out,
+                        out: out(),
                         summary: String::new(),
                         conn,
                         database: db.clone(),

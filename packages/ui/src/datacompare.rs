@@ -225,13 +225,15 @@ pub fn DataCompareView(conn: u64, database: String, visible: bool) -> Element {
         });
     };
 
-    let statements = move || -> Vec<String> {
+    // Built once per diff and set of ticks, not on every render: a big diff means hundreds
+    // of thousands of statements.
+    let statements = use_memo(move || -> Vec<String> {
         let Some(engine) = pool_of(&target()).map(|(_, _, e)| e) else { return Vec::new() };
         match &*result.read() {
             Some(Ok((d, t))) => sync_sql(engine, t, d, inserts(), updates(), deletes()),
             _ => Vec::new(),
         }
-    };
+    });
 
     // Apply in one transaction on a connection of its own: all or nothing.
     let apply = move || {
@@ -240,12 +242,14 @@ pub fn DataCompareView(conn: u64, database: String, visible: bool) -> Element {
         let Some((dp, ddb, _)) = pool_of(&target()) else { return };
         let Some((dconn, _)) = target() else { return };
         let read_only = state.sessions.peek().get(&dconn).is_some_and(|s| s.config.safety == Safety::ReadOnly);
-        let list = statements();
-        if list.is_empty() {
-            return;
-        }
-        let count = list.len();
-        let script = format!("BEGIN;\n{}\nCOMMIT;", list.join("\n"));
+        let script = {
+            let list = statements.peek();
+            if list.is_empty() {
+                return;
+            }
+            format!("BEGIN;\n{}\nCOMMIT;", list.join("\n"))
+        };
+        let count = statements.peek().len();
         busy.set(true);
         spawn(async move {
             let session = QuerySession::default();
@@ -277,8 +281,8 @@ pub fn DataCompareView(conn: u64, database: String, visible: bool) -> Element {
     let ready = pool_of(&source()).is_some_and(|(_, db, _)| !db.is_empty())
         && pool_of(&target()).is_some_and(|(_, db, _)| !db.is_empty())
         && !table.read().is_empty();
-    let sql = if show_sql() { statements() } else { Vec::new() };
-    let count = statements().len();
+    let sql = if show_sql() { statements.read().join("\n") } else { String::new() };
+    let count = statements.read().len();
 
     rsx! {
         div { class: "compare-view", hidden: !visible,
@@ -325,7 +329,8 @@ pub fn DataCompareView(conn: u64, database: String, visible: bool) -> Element {
                     }
                 }
             }
-            match result() {
+            // Borrowed, not cloned: the diff can hold hundreds of thousands of rows.
+            match &*result.read() {
                 Some(Err(e)) => rsx! {
                     div { class: "alert err",
                         Icon { icon: LdCircleAlert }
@@ -392,7 +397,7 @@ pub fn DataCompareView(conn: u64, database: String, visible: bool) -> Element {
                         }
                     }
                     if show_sql() {
-                        pre { class: "compare-sql dc-sql", "{sql.join(\"\\n\")}" }
+                        pre { class: "compare-sql dc-sql", "{sql}" }
                     }
                     div { class: "dc-groups",
                         DiffRows {

@@ -272,6 +272,24 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
         }
     }
 
+    // Changes when the grid shows different rows (or columns), so GRID_NAV drops a cell
+    // selection that would otherwise stay painted on whatever rows now sit there. An auto
+    // refresh that brings back the same rows keeps it.
+    let generation = grid_generation(|h| {
+        use std::hash::Hash;
+        keys.hash(h);
+        if pk_index.is_none() {
+            rows.read().hash(h);
+        }
+        for line in &lines {
+            match line {
+                Line::Loaded(i) => (0u8, *i).hash(h),
+                Line::New(n) => (1u8, *n).hash(h),
+            }
+        }
+        shown.hash(h);
+    });
+
     // Primary key of loaded row `i`, read fresh so `copy` stays Copy.
     let keys_of = move |i: usize| -> Option<Option<RowKey>> {
         let pk = primary_key.peek().clone().flatten()?;
@@ -1553,7 +1571,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                                             }
                                         }
                                     }
-                                    tbody {
+                                    tbody { "data-gen": "{generation}",
                                         for line in lines {
                                             match line {
                                                 Line::New(n) => render_new(n),
@@ -1793,6 +1811,14 @@ pub(crate) fn grid_channel(grid_id: u64) -> document::Eval {
     document::eval(&format!("(window.__nidoranGrids ??= {{}})[{grid_id}] = (m) => dioxus.send(m);"))
 }
 
+/// A fingerprint of what a grid shows, for its tbody's `data-gen` (see `GRID_NAV`).
+pub(crate) fn grid_generation(feed: impl FnOnce(&mut std::collections::hash_map::DefaultHasher)) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    feed(&mut h);
+    h.finish()
+}
+
 /// Unregisters a grid's [`grid_channel`] when the grid goes away (result grids get a new id
 /// per run, so they'd otherwise pile up).
 pub(crate) fn use_grid_cleanup(grid_id: u64) {
@@ -1874,9 +1900,25 @@ pub(crate) fn ColumnsPanel(
     on_apply: EventHandler<()>,
     on_focus: EventHandler<String>,
 ) -> Element {
-    let mut open = use_context::<AppState>().columns_panel_open;
+    let state = use_context::<AppState>();
+    let mut open = state.columns_panel_open;
     let query = use_signal(String::new);
     let mut new_column = use_signal(|| None::<String>);
+    // Ctrl+F's picker (finder.rs) reads this panel's columns from `data-columns` and sends
+    // the pick back through `AppState.column_request` with this id.
+    let panel_id = use_hook(|| NEXT_GRID_ID.fetch_add(1, Ordering::Relaxed));
+    use_effect(move || {
+        let request = (state.column_request)();
+        if let Some((_, name)) = request.filter(|(p, _)| *p == panel_id) {
+            let mut slot = state.column_request;
+            slot.set(None);
+            on_focus.call(name);
+        }
+    });
+    let columns_json = serde_json::to_string(
+        &columns.iter().map(|c| (c.name.as_str(), c.data_type.as_str(), hidden.read().contains(&c.name))).collect::<Vec<_>>(),
+    )
+    .unwrap_or_default();
     let mut new_value = use_signal(String::new);
 
     let q = query.read().trim().to_lowercase();
@@ -1897,7 +1939,10 @@ pub(crate) fn ColumnsPanel(
 
     rsx! {
         // Always mounted so width and content can animate between open and collapsed.
-        aside { class: if open() { "col-panel" } else { "col-panel collapsed" },
+        aside {
+            class: if open() { "col-panel" } else { "col-panel collapsed" },
+            "data-panel": "{panel_id}",
+            "data-columns": "{columns_json}",
             button {
                 class: "icon-btn col-rail",
                 title: "Show columns panel",
@@ -2251,6 +2296,18 @@ if (!window.__nidoranGridNav) {
     tbody.__range = { r0, c0, r1, c1 };
     stats(tbody);
   };
+  // A grid's tbody gets a new data-gen when it shows other rows: drop the selection, which
+  // is painted on the (reused) row elements and would now cover rows nobody picked.
+  new MutationObserver((muts) => {
+    for (const m of muts) {
+      const tb = m.target;
+      if (tb.__range || tb.__anchor) {
+        tb.__anchor = null;
+        tb.__whole = null;
+        clear(tb);
+      }
+    }
+  }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['data-gen'] });
   const anchored = (tbody) => tbody.__anchor && tbody.contains(tbody.__anchor);
   // Selects from the anchor to `td`, across whole rows or columns in those modes.
   const extend = (tbody, td) => {
@@ -2530,6 +2587,38 @@ if (!window.__nidoranGridNav) {
     if (!td || td.classList.contains('json-cell') || td.classList.contains('rownum')) return;
     td.title = td.scrollWidth > td.clientWidth ? td.textContent : '';
   });
+  // Lucide icons for the right-click menu (same set as the Rust side's dioxus-free-icons).
+  const ICONS = {
+    refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+    timer: '<path d="M10 2h4"/><path d="M12 14v-4"/><path d="M4 13a8 8 0 0 1 8-7 8 8 0 1 1-5.3 14L4 17.6"/><path d="M9 17H4v5"/>',
+    copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+    clipboard: '<rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11h4"/><path d="M12 16h4"/><path d="M8 11h.01"/><path d="M8 16h.01"/>',
+    table: '<path d="M12 3v18"/><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/>',
+    csv: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 13h2"/><path d="M14 13h2"/><path d="M8 17h2"/><path d="M14 17h2"/>',
+    braces: '<path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1"/><path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"/>',
+    form: '<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4Z"/>',
+    link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+    panel: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>',
+    save: '<path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/>',
+    trash: '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>',
+    plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+    clone: '<line x1="15" x2="15" y1="12" y2="18"/><line x1="12" x2="18" y1="15" y2="15"/><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+    ban: '<circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/>',
+    eye: '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
+    search: '<path d="M21 6H3"/><path d="M10 12H3"/><path d="M10 18H3"/><circle cx="17" cy="15" r="3"/><path d="m21 19-1.9-1.9"/>',
+    eyeoff: '<path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/>',
+    filter: '<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',
+    filterx: '<path d="M13.013 3H2l8 9.46V19l4 2v-8.54l.9-1.055"/><path d="m22 3-5 5"/><path d="m17 3 5 5"/>',
+    undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11"/>',
+    select: '<path d="M5 3a2 2 0 0 0-2 2"/><path d="M19 3a2 2 0 0 1 2 2"/><path d="m12 12 4 10 1.7-4.3L22 16Z"/><path d="M5 21a2 2 0 0 1-2-2"/><path d="M9 3h1"/><path d="M9 21h2"/><path d="M14 3h1"/><path d="M3 9v1"/><path d="M21 9v2"/><path d="M3 14v1"/>',
+  };
+  const icon = (name) => {
+    const span = Object.assign(document.createElement('span'), { className: 'menu-icon' });
+    span.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">' + ICONS[name] + '</svg>';
+    return span;
+  };
+  // The cards' swipe sheet (CARDS_JS, evaluated after this) uses the same icons.
+  window.__nidoranMenuIcon = icon;
   const closeMenu = () => document.querySelectorAll('.grid-menu-backdrop, .grid-menu').forEach((el) => el.remove());
   // Right-click (long-press on touch) on a cell: grid actions and copy formats.
   document.addEventListener('contextmenu', (e) => {
@@ -2554,38 +2643,38 @@ if (!window.__nidoranGridNav) {
     const locked = grid.dataset.editable !== 'true';
     const copy = (text, els) => () => { copyText(text()); flash(els || marked); };
     const act = (a) => () => send(grid, a, td);
-    const copyCell = ['Copy cell', null, copy(() => { lastCut = [cutOf([td])]; return cellValue(td) ?? ''; }, [td])];
+    const copyCell = ['Copy cell', null, copy(() => { lastCut = [cutOf([td])]; return cellValue(td) ?? ''; }, [td]), null, false, 'copy'];
     const items = [
-      table && ['Refresh', 'F5 | Ctrl+R', act('refresh')],
-      kind === 'table' && ['Toggle auto refresh', 'Ctrl+Shift+R', act('autorefresh')],
-      form ? copyCell : ['Copy without headers', 'Ctrl+C', copy(() => delimited('\t', rows, null, cols))],
+      table && ['Refresh', 'F5 | Ctrl+R', act('refresh'), null, false, 'refresh'],
+      kind === 'table' && ['Toggle auto refresh', 'Ctrl+Shift+R', act('autorefresh'), null, false, 'timer'],
+      form ? copyCell : ['Copy without headers', 'Ctrl+C', copy(() => delimited('\t', rows, null, cols)), null, false, 'copy'],
       !form && ['Copy advanced', null, null, [
         copyCell,
-        ['Copy with headers', null, copy(() => delimited('\t', rows, headerNames(tbody), cols))],
-        ['Copy as CSV', null, copy(() => delimited(',', rows, headerNames(tbody), cols))],
+        ['Copy with headers', null, copy(() => delimited('\t', rows, headerNames(tbody), cols)), null, false, 'table'],
+        ['Copy as CSV', null, copy(() => delimited(',', rows, headerNames(tbody), cols)), null, false, 'csv'],
         ['Copy as JSON', null, copy(() => {
           const names = pick(headerNames(tbody), cols);
           const objs = rows.map((r) => Object.fromEntries(pick(dataCells(r), cols).map((c, i) => [names[i], cellValue(c)])));
           return JSON.stringify(objs.length === 1 ? objs[0] : objs, null, 2);
-        })],
-      ]],
-      table && [form ? 'Switch to grid' : 'Switch to form', 'F4', act('form')],
-      table && ['Referenced by…', null, act('refs')],
-      ['Toggle left panel', 'Ctrl+L', act('panel')],
+        }), null, false, 'braces'],
+      ], false, 'clipboard'],
+      table && [form ? 'Switch to grid' : 'Switch to form', 'F4', act('form'), null, false, form ? 'table' : 'form'],
+      table && ['Referenced by…', null, act('refs'), null, false, 'link'],
+      ['Toggle left panel', 'Ctrl+L', act('panel'), null, false, 'panel'],
       table && '-',
-      table && ['Save', 'Ctrl+S', act('save'), null, grid.dataset.dirty !== 'true'],
-      table && ['Delete row(s)', 'Ctrl+Delete', act('delete'), null, locked],
-      table && ['New row', 'Insert', act('new')],
-      table && ['Clone row(s)', 'Ctrl+Shift+C', act('clone'), null, locked],
-      table && ['Set NULL', 'Ctrl+0', act('null'), null, locked],
+      table && ['Save', 'Ctrl+S', act('save'), null, grid.dataset.dirty !== 'true', 'save'],
+      table && ['Delete row(s)', 'Ctrl+Delete', act('delete'), null, locked, 'trash'],
+      table && ['New row', 'Insert', act('new'), null, false, 'plus'],
+      table && ['Clone row(s)', 'Ctrl+Shift+C', act('clone'), null, locked, 'clone'],
+      table && ['Set NULL', 'Ctrl+0', act('null'), null, locked, 'ban'],
       '-',
-      ['View full value', 'F3', act('view')],
-      ['Find column', 'Ctrl+F', () => findColumn(grid)],
-      ['Hide column', 'Ctrl+H', act('hide')],
-      ['Filter selected value', 'Ctrl+Shift+F', act('filter')],
-      ['Clear filter', 'Ctrl+Shift+E', act('clearfilter'), null, grid.dataset.filtered !== 'true'],
+      ['View full value', 'F3', act('view'), null, false, 'eye'],
+      ['Find column', 'Ctrl+F', () => findColumn(grid), null, false, 'search'],
+      ['Hide column', 'Ctrl+H', act('hide'), null, false, 'eyeoff'],
+      ['Filter selected value', 'Ctrl+Shift+F', act('filter'), null, false, 'filter'],
+      ['Clear filter', 'Ctrl+Shift+E', act('clearfilter'), null, grid.dataset.filtered !== 'true', 'filterx'],
       '-',
-      ['Select all', 'Ctrl+A', () => selectAll(tbody)],
+      ['Select all', 'Ctrl+A', () => selectAll(tbody), null, false, 'select'],
     ].filter(Boolean);
     const build = (list, cls) => {
       const menu = Object.assign(document.createElement('div'), { className: cls, tabIndex: -1 });
@@ -2595,9 +2684,10 @@ if (!window.__nidoranGridNav) {
           menu.appendChild(Object.assign(document.createElement('div'), { className: 'menu-sep' }));
           continue;
         }
-        const [label, keys, run, sub, disabled] = item;
+        const [label, keys, run, sub, disabled, ic] = item;
         const b = Object.assign(document.createElement('button'), { className: 'menu-item', disabled: !!disabled });
         b.setAttribute('role', 'menuitem');
+        if (ic) b.append(icon(ic));
         b.append(Object.assign(document.createElement('span'), { textContent: label }));
         if (keys) b.append(Object.assign(document.createElement('span'), { className: 'menu-key', textContent: keys }));
         if (sub) {
@@ -2974,14 +3064,22 @@ const CARDS_JS: &str = r#"
       }
     }
   };
-  let queued = false;
-  const all = () => document.querySelectorAll('.grid-wrap.cards').forEach(label);
-  new MutationObserver(() => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(() => { queued = false; all(); });
+  // Relabel only the card grids a change touched (rows loaded, columns shown or hidden, or
+  // cards just switched on), once per frame. Changes elsewhere (the SQL editor, other grids,
+  // desktop with cards off) cost one closest() lookup each.
+  const pending = new Set();
+  const flush = () => { const wraps = [...pending]; pending.clear(); wraps.forEach(label); };
+  new MutationObserver((muts) => {
+    const before = pending.size;
+    for (const m of muts) {
+      const el = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+      const wrap = el && el.closest('.grid-wrap.cards');
+      // Only header text and row lists matter; a cell's own edits don't move its label.
+      if (wrap && (m.type === 'attributes' || el.closest('thead') || el.tagName === 'TBODY' || el.tagName === 'TR' || el.classList.contains('grid-wrap'))) pending.add(wrap);
+    }
+    if (pending.size && !before) requestAnimationFrame(flush);
   }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
-  all();
+  document.querySelectorAll('.grid-wrap.cards').forEach(label);
 
   const closeSheet = () => document.querySelectorAll('.swipe-sheet, .swipe-backdrop').forEach((n) => n.remove());
   const sheet = (tr, send) => {
@@ -2991,8 +3089,12 @@ const CARDS_JS: &str = r#"
     const box = Object.assign(document.createElement('div'), { className: 'swipe-sheet' });
     box.append(Object.assign(document.createElement('div'), { className: 'swipe-title', textContent: 'Row ' + (Number(tr.dataset.row) + 1) }));
     const locked = tr.closest('[data-editable]')?.dataset.editable !== 'true';
-    for (const [text, a, off] of [['Open in form', 'form'], ['Referenced by…', 'refs'], ['Clone row', 'clone', locked], [tr.classList.contains('deleted') ? 'Keep row' : 'Delete row', 'delete', locked]]) {
-      const b = Object.assign(document.createElement('button'), { className: 'btn' + (a === 'delete' ? ' btn-danger' : ''), textContent: text, disabled: !!off });
+    const icon = window.__nidoranMenuIcon;
+    const deleted = tr.classList.contains('deleted');
+    for (const [text, a, ic, off] of [['Open in form', 'form', 'form'], ['Referenced by…', 'refs', 'link'], ['Clone row', 'clone', 'clone', locked], [deleted ? 'Keep row' : 'Delete row', 'delete', deleted ? 'undo' : 'trash', locked]]) {
+      const b = Object.assign(document.createElement('button'), { className: 'btn' + (a === 'delete' ? ' btn-danger' : ''), disabled: !!off });
+      if (icon) b.append(icon(ic));
+      b.append(text);
       b.addEventListener('click', () => { closeSheet(); send(a); });
       box.append(b);
     }

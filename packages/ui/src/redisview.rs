@@ -302,18 +302,25 @@ fn KeyLevel(conn: u64, db: String, keys: Signal<Vec<KeyInfo>>, prefix: String, e
             {
                 let short = k.name.strip_prefix(prefix.as_str()).unwrap_or(&k.name).to_string();
                 let ttl = rediskv::ttl_label(k.ttl_ms);
+                let binary = k.binary;
                 let open = {
                     let (db, name) = (db.clone(), k.name.clone());
-                    move || state.open_object(conn, db.clone(), name.clone(), Tool::RedisKey)
+                    // A name that isn't UTF-8 can't be sent back as typed text: every command
+                    // would address a different key.
+                    move || {
+                        if !binary {
+                            state.open_object(conn, db.clone(), name.clone(), Tool::RedisKey)
+                        }
+                    }
                 };
                 rsx! {
                     div {
                         key: "{k.name}",
-                        class: "tree-item object browsable key-item",
+                        class: if binary { "tree-item object key-item binary-key" } else { "tree-item object browsable key-item" },
                         style: "{indent}",
                         role: "button",
-                        tabindex: 0,
-                        title: "{k.name}",
+                        tabindex: if binary { "-1" } else { "0" },
+                        title: if binary { format!("{} · the name isn't valid UTF-8, so it can't be opened here", k.name) } else { k.name.clone() },
                         onclick: {
                             let open = open.clone();
                             move |_| open()
@@ -361,9 +368,10 @@ fn NewKeyDialog(conn: u64, db: String, on_close: EventHandler<Option<String>>) -
     let mut ttl = use_signal(String::new);
     let mut error = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
+    let mut confirming = use_signal(|| false);
     let number = db_number(&db);
 
-    let create = {
+    let do_create = {
         let db = db.clone();
         move || {
             let db = db.clone();
@@ -400,6 +408,20 @@ fn NewKeyDialog(conn: u64, db: String, on_close: EventHandler<Option<String>>) -
                     Err(e) => error.set(Some(e)),
                 }
             });
+        }
+    };
+    // "Confirm" connections ask first, as before any other change.
+    let create = {
+        let do_create = do_create.clone();
+        move || {
+            let (mut error, mut confirming) = (error, confirming);
+            if name.peek().trim().is_empty() {
+                error.set(Some("Give the key a name".into()));
+            } else if nosql::needs_confirm(state, conn) {
+                confirming.set(true);
+            } else {
+                do_create();
+            }
         }
     };
     let (la, lb) = entry_labels(&kind.read());
@@ -494,6 +516,22 @@ fn NewKeyDialog(conn: u64, db: String, on_close: EventHandler<Option<String>>) -
                     Icon { icon: LdPlus }
                     "Create"
                 }
+            }
+        }
+        if confirming() {
+            ConfirmDialog {
+                title: "Create this key?",
+                detail: format!("create {} {}", kind.read(), name.read().trim()),
+                action: "Create".to_string(),
+                danger: false,
+                on_confirm: {
+                    let do_create = do_create.clone();
+                    move |_| {
+                        confirming.set(false);
+                        do_create();
+                    }
+                },
+                on_cancel: move |_| confirming.set(false),
             }
         }
     }
@@ -707,6 +745,8 @@ pub fn RedisKeyView(id: u64, conn: u64, db: String, name: String, visible: bool)
     let writable = !nosql::read_only(state, conn);
     let current = info.read().clone();
     let p = page.read().clone();
+    // The grid's rows, converted once per page load.
+    let page_out = use_memo(move || page_output(&page.read()));
     let kind = match &current {
         Some(Ok(k)) => k.kind.clone(),
         _ => String::new(),
@@ -952,7 +992,7 @@ pub fn RedisKeyView(id: u64, conn: u64, db: String, name: String, visible: bool)
                     }
                 }
                 Some(Ok(k)) => {
-                    let out = page_output(&p);
+                    let out = page_out();
                     let shown = p.rows.len();
                     let (la, lb) = entry_labels(&k.kind);
                     let kind = k.kind.clone();

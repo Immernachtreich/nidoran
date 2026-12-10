@@ -142,8 +142,23 @@ pub fn ImportWizard(
         mapping.set(auto_map(&s.columns, target.peek().as_deref(), tables.peek().as_deref().unwrap_or_default()));
     });
 
+    // What renders need from the parsed file, worked out once per parse: its columns, row
+    // count and first rows. The whole file (maybe 100k rows) is never cloned on a render.
+    let view = use_memo(move || -> (Option<Result<Parsed, String>>, usize) {
+        match parsed.read().as_ref().and_then(|p| p.as_ref()) {
+            None => (None, 0),
+            Some(Err(e)) => (Some(Err(e.clone())), 0),
+            Some(Ok(Parsed::Script(t))) => (Some(Ok(Parsed::Script(t.clone()))), 0),
+            Some(Ok(Parsed::Rows(s))) => {
+                let preview = Sheet { columns: s.columns.clone(), rows: s.rows.iter().take(PREVIEW_ROWS).cloned().collect() };
+                (Some(Ok(Parsed::Rows(preview))), s.rows.len())
+            }
+        }
+    });
+
     let Some(engine) = engine else { return rsx! {} };
-    let parsed_now: Option<Result<Parsed, String>> = parsed.read().clone().flatten();
+    // Rows here are only the preview; `total_rows` is the file's count.
+    let (parsed_now, total_rows) = view();
     let sheet_data: Option<Sheet> = match &parsed_now {
         Some(Ok(Parsed::Rows(s))) => Some(s.clone()),
         _ => None,
@@ -157,9 +172,11 @@ pub fn ImportWizard(
     let target_table: Option<SchemaTable> =
         target().and_then(|name| known.iter().find(|t| t.name == name).cloned());
 
-    // The plan and the rows it inserts, from the current choices.
-    let build = move || -> Option<(ImportPlan, Vec<Vec<Option<String>>>)> {
-        let Some(Some(Ok(Parsed::Rows(s)))) = parsed.peek().clone() else { return None };
+    // The plan and the rows it inserts, from the current choices. With `with_rows` false
+    // (the review step) the rows are left out, so a render doesn't copy the whole file.
+    let build_with = move |with_rows: bool| -> Option<(ImportPlan, Vec<Vec<Option<String>>>)> {
+        let guard = parsed.peek();
+        let Some(Some(Ok(Parsed::Rows(s)))) = &*guard else { return None };
         let base = TableRef { database: db(), schema: None, name: String::new(), display: String::new() };
         match mode() {
             Mode::Create => {
@@ -170,7 +187,11 @@ pub fn ImportWizard(
                     columns: cols.iter().map(|c| Column { name: c.name.trim().into(), data_type: c.data_type.clone() }).collect(),
                     create: true,
                 };
-                let rows = s.rows.iter().map(|r| cols.iter().map(|c| r[c.source].clone()).collect()).collect();
+                let rows = if with_rows {
+                    s.rows.iter().map(|r| cols.iter().map(|c| r[c.source].clone()).collect()).collect()
+                } else {
+                    Vec::new()
+                };
                 Some((plan, rows))
             }
             Mode::Append => {
@@ -186,7 +207,11 @@ pub fn ImportWizard(
                     columns: pairs.iter().map(|(_, c)| c.clone()).collect(),
                     create: false,
                 };
-                let rows = s.rows.iter().map(|r| pairs.iter().map(|(i, _)| r[*i].clone()).collect()).collect();
+                let rows = if with_rows {
+                    s.rows.iter().map(|r| pairs.iter().map(|(i, _)| r[*i].clone()).collect()).collect()
+                } else {
+                    Vec::new()
+                };
                 Some((plan, rows))
             }
         }
@@ -245,7 +270,7 @@ pub fn ImportWizard(
             });
             return;
         }
-        let Some((plan, rows)) = build() else {
+        let Some((plan, rows)) = build_with(true) else {
             running.set(false);
             return;
         };
@@ -284,7 +309,6 @@ pub fn ImportWizard(
     };
 
     let finished = matches!(outcome(), Some(Ok(_)));
-    let total_rows = sheet_data.as_ref().map_or(0, |s| s.rows.len());
     let steps = ["Source", "Target", "Review"];
 
     rsx! {
@@ -465,7 +489,7 @@ pub fn ImportWizard(
                             },
                             Some(Ok(Parsed::Rows(s))) => rsx! {
                                 p { class: "section-label",
-                                    "Preview · {s.rows.len()} row{plural(s.rows.len())}, {s.columns.len()} column{plural(s.columns.len())}"
+                                    "Preview · {total_rows} row{plural(total_rows)}, {s.columns.len()} column{plural(s.columns.len())}"
                                 }
                                 Preview { sheet: s.clone() }
                             },
@@ -623,7 +647,7 @@ pub fn ImportWizard(
                         if let Some(text) = script.clone() {
                             ScriptPreview { text }
                         }
-                    } else if let Some((plan, rows)) = build() {
+                    } else if let Some((plan, _)) = build_with(false) {
                         p { class: "import-summary",
                             if plan.create {
                                 "Create "
@@ -631,9 +655,9 @@ pub fn ImportWizard(
                                 "Append to "
                             }
                             strong { "{plan.table.name}" }
-                            " · {rows.len()} row{plural(rows.len())} · {plan.columns.len()} column{plural(plan.columns.len())}"
+                            " · {total_rows} row{plural(total_rows)} · {plan.columns.len()} column{plural(plan.columns.len())}"
                         }
-                        ScriptPreview { text: plan.preview(engine, rows.len()) }
+                        ScriptPreview { text: plan.preview(engine, total_rows) }
                         p { class: "hint",
                             "Everything runs in one transaction: if a row fails, nothing is imported."
                         }

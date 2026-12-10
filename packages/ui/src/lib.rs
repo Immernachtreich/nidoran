@@ -13,6 +13,7 @@ mod datepicker;
 mod db;
 mod dbsearch;
 mod export;
+mod finder;
 mod health;
 mod history;
 mod import;

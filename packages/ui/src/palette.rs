@@ -92,7 +92,7 @@ fn commands(state: AppState) -> Vec<Command> {
         Command::new("Next tab", "", Action::NextTab).unless(tabs.len() < 2, "Fewer than two tabs"),
         Command::new("Previous tab", "", Action::PreviousTab).unless(tabs.len() < 2, "Fewer than two tabs"),
         Command::new("Save", "Ctrl+S", Action::Save).unless(!tab_open, "No tab open"),
-        Command::new("Search tables", "Ctrl+P", Action::SearchTables),
+        Command::new("Go to table…", "Ctrl+P", Action::SearchTables).unless(state.current_db().is_none(), "Pick a database first"),
         Command::new("Toggle sidebar", "Ctrl+B", Action::ToggleSidebar),
         Command::new("Toggle columns panel", "Ctrl+L", Action::ToggleColumns),
         Command::new("Preferences", "", Action::Preferences),
@@ -143,18 +143,8 @@ fn run(state: AppState, action: Action) {
             let mut request = state.save_request;
             *request.write() += 1;
         }
-        Action::SearchTables => {
-            sidebar_hidden.set(false);
-            // Same as Ctrl+P (app.rs SHORTCUTS), once the sidebar is back.
-            let _ = document::eval(
-                "setTimeout(() => {
-                   const pane = document.querySelector('.objects-pane') || document.querySelector('.pane');
-                   if (!pane) return;
-                   if (pane.classList.contains('collapsed')) pane.querySelector('.pane-head').click();
-                   setTimeout(() => { const i = pane.querySelector('input[type=search]'); if (i) { i.focus(); i.select(); } }, 60);
-                 }, 30)",
-            );
-        }
+        // The picker opens as the palette closes (see `choose`).
+        Action::SearchTables => open(state.table_finder),
         Action::ToggleSidebar => sidebar_hidden.toggle(),
         Action::ToggleColumns => columns_panel_open.toggle(),
         Action::Preferences => open(state.prefs_open),

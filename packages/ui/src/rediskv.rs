@@ -40,6 +40,9 @@ pub struct KeyInfo {
     pub kind: String,
     /// Milliseconds left, or -1 without expiry (-2: gone meanwhile).
     pub ttl_ms: i64,
+    /// The name isn't valid UTF-8, so `name` is an approximation (with U+FFFD) that commands
+    /// can't address: the key is listed but can't be opened.
+    pub binary: bool,
 }
 
 /// A page of a key's entries, as a grid: columns depend on the type.
@@ -285,21 +288,33 @@ impl Redis {
         let page = self.run(db, &["SCAN", cursor, "MATCH", pattern, "COUNT", &PAGE.to_string()]).await?;
         let Value::Array(parts) = page else { return Err("Unexpected SCAN reply".into()) };
         let next = parts.first().map(text).unwrap_or_else(|| "0".into());
-        let names = parts.get(1).map(strings).unwrap_or_default();
-        if names.is_empty() {
+        // Raw names: TYPE/PTTL must get the exact bytes, or a name that isn't UTF-8 would be
+        // looked up under its lossy text, come back "none" and vanish from the list.
+        let raw: Vec<Vec<u8>> = match parts.get(1) {
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| match v {
+                    Value::BulkString(b) => b.clone(),
+                    other => text(other).into_bytes(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if raw.is_empty() {
             return Ok((next, Vec::new()));
         }
         let mut conn = self.conn(db).await?;
         let mut pipe = redis::pipe();
-        for n in &names {
-            pipe.cmd("TYPE").arg(n).cmd("PTTL").arg(n);
+        for n in &raw {
+            pipe.cmd("TYPE").arg(n.as_slice()).cmd("PTTL").arg(n.as_slice());
         }
         let meta: Vec<Value> = pipe.query_async(&mut conn).await.map_err(err)?;
-        let keys = names
+        let keys = raw
             .into_iter()
             .zip(meta.chunks(2))
-            .map(|(name, m)| KeyInfo {
-                name,
+            .map(|(bytes, m)| KeyInfo {
+                binary: std::str::from_utf8(&bytes).is_err(),
+                name: String::from_utf8_lossy(&bytes).into_owned(),
                 kind: m.first().map(text).unwrap_or_default(),
                 ttl_ms: match m.get(1) {
                     Some(Value::Int(t)) => *t,
@@ -318,7 +333,7 @@ impl Redis {
             Value::Int(t) => t,
             _ => -1,
         };
-        Ok(KeyInfo { name: key.to_string(), kind, ttl_ms })
+        Ok(KeyInfo { name: key.to_string(), kind, ttl_ms, binary: false })
     }
 
     /// A page of `key`'s entries from `from` (None: the start).
@@ -787,6 +802,17 @@ mod tests {
         kinds.sort();
         let kinds: Vec<&str> = kinds.iter().map(|k| k.1.as_str()).collect();
         assert_eq!(kinds, ["hash", "list", "set", "string", "stream", "zset"], "sorted by key name");
+        assert!(keys.iter().all(|k| !k.binary));
+
+        // A name that isn't UTF-8 is still listed (not looked up under its lossy text and
+        // dropped as "none"), marked so it isn't opened.
+        {
+            let mut conn = r.conn(db).await.unwrap();
+            let _: () = redis::cmd("SET").arg(&b"bin:\xff\xfe"[..]).arg("x").query_async(&mut conn).await.unwrap();
+        }
+        let (_, bin) = r.scan(db, "bin:*", "0").await.unwrap();
+        assert_eq!(bin.len(), 1);
+        assert!(bin[0].binary && bin[0].kind == "string", "{:?}", bin[0]);
 
         assert_eq!(r.page(db, "nid:str", "string", None).await.unwrap().rows, [["hello"]]);
         assert_eq!(r.page(db, "nid:hash", "hash", None).await.unwrap().rows, [["f2", "v2"]]);
@@ -843,7 +869,7 @@ mod tests {
 
     #[test]
     fn groups_keys_by_namespace() {
-        let k = |n: &str| KeyInfo { name: n.into(), kind: "string".into(), ttl_ms: -1 };
+        let k = |n: &str| KeyInfo { name: n.into(), kind: "string".into(), ttl_ms: -1, binary: false };
         let keys = [k("user:1"), k("user:2"), k("user:1:cart"), k("session:x"), k("plain"), k("odd:")];
         let (folders, leaves) = level(&keys, "", ':');
         assert_eq!(folders, [("session".to_string(), 1), ("user".to_string(), 3)]);

@@ -138,8 +138,8 @@ It is a database tool in the spirit of DbGate, written in Rust. It starts quickl
 | Keys | Action |
 | --- | --- |
 | `Ctrl+Shift+P` / `F1` | Command palette |
-| `Ctrl+P` | Search tables |
-| `Ctrl+F` | Search columns in the current tab |
+| `Ctrl+P` | Go to a table, view, routine, collection or key (↑/↓ to pick, Enter to open) |
+| `Ctrl+F` | Go to a column of the grid on screen |
 | `Ctrl+B` | Hide/show the sidebar |
 | `Ctrl+S` | Save (preview the SQL, then `Enter` to run) |
 | `Ctrl+T` | New query on the current database |

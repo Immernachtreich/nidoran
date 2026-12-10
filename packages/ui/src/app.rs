@@ -140,6 +140,12 @@ pub(crate) struct AppState {
     pub query_log: Signal<Vec<LogEntry>>,
     /// Whether the command palette (Ctrl+Shift+P / F1) is showing.
     pub palette_open: Signal<bool>,
+    /// Ctrl+P: the "go to object" picker (`finder::TableFinder`).
+    pub table_finder: Signal<bool>,
+    /// Ctrl+F: the "go to column" picker, with the columns of the grid on screen.
+    pub column_finder: Signal<Option<crate::finder::ColumnFinder>>,
+    /// A column picked there: the columns panel with this id scrolls to it.
+    pub column_request: Signal<Option<(u64, String)>>,
     /// App-wide dialogs, opened from the sidebar buttons or the command palette. Rendered by
     /// `App`, not the sidebar, so they show while the sidebar is hidden or a closed drawer.
     pub export_open: Signal<bool>,
@@ -796,23 +802,22 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.shiftKey) return;
-  // Let the re-render land before focusing.
-  const focusSearch = (root) => setTimeout(() => {
-    const input = root.querySelector('input[type=search]');
-    if (input) { input.focus(); input.select(); }
-  }, 60);
+  // Pickers (finder.rs). Not over other dialogs, except the pickers themselves (the same
+  // key again closes them, the other key switches).
+  const picker = document.querySelector('.palette');
+  const blocked = dialogOpen() && !picker;
   if (key === 'f') {
     e.preventDefault();
-    const panel = document.querySelector('.main .table-view:not([hidden]) .col-panel');
+    if (blocked) return;
+    if (picker && picker.classList.contains('finder-columns')) { dioxus.send('find-column:'); return; }
+    // The grid on screen: the one holding the focus, else the first visible one.
+    const panels = [...document.querySelectorAll('.main .col-panel[data-panel]')].filter((p) => p.getClientRects().length);
+    const panel = panels.find((p) => p.parentElement && p.parentElement.contains(document.activeElement)) || panels[0];
     if (!panel) return;
-    if (panel.classList.contains('collapsed')) panel.querySelector('.col-rail').click();
-    focusSearch(panel);
+    dioxus.send('find-column:' + JSON.stringify({ panel: Number(panel.dataset.panel), columns: JSON.parse(panel.dataset.columns || '[]') }));
   } else if (key === 'p') {
     e.preventDefault();
-    const pane = document.querySelector('.objects-pane') || document.querySelector('.pane');
-    if (!pane) return;
-    if (pane.classList.contains('collapsed')) pane.querySelector('.pane-head').click();
-    focusSearch(pane);
+    if (!blocked) dioxus.send('find-table');
   } else if (key === 'b') {
     e.preventDefault();
     dioxus.send('toggle-sidebar');
@@ -978,6 +983,9 @@ pub fn App() -> Element {
             sidebar_hidden: Signal::new(false),
             query_log: Signal::new(querylog::load()),
             palette_open: Signal::new(false),
+            table_finder: Signal::new(false),
+            column_finder: Signal::new(None),
+            column_request: Signal::new(None),
             export_open: Signal::new(false),
             import_open: Signal::new(false),
             log_open: Signal::new(false),
@@ -1049,6 +1057,22 @@ pub fn App() -> Element {
             if command == "palette" {
                 let mut open = state.palette_open;
                 open.toggle();
+                continue;
+            }
+            // One picker at a time; the same shortcut again closes it.
+            if command == "find-table" {
+                let (mut tables, mut columns, mut palette) = (state.table_finder, state.column_finder, state.palette_open);
+                columns.set(None);
+                palette.set(false);
+                tables.toggle();
+                continue;
+            }
+            if let Some(json) = command.strip_prefix("find-column:") {
+                let (mut tables, mut columns, mut palette) = (state.table_finder, state.column_finder, state.palette_open);
+                let was_open = columns.peek().is_some();
+                tables.set(false);
+                palette.set(false);
+                columns.set(if was_open { None } else { serde_json::from_str(json).ok() });
                 continue;
             }
             if command == "toggle-sidebar" {
@@ -1161,6 +1185,12 @@ pub fn App() -> Element {
         // Last, so it shows above any open dialog.
         if (state.palette_open)() {
             CommandPalette {}
+        }
+        if (state.table_finder)() {
+            crate::finder::TableFinder {}
+        }
+        if let Some(finder) = (state.column_finder)() {
+            crate::finder::ColumnFinderDialog { finder }
         }
         document::Stylesheet { href: APP_CSS }
         // Declared here, not in app.css, because only rsx can resolve the bundled asset path.
@@ -2207,7 +2237,18 @@ fn Welcome() -> Element {
 /// click skips it). Mounted with the theme, so picking it again replays the boot.
 #[component]
 fn BootScreen() -> Element {
-    let mut skipped = use_signal(|| false);
+    let state = use_context::<AppState>();
+    // Plays the first time a Phosphor theme is used (first launch, or after picking another
+    // theme), not on every start: it holds the window for almost three seconds.
+    let theme = use_hook(|| state.data.peek().prefs.theme.clone());
+    let fresh = use_hook(|| state.data.peek().prefs.booted != theme);
+    let mut skipped = use_signal(move || !fresh);
+    use_effect(move || {
+        if fresh && state.data.peek().prefs.booted != theme {
+            let theme = theme.clone();
+            state.update(|d| d.prefs.booted = theme);
+        }
+    });
     // Gone from the page once faded, so its blinking caret stops repainting.
     use_future(move || async move {
         tokio::time::sleep(std::time::Duration::from_millis(2800)).await;

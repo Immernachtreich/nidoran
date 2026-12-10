@@ -805,8 +805,10 @@ select:focus {
   color: var(--faint);
 }
 
+/* Wraps rather than widening the page (five engines don't fit a phone's width). */
 .segmented {
   display: flex;
+  flex-wrap: wrap;
   padding: 2px;
   gap: 2px;
   background: var(--input);
@@ -884,6 +886,7 @@ select:focus {
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   padding-top: 4px;
@@ -3173,8 +3176,11 @@ th:hover .col-menu-btn,
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* Hover tint is translucent; keep the sticky row numbers opaque so scrolled cells don't show through. */
-.grid tbody tr td.rownum {
+/* Hover tint is translucent; keep the sticky row numbers opaque so scrolled cells don't show
+   through. Hover and selected rows too, to outrank the skins' row tints (a tap counts as hover on phones). */
+.grid tbody tr td.rownum,
+.grid tbody tr:hover td.rownum,
+.grid tbody tr[data-selected] td.rownum {
   background-color: var(--panel);
 }
 
@@ -3267,6 +3273,9 @@ th:hover .col-menu-btn,
 }
 .refresh-menu {
   min-width: 250px;
+}
+.menu-icon {
+  display: flex;
 }
 .menu-item .menu-key {
   margin-left: auto;
@@ -3684,6 +3693,18 @@ th:hover .col-menu-btn,
   white-space: nowrap;
   font-size: 11.5px;
   color: var(--faint);
+}
+/* Ctrl+P / Ctrl+F pickers (finder.rs): the palette plus a line saying what is listed */
+.palette-title {
+  padding: 6px 14px 2px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.finder .palette-input input {
+  flex: 1;
+  min-width: 0;
 }
 .mobile-bar .mobile-title {
   flex: 1;
@@ -4279,6 +4300,10 @@ th:hover .col-menu-btn,
   justify-content: center;
   min-height: 44px;
   font-size: 14px;
+}
+.swipe-sheet .btn svg {
+  width: 16px;
+  height: 16px;
 }
 .swipe-title {
   padding: 2px 4px 6px;
@@ -4998,4 +5023,10 @@ th:hover .col-menu-btn,
   border-radius: var(--radius);
   padding: 3px 6px;
   font-size: 12px;
+}
+
+/* A Redis key whose name isn't UTF-8: listed, but it can't be opened */
+.binary-key {
+  opacity: 0.55;
+  cursor: not-allowed;
 }

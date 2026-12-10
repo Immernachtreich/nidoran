@@ -25,11 +25,14 @@ pub struct Prefs {
     pub sidebar_width: f64,
     /// Reopen the tabs that were open last time (connecting what they need) at startup.
     pub restore_tabs: bool,
+    /// The theme the Phosphor boot screen last played for: it plays once per theme picked,
+    /// not on every launch.
+    pub booted: String,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: PRESETS[0].id.into(), colors: BTreeMap::new(), text_size: 100, sidebar_width: 0.0, restore_tabs: true }
+        Self { theme: PRESETS[0].id.into(), colors: BTreeMap::new(), text_size: 100, sidebar_width: 0.0, restore_tabs: true, booted: String::new() }
     }
 }
 
@@ -298,8 +301,8 @@ pub const KEYS: [(&str, &[(&str, &str)]); 4] = [
             ("Ctrl+Shift+W", "Close all tabs"),
             ("Ctrl+Shift+T", "Reopen the last closed tab"),
             ("Ctrl+S", "Save (preview the SQL, then Enter to run)"),
-            ("Ctrl+P", "Search tables"),
-            ("Ctrl+F", "Search columns in the current tab"),
+            ("Ctrl+P", "Go to a table, view, routine, collection or key"),
+            ("Ctrl+F", "Go to a column of the grid on screen"),
             ("Ctrl+B", "Hide or show the sidebar"),
             ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo grid changes"),
             ("Ctrl+Shift+/", "Keyboard shortcuts"),

@@ -143,7 +143,7 @@ pub fn JsonCell(doc: JsonDoc, #[props(default)] class: String, on_edit: Option<E
         td {
             class: "json-cell {class}",
             // The cell shows (and copies) only a preview.
-            "data-cut": doc.text.chars().count() > PREVIEW_CHARS,
+            "data-cut": doc.text.chars().nth(PREVIEW_CHARS).is_some(),
             title: if on_edit.is_some() { "Click to view, double-click to edit" } else { "Click to view" },
             tabindex: if on_edit.is_some() { "0" } else { "-1" },
             onclick: move |_| {

@@ -161,6 +161,13 @@ pub fn ResultGrid(
 
     let active_filters = filters.len();
     let shown: Vec<bool> = columns.iter().map(|c| !hidden.read().contains(&c.name)).collect();
+    // Other rows or columns on screen: GRID_NAV drops the cell selection (see `TableView`).
+    let generation = crate::table::grid_generation(|h| {
+        use std::hash::Hash;
+        order.hash(h);
+        out.columns.hash(h);
+        shown.hash(h);
+    });
     let flashing = flash.read().clone();
     let shown_rows = if active_filters > 0 { format!(" · {} shown", order.len()) } else { String::new() };
 
@@ -318,7 +325,7 @@ pub fn ResultGrid(
                             }
                         }
                     }
-                    tbody {
+                    tbody { "data-gen": "{generation}",
                         for (n, &r) in order.iter().enumerate() {
                             tr {
                                 key: "{r}",
