@@ -157,6 +157,9 @@ pub(crate) struct AppState {
     /// Current SQL of each query tab, by tab id, kept by `QueryView` so a closed query tab
     /// is remembered with what was typed. Only read when a tab closes.
     pub query_texts: Signal<HashMap<u64, String>>,
+    /// Split view: (left, right) tabs shown side by side. The active tab is one of them;
+    /// picking another tab in the tab bar puts it in the active one's place.
+    pub split: Signal<Option<(u64, u64)>>,
 }
 
 
@@ -284,6 +287,7 @@ impl AppState {
             .iter()
             .find(|t| t.conn == conn && t.table == table && t.structure == structure && t.query.is_none() && t.json.is_none() && t.filter.is_empty())
             .map(|t| t.id);
+        self.update(|d| d.remember_recent(conn, table.clone(), None));
         let id = existing.unwrap_or_else(|| {
             let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
             self.tabs.write().push(Tab { id, conn, table, query: None, structure, json: None, saved: None, filter: Vec::new(), compare: false, tool: None });
@@ -291,6 +295,21 @@ impl AppState {
         });
         self.active_tab.set(Some(id));
         self.form_open.set(false);
+    }
+
+    /// Show the active tab and its neighbour in the tab bar side by side, or end the split.
+    pub fn toggle_split(mut self) {
+        if self.split.peek().is_some() {
+            self.split.set(None);
+            return;
+        }
+        let Some(active) = *self.active_tab.peek() else { return };
+        let ids: Vec<u64> = self.tabs.peek().iter().map(|t| t.id).collect();
+        let Some(at) = ids.iter().position(|&i| i == active) else { return };
+        let other = ids.get(at + 1).or_else(|| at.checked_sub(1).and_then(|i| ids.get(i)));
+        if let Some(&other) = other {
+            self.split.set(Some((active, other)));
+        }
     }
 
     /// Open `table`'s rows in a new tab with `filter` applied (column, filter input).
@@ -333,6 +352,13 @@ impl AppState {
             .iter()
             .find(|t| t.conn == conn && t.tool == Some(tool) && t.table.database == database && t.table.name == name)
             .map(|t| t.id);
+        // A notebook isn't a database object.
+        if tool != Tool::Notebook {
+            self.update(|d| {
+                let table = TableRef { display: name.clone(), database: database.clone(), schema: None, name: name.clone() };
+                d.remember_recent(conn, table, Some(tool));
+            });
+        }
         let id = open.unwrap_or_else(|| {
             let id = self.tabs.peek().iter().map(|t| t.id).max().unwrap_or(0) + 1;
             let table = TableRef { display: name.clone(), database, schema: None, name };
@@ -617,6 +643,8 @@ impl AppState {
         futures_util::future::join_all(conns.into_iter().map(|c| self.connect(c))).await;
         let mut active_id = None;
         let mut pending = Vec::new();
+        // Reopening isn't opening anew: keep the recent objects in the order they were.
+        let recent = self.data.peek().recent.clone();
         for (i, tab) in tabs.into_iter().enumerate() {
             if !self.sessions.peek().contains_key(&tab.conn) {
                 if self.data.peek().connections.iter().any(|c| c.id == tab.conn) {
@@ -632,6 +660,7 @@ impl AppState {
         if active_id.is_some() {
             self.active_tab.set(active_id);
         }
+        self.update(|d| d.recent = recent);
         pending
     }
 
@@ -818,6 +847,9 @@ document.addEventListener('keydown', (e) => {
   } else if (key === 'p') {
     e.preventDefault();
     if (!blocked) dioxus.send('find-table');
+  } else if (key === '\\') {
+    e.preventDefault();
+    if (!dialogOpen()) dioxus.send('toggle-split');
   } else if (key === 'b') {
     e.preventDefault();
     dioxus.send('toggle-sidebar');
@@ -993,6 +1025,27 @@ pub fn App() -> Element {
             prefs_open: Signal::new(false),
             prefs_tab: Signal::new(crate::prefs::PrefsTab::Theme),
             query_texts: Signal::new(HashMap::new()),
+            split: Signal::new(None),
+        }
+    });
+    // Keep the split in step: a tab picked in the tab bar takes the place of the pane that
+    // was active (`split_right`: the right one); a closed tab ends the split.
+    let mut split_right = use_signal(|| false);
+    use_effect(move || {
+        let active = (state.active_tab)();
+        let ids: Vec<u64> = state.tabs.read().iter().map(|t| t.id).collect();
+        let mut split = state.split;
+        let Some((l, r)) = *split.peek() else { return };
+        if !ids.contains(&l) || !ids.contains(&r) {
+            split.set(None);
+            return;
+        }
+        match active {
+            Some(a) if a == l => split_right.set(false),
+            Some(a) if a == r => split_right.set(true),
+            Some(a) if *split_right.peek() => split.set(Some((l, a))),
+            Some(a) => split.set(Some((a, r))),
+            None => split.set(None),
         }
     });
     // Styles are sized in px for a compact look; on desktop the whole page is scaled up a
@@ -1010,6 +1063,9 @@ pub fn App() -> Element {
     let skin = prefs.read().skin();
     let phosphor = skin == crate::prefs::Skin::Phosphor;
     let show_table = !(state.form_open)() && state.active_tab.read().is_some();
+    let split_pair = (state.split)();
+    let active_now = (state.active_tab)();
+    let pane_shown = move |id: u64| active_now == Some(id) || split_pair.is_some_and(|(l, r)| l == id || r == id);
     let focused = state.focused.read().filter(|id| state.sessions.read().contains_key(id));
 
     // Reopen last time's tabs, then keep the saved list in step with the tab bar: checked
@@ -1073,6 +1129,10 @@ pub fn App() -> Element {
                 tables.set(false);
                 palette.set(false);
                 columns.set(if was_open { None } else { serde_json::from_str(json).ok() });
+                continue;
+            }
+            if command == "toggle-split" {
+                state.toggle_split();
                 continue;
             }
             if command == "toggle-sidebar" {
@@ -1273,123 +1333,152 @@ pub fn App() -> Element {
                     ConnectionForm {}
                 } else if show_table {
                     TabBar {}
-                    for tab in state.tabs.read().iter().cloned() {
-                        if let Some(text) = tab.json {
-                            JsonTab {
+                    crate::table::SafetyBanner {}
+                    div {
+                        class: "tab-panes",
+                        class: if split_pair.is_some() { "split" },
+                        for tab in state.tabs.read().iter().cloned() {
+                            div {
                                 key: "{tab.id}",
-                                doc: JsonDoc {
-                                    error: None,
-                                    conn: tab.conn,
-                                    database: tab.table.database,
-                                    title: tab.table.display,
-                                    text,
-                                    on_save: None,
+                                class: "tab-pane",
+                                class: if split_pair.is_some_and(|(_, r)| r == tab.id) { "right" },
+                                class: if split_pair.is_some() && (state.active_tab)() == Some(tab.id) { "focused" },
+                                hidden: !pane_shown(tab.id),
+                                // In a split, clicking into a pane makes its tab the active one.
+                                onmousedown: move |_| {
+                                    let mut active = state.active_tab;
+                                    if state.split.peek().is_some() && *active.peek() != Some(tab.id) {
+                                        active.set(Some(tab.id));
+                                    }
                                 },
-                                visible: (state.active_tab)() == Some(tab.id),
-                            }
-                        } else if let Some(initial) = tab.query {
-                            QueryView {
-                                key: "{tab.id}",
-                                id: tab.id,
-                                conn: tab.conn,
-                                database: tab.table.database,
-                                initial,
-                                visible: (state.active_tab)() == Some(tab.id),
-                            }
-                        } else if let Some(tool) = tab.tool {
-                            match tool {
-                                Tool::Activity => rsx! {
-                                    ActivityView {
+                                if let Some(text) = tab.json {
+                                    JsonTab {
+                                        key: "{tab.id}",
+                                        doc: JsonDoc {
+                                            error: None,
+                                            conn: tab.conn,
+                                            database: tab.table.database,
+                                            title: tab.table.display,
+                                            text,
+                                            on_save: None,
+                                        },
+                                        visible: pane_shown(tab.id),
+                                    }
+                                } else if let Some(initial) = tab.query {
+                                    QueryView {
                                         key: "{tab.id}",
                                         id: tab.id,
                                         conn: tab.conn,
-                                        visible: (state.active_tab)() == Some(tab.id),
+                                        database: tab.table.database,
+                                        initial,
+                                        visible: pane_shown(tab.id),
                                     }
-                                },
-                                Tool::Search => rsx! {
-                                    SearchView {
+                                } else if let Some(tool) = tab.tool {
+                                    match tool {
+                                        Tool::Activity => rsx! {
+                                            ActivityView {
+                                                key: "{tab.id}",
+                                                id: tab.id,
+                                                conn: tab.conn,
+                                                visible: pane_shown(tab.id),
+                                            }
+                                        },
+                                        Tool::Search => rsx! {
+                                            SearchView {
+                                                key: "{tab.id}",
+                                                conn: tab.conn,
+                                                database: tab.table.database,
+                                                visible: pane_shown(tab.id),
+                                            }
+                                        },
+                                        Tool::DataCompare => rsx! {
+                                            DataCompareView {
+                                                key: "{tab.id}",
+                                                conn: tab.conn,
+                                                database: tab.table.database,
+                                                visible: pane_shown(tab.id),
+                                            }
+                                        },
+                                        Tool::Health => rsx! {
+                                            HealthView {
+                                                key: "{tab.id}",
+                                                conn: tab.conn,
+                                                database: tab.table.database,
+                                                visible: pane_shown(tab.id),
+                                            }
+                                        },
+                                        Tool::RedisKey => rsx! {
+                                            crate::redisview::RedisKeyView {
+                                                key: "{tab.id}",
+                                                id: tab.id,
+                                                conn: tab.conn,
+                                                db: tab.table.database,
+                                                name: tab.table.name,
+                                                visible: pane_shown(tab.id),
+                                            }
+                                        },
+                                        Tool::RedisConsole => rsx! {
+                                            crate::redisview::RedisConsole {
+                                                key: "{tab.id}",
+                                                conn: tab.conn,
+                                                db: tab.table.database,
+                                                visible: pane_shown(tab.id),
+                                            }
+                                        },
+                                        Tool::MongoCollection => rsx! {
+                                            crate::mongoview::MongoCollectionView {
+                                                key: "{tab.id}",
+                                                id: tab.id,
+                                                conn: tab.conn,
+                                                db: tab.table.database,
+                                                coll: tab.table.name,
+                                                visible: pane_shown(tab.id),
+                                            }
+                                        },
+                                        Tool::Notebook => rsx! {
+                                            crate::notebook::NotebookView {
+                                                key: "{tab.id}",
+                                                id: tab.id,
+                                                conn: tab.conn,
+                                                db: tab.table.database,
+                                                notebook: tab.table.name,
+                                                visible: pane_shown(tab.id),
+                                            }
+                                        },
+                                        Tool::MongoQuery => rsx! {
+                                            crate::mongoview::MongoQueryView {
+                                                key: "{tab.id}",
+                                                conn: tab.conn,
+                                                db: tab.table.database,
+                                                visible: pane_shown(tab.id),
+                                            }
+                                        },
+                                    }
+                                } else if tab.compare {
+                                    CompareView {
                                         key: "{tab.id}",
                                         conn: tab.conn,
                                         database: tab.table.database,
-                                        visible: (state.active_tab)() == Some(tab.id),
+                                        visible: pane_shown(tab.id),
                                     }
-                                },
-                                Tool::DataCompare => rsx! {
-                                    DataCompareView {
-                                        key: "{tab.id}",
-                                        conn: tab.conn,
-                                        database: tab.table.database,
-                                        visible: (state.active_tab)() == Some(tab.id),
-                                    }
-                                },
-                                Tool::Health => rsx! {
-                                    HealthView {
-                                        key: "{tab.id}",
-                                        conn: tab.conn,
-                                        database: tab.table.database,
-                                        visible: (state.active_tab)() == Some(tab.id),
-                                    }
-                                },
-                                Tool::RedisKey => rsx! {
-                                    crate::redisview::RedisKeyView {
+                                } else if tab.structure {
+                                    StructureView {
                                         key: "{tab.id}",
                                         id: tab.id,
                                         conn: tab.conn,
-                                        db: tab.table.database,
-                                        name: tab.table.name,
-                                        visible: (state.active_tab)() == Some(tab.id),
+                                        table: tab.table,
+                                        visible: pane_shown(tab.id),
                                     }
-                                },
-                                Tool::RedisConsole => rsx! {
-                                    crate::redisview::RedisConsole {
-                                        key: "{tab.id}",
-                                        conn: tab.conn,
-                                        db: tab.table.database,
-                                        visible: (state.active_tab)() == Some(tab.id),
-                                    }
-                                },
-                                Tool::MongoCollection => rsx! {
-                                    crate::mongoview::MongoCollectionView {
+                                } else {
+                                    TableView {
                                         key: "{tab.id}",
                                         id: tab.id,
                                         conn: tab.conn,
-                                        db: tab.table.database,
-                                        coll: tab.table.name,
-                                        visible: (state.active_tab)() == Some(tab.id),
+                                        table: tab.table,
+                                        filter: tab.filter,
+                                        visible: pane_shown(tab.id),
                                     }
-                                },
-                                Tool::MongoQuery => rsx! {
-                                    crate::mongoview::MongoQueryView {
-                                        key: "{tab.id}",
-                                        conn: tab.conn,
-                                        db: tab.table.database,
-                                        visible: (state.active_tab)() == Some(tab.id),
-                                    }
-                                },
-                            }
-                        } else if tab.compare {
-                            CompareView {
-                                key: "{tab.id}",
-                                conn: tab.conn,
-                                database: tab.table.database,
-                                visible: (state.active_tab)() == Some(tab.id),
-                            }
-                        } else if tab.structure {
-                            StructureView {
-                                key: "{tab.id}",
-                                id: tab.id,
-                                conn: tab.conn,
-                                table: tab.table,
-                                visible: (state.active_tab)() == Some(tab.id),
-                            }
-                        } else {
-                            TableView {
-                                key: "{tab.id}",
-                                id: tab.id,
-                                conn: tab.conn,
-                                table: tab.table,
-                                filter: tab.filter,
-                                visible: (state.active_tab)() == Some(tab.id),
+                                }
                             }
                         }
                     }
@@ -2229,6 +2318,7 @@ fn Welcome() -> Element {
                 Icon { icon: LdPlus }
                 "New connection"
             }
+            crate::recent::RecentWork {}
         }
     }
 }

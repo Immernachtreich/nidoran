@@ -1,6 +1,7 @@
 //! This crate contains all shared UI for the workspace.
 
 mod activity;
+mod ai;
 mod app;
 mod browser;
 mod cellview;
@@ -25,6 +26,12 @@ mod nosql;
 mod net;
 mod palette;
 mod prefs;
+mod details;
+mod preview;
+mod profile;
+mod notebook;
+mod recent;
+mod scratch;
 mod refs;
 mod rediskv;
 mod redisview;

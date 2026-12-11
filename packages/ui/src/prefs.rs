@@ -28,11 +28,14 @@ pub struct Prefs {
     /// The theme the Phosphor boot screen last played for: it plays once per theme picked,
     /// not on every launch.
     pub booted: String,
+    /// The AI assistant (ai.rs) is opt-in; its Anthropic API key, kept like saved passwords.
+    pub ai: bool,
+    pub ai_key: String,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: PRESETS[0].id.into(), colors: BTreeMap::new(), text_size: 100, sidebar_width: 0.0, restore_tabs: true, booted: String::new() }
+        Self { theme: PRESETS[0].id.into(), colors: BTreeMap::new(), text_size: 100, sidebar_width: 0.0, restore_tabs: true, booted: String::new(), ai: false, ai_key: String::new() }
     }
 }
 
@@ -303,6 +306,7 @@ pub const KEYS: [(&str, &[(&str, &str)]); 4] = [
             ("Ctrl+S", "Save (preview the SQL, then Enter to run)"),
             ("Ctrl+P", "Go to a table, view, routine, collection or key"),
             ("Ctrl+F", "Go to a column of the grid on screen"),
+            ("Ctrl+\\", "Split view: the tab and its neighbour side by side"),
             ("Ctrl+B", "Hide or show the sidebar"),
             ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo grid changes"),
             ("Ctrl+Shift+/", "Keyboard shortcuts"),
@@ -524,6 +528,36 @@ pub fn PrefsDialog(open: Signal<bool>) -> Element {
                             onchange: move |e| state.update(|d| d.prefs.restore_tabs = e.checked()),
                         }
                         "Reopen the tabs from last time"
+                    }
+                }
+                div { class: "prefs-row",
+                    span { class: "section-label", "AI assistant" }
+                    label { class: "check",
+                        input {
+                            r#type: "checkbox",
+                            checked: prefs.ai,
+                            onchange: move |e| state.update(|d| d.prefs.ai = e.checked()),
+                        }
+                        "Ask Claude for SQL, and to explain errors and plans, in query tabs"
+                    }
+                    p { class: "muted small",
+                        "Sends the database's table and column names (never rows), your question, and the SQL with its error or plan to Anthropic. Off until you turn it on."
+                    }
+                    if prefs.ai {
+                        label { class: "field",
+                            span { "Anthropic API key" }
+                            input {
+                                r#type: "password",
+                                autocomplete: "off",
+                                spellcheck: false,
+                                placeholder: "sk-ant-…  (empty: uses ANTHROPIC_API_KEY)",
+                                value: "{prefs.ai_key}",
+                                onchange: move |e| {
+                                    let key = e.value().trim().to_string();
+                                    state.update(|d| d.prefs.ai_key = key);
+                                },
+                            }
+                        }
                     }
                 }
             }

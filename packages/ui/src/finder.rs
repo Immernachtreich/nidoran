@@ -184,6 +184,15 @@ enum Target {
     Key(String),
 }
 
+impl Target {
+    fn name(&self) -> &str {
+        match self {
+            Target::Sql(o) => &o.name,
+            Target::Collection(n) | Target::Key(n) => n,
+        }
+    }
+}
+
 fn singular(kind: ObjectKind) -> &'static str {
     match kind {
         ObjectKind::Table => "table",
@@ -256,20 +265,47 @@ pub fn TableFinder() -> Element {
         }
     });
 
-    let targets: Vec<Target> = match &*found.read() {
+    let mut targets: Vec<Target> = match &*found.read() {
         Some(Ok(list)) => list.clone(),
         _ => Vec::new(),
     };
+    // Pinned objects first, then the recently opened ones (newest first), then the rest.
+    let rank: Vec<(usize, &'static str)> = {
+        let data = state.data.read();
+        let here = |c: u64, d: &str| target.as_ref().is_some_and(|(tc, td)| *tc == c && td == d);
+        let pins: Vec<&str> = data.pins.iter().filter(|p| here(p.conn, &p.database)).map(|p| p.name.as_str()).collect();
+        let recent: Vec<&str> =
+            data.recent.iter().filter(|r| here(r.conn, &r.table.database)).map(|r| r.table.display.as_str()).collect();
+        targets
+            .iter()
+            .map(|t| {
+                let name = t.name();
+                if let Some(i) = pins.iter().position(|p| *p == name) {
+                    (i, "pinned")
+                } else if let Some(i) = recent.iter().position(|r| *r == name) {
+                    (pins.len() + i, "recent")
+                } else {
+                    (usize::MAX, "")
+                }
+            })
+            .collect()
+    };
+    let mut order: Vec<usize> = (0..targets.len()).collect();
+    order.sort_by_key(|&i| rank[i].0);
+    let marks: Vec<&str> = order.iter().map(|&i| rank[i].1).collect();
+    targets = order.into_iter().map(|i| targets[i].clone()).collect();
     let items: Vec<PickItem> = targets
         .iter()
-        .map(|t| match t {
-            Target::Sql(o) => PickItem {
-                label: o.name.clone(),
-                hint: if o.detail.is_empty() { singular(o.kind).to_string() } else { format!("{} · {}", singular(o.kind), o.detail) },
-                unavailable: None,
-            },
-            Target::Collection(name) => PickItem { label: name.clone(), hint: "collection".into(), unavailable: None },
-            Target::Key(name) => PickItem { label: name.clone(), hint: "key".into(), unavailable: None },
+        .zip(marks)
+        .map(|(t, mark)| {
+            let hint = match t {
+                Target::Sql(o) if o.detail.is_empty() => singular(o.kind).to_string(),
+                Target::Sql(o) => format!("{} · {}", singular(o.kind), o.detail),
+                Target::Collection(_) => "collection".into(),
+                Target::Key(_) => "key".into(),
+            };
+            let hint = if mark.is_empty() { hint } else { format!("{mark} · {hint}") };
+            PickItem { label: t.name().to_string(), hint, unavailable: None }
         })
         .collect();
     let error = match &*found.read() {

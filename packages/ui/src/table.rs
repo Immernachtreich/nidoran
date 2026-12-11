@@ -11,7 +11,7 @@ use dioxus::{html::input_data::MouseButton, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
         LdActivity, LdCalendarDays, LdLayoutList, LdDiff, LdHeartPulse, LdTextSearch,
-        LdBraces, LdGitCompareArrows, LdGroup, LdSigma, LdArrowDown, LdArrowUp, LdArrowUpRight, LdChevronDown, LdChevronLeft, LdChevronRight, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
+        LdBraces, LdGitCompareArrows, LdGroup, LdSigma, LdBarChart3, LdPanelRightOpen, LdColumns2, LdFlaskConical, LdNotebookPen, LdArrowDown, LdArrowUp, LdArrowUpRight, LdChevronDown, LdChevronLeft, LdChevronRight, LdCircleAlert, LdCircleHelp, LdCopy, LdColumns3, LdEye, LdEyeOff, LdFilterX, LdLoaderCircle,
         LdPanelLeftClose, LdPanelLeftOpen, LdUpload, LdPlus, LdRedo2, LdUndo2, LdRefreshCw, LdSave, LdSquareTerminal, LdTable, LdTableProperties, LdX, LdHistory, LdTrash2,
     },
     Icon,
@@ -75,6 +75,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
     // Set while undo/redo/save writes the state, so that write isn't recorded as a new step.
     let mut replaying = use_signal(|| false);
     let mut exporting = use_signal(|| false);
+    let mut to_scratch = use_signal(|| false);
     // The cell open in the value viewer.
     let mut viewing = use_signal(|| None::<CellView>);
     // Saves made in this tab, newest first, and the one whose undo is being confirmed
@@ -83,6 +84,9 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
     let mut undoing = use_signal(|| None::<(usize, bool, Option<String>)>);
     // The row whose referencing rows are listed: its title and (column, value) pairs.
     let mut refs_for = use_signal(|| None::<(String, Vec<(String, Option<String>)>)>);
+    // Row details side panel (details.rs): whether it's open, and the row it shows.
+    let mut details = use_signal(|| false);
+    let mut detail_row = use_signal(|| None::<usize>);
     // Grouping: with columns to group by or aggregates, the top of the tab lists the groups
     // and the row grid below shows the rows of the selected group, by its key values (one per
     // grouped column). `split` is the row grid's share of the height, set by dragging the
@@ -127,9 +131,18 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
         foreign_keys.set(s.foreign_keys);
         Some(s.primary_key).filter(|pk| !pk.is_empty())
     });
+    // Watch mode: cells (row index, column) whose value changed in the last refresh of the
+    // same view, flashed for a moment, and how many rows that was. `view` is what the last
+    // load showed (filters and sort), so a new filter or sort isn't taken for changes.
+    // Column profile being shown: the column and, once counted, the profile.
+    let mut profiling = use_signal(|| None::<(String, Option<Result<crate::profile::Profile, String>>)>);
+    let changed = use_signal(HashSet::<(usize, usize)>::new);
+    let changed_rows = use_signal(|| None::<usize>);
+    let view = use_signal(String::new);
     let load = move |append: bool| {
         let (mut columns, mut rows, mut has_more, mut error, mut loading, mut request, mut editing) =
             (columns, rows, has_more, error, loading, request, editing);
+        let (mut changed, mut changed_rows, mut view) = (changed, changed_rows, view);
         // Row indices change on reload; pending edits are keyed by primary key and survive it.
         if !append {
             editing.set(None);
@@ -156,6 +169,24 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
             match result {
                 Ok(page) => {
                     error.set(None);
+                    let this_view = format!("{filters:?}{sort:?}");
+                    if !append {
+                        let same_view = *view.peek() == this_view && *columns.peek() == page.columns && !rows.peek().is_empty();
+                        let diff = if same_view { diff_rows(&rows.peek(), &page.rows, &page.columns, &tiebreak) } else { HashSet::new() };
+                        let count = diff.iter().map(|(r, _)| *r).collect::<HashSet<_>>().len();
+                        changed.set(diff);
+                        changed_rows.set(same_view.then_some(count));
+                        if same_view && count > 0 {
+                            spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(2500)).await;
+                                // Unless a newer load has replaced it.
+                                if *request.peek() == id {
+                                    changed.set(HashSet::new());
+                                }
+                            });
+                        }
+                    }
+                    view.set(this_view);
                     columns.set(page.columns);
                     if append {
                         rows.write().extend(page.rows);
@@ -735,6 +766,12 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                     filter_text.write().clear();
                     apply();
                 }
+                // The cell cursor moved to another row (reported while the details are open).
+                "row" => {
+                    if let Some(&i) = m.rows.first() {
+                        detail_row.set(Some(i));
+                    }
+                }
                 // Rows elsewhere whose foreign keys point at this row.
                 "refs" => {
                     let Some(&i) = m.rows.first() else { continue };
@@ -857,9 +894,10 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
         let value = edit.map_or_else(|| loaded.clone(), |e| e.new.clone());
         let can_edit = key.is_some_and(|k| !doomed.contains(k)) && editable(&column.data_type, loaded.as_deref());
         let class = format!(
-            "{}{}",
+            "{}{}{}",
             cell_class(ci, value.is_none()),
-            if edit.is_some() { " edited-cell" } else { "" }
+            if edit.is_some() { " edited-cell" } else { "" },
+            if changed.read().contains(&(i, ci)) { " cell-changed" } else { "" }
         );
         if editing() == Some((i, ci)) && can_edit {
             let (key, loaded, name) = (key.cloned().unwrap_or_default(), loaded.clone(), column.name.clone());
@@ -1056,6 +1094,14 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                 }
                 button {
                     class: "btn",
+                    title: "Copy the rows (with the filters) to the scratch database, to join them with rows from other connections",
+                    disabled: columns.read().is_empty(),
+                    onclick: move |_| to_scratch.set(true),
+                    Icon { icon: LdFlaskConical }
+                    "To scratch"
+                }
+                button {
+                    class: "btn",
                     title: "Add a new row (saved only when you save)",
                     hidden: conn_read_only,
                     disabled: columns.read().is_empty(),
@@ -1107,6 +1153,13 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                     }
                 }
                 button {
+                    class: if details() { "btn on" } else { "btn" },
+                    title: "Show the current row's fields and the rows that refer to it",
+                    onclick: move |_| details.toggle(),
+                    Icon { icon: LdPanelRightOpen }
+                    "Details"
+                }
+                button {
                     class: "btn",
                     title: "Open a SQL query on this table",
                     onclick: move |_| {
@@ -1131,6 +1184,14 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                             "Refresh · {secs}s"
                         } else {
                             "Refresh"
+                        }
+                        // What the last refresh changed (watch mode).
+                        if let Some(n) = changed_rows().filter(|n| *n > 0) {
+                            span {
+                                class: "change-count",
+                                title: "Rows that changed in the last refresh",
+                                "{n}"
+                            }
                         }
                     }
                     button {
@@ -1356,6 +1417,28 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                                 on_apply: move |_| apply(),
                                 on_focus: focus_column,
                             }
+                            // After the grid on screen (CSS order), but here so it isn't
+                            // remounted with the grid.
+                            if details() {
+                                {
+                                    let row_count = rows.read().len();
+                                    let at = detail_row().filter(|&i| i < row_count);
+                                    let values = at.map(|i| {
+                                        columns.read().iter().map(|c| c.name.clone()).zip(rows.read()[i].iter().cloned()).collect::<Vec<_>>()
+                                    });
+                                    let label = at.map(|i| format!("row {}", i + 1)).unwrap_or_default();
+                                    rsx! {
+                                        crate::details::RowDetails {
+                                            conn,
+                                            table: source(),
+                                            columns: columns(),
+                                            values,
+                                            label,
+                                            on_close: move |_| details.set(false),
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(fi) = form_row {
                                 div { class: "grid-wrap form-wrap",
                                     div { class: "form-nav",
@@ -1428,6 +1511,7 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                                     id: "grid-{grid_id}",
                                     "data-grid": "{grid_id}",
                                     "data-kind": "table",
+                                    "data-track-row": if details() { "true" },
                                     "data-editable": "{pk_index.is_some()}",
                                     "data-dirty": "{change_count > 0}",
                                     "data-filtered": "{active_filters > 0}",
@@ -1499,6 +1583,25 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                                                                     load(false);
                                                                 },
                                                                 on_close: move |_| menu.set(None),
+                                                                on_profile: {
+                                                                    let (name, numeric) = (c.name.clone(), engine.is_some_and(|e| is_numeric(e, &c.data_type)));
+                                                                    move |_| {
+                                                                        let name = name.clone();
+                                                                        profiling.set(Some((name.clone(), None)));
+                                                                        let Some(pool) = state.sessions.peek().get(&conn).and_then(|s| s.sql()) else { return };
+                                                                        // The rows on view: the tab's filters and the selected group.
+                                                                        let mut filters: Vec<Filter> =
+                                                                            applied.peek().iter().filter_map(|(col, input)| parse_filter(col, input)).collect();
+                                                                        filters.extend(group_filters());
+                                                                        let table = source.peek().clone();
+                                                                        spawn(async move {
+                                                                            let p = crate::profile::for_table(&pool, &table, &filters, &name, numeric).await;
+                                                                            if profiling.peek().as_ref().is_some_and(|(n, r)| *n == name && r.is_none()) {
+                                                                                profiling.set(Some((name, Some(p))));
+                                                                            }
+                                                                        });
+                                                                    }
+                                                                },
                                                                 grouped: Some(group.read().contains(&c.name)),
                                                                 aggs: aggs.read()
                                                                     .iter()
@@ -1629,6 +1732,9 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
             if let Some(view) = viewing() {
                 CellViewer { view, on_close: move |_| viewing.set(None) }
             }
+            if let Some((column, profile)) = profiling() {
+                crate::profile::ProfileDialog { column, profile, on_close: move |_| profiling.set(None) }
+            }
             if let Some((i, running, error)) = undoing() {
                 if let Some(change) = saves.read().get(i).cloned() {
                     UndoSaveDialog {
@@ -1647,6 +1753,18 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                     values,
                     title,
                     on_close: move |_| refs_for.set(None),
+                }
+            }
+            if to_scratch() {
+                crate::scratch::SendToScratch {
+                    name: source.read().name.clone(),
+                    source: crate::scratch::Source::Table {
+                        conn,
+                        table: source(),
+                        filters: applied.read().iter().filter_map(|(c, v)| parse_filter(c, v)).chain(group_filters()).collect::<Vec<_>>(),
+                        sort: sort(),
+                    },
+                    on_close: move |_| to_scratch.set(false),
                 }
             }
             if exporting() {
@@ -1705,6 +1823,9 @@ pub(crate) fn ColumnMenu(
     on_group: Option<EventHandler<()>>,
     #[props(default)]
     on_agg: Option<EventHandler<Agg>>,
+    /// "Profile column" (profile.rs).
+    #[props(default)]
+    on_profile: Option<EventHandler<()>>,
 ) -> Element {
     let by = |descending: bool| Some(Sort { column: column.clone(), descending });
     let (asc, desc) = (by(false), by(true));
@@ -1756,6 +1877,18 @@ pub(crate) fn ColumnMenu(
                 }
             }
             div { class: "menu-sep" }
+            if let Some(on_profile) = on_profile {
+                button {
+                    class: "menu-item",
+                    title: "Empty values, distinct values, most common, min / max and distribution",
+                    onclick: move |_| {
+                        on_close.call(());
+                        on_profile.call(());
+                    },
+                    Icon { icon: LdBarChart3 }
+                    "Profile column"
+                }
+            }
             button {
                 class: "menu-item",
                 onclick: move |_| {
@@ -1809,6 +1942,30 @@ pub(crate) struct GridAction {
 /// Receives the actions of the grid marked `data-grid="{grid_id}"`.
 pub(crate) fn grid_channel(grid_id: u64) -> document::Eval {
     document::eval(&format!("(window.__nidoranGrids ??= {{}})[{grid_id}] = (m) => dioxus.send(m);"))
+}
+
+/// Cells of `new` that differ from `old` (same columns), as (row index in `new`, column).
+/// Rows are matched by the key columns `key` when given and found, else by position; a
+/// row with no match counts as changed in every column.
+fn diff_rows(old: &[Vec<Option<String>>], new: &[Vec<Option<String>>], columns: &[Column], key: &[String]) -> HashSet<(usize, usize)> {
+    let idx: Option<Vec<usize>> =
+        (!key.is_empty()).then(|| key.iter().map(|k| columns.iter().position(|c| &c.name == k)).collect()).flatten();
+    type Row = Vec<Option<String>>;
+    let mut out = HashSet::new();
+    let by_key: Option<HashMap<Row, &Row>> =
+        idx.as_ref().map(|idx| old.iter().map(|r| (idx.iter().map(|&i| r.get(i).cloned().flatten()).collect(), r)).collect());
+    for (n, row) in new.iter().enumerate() {
+        let before = match (&idx, &by_key) {
+            (Some(idx), Some(map)) => map.get(&idx.iter().map(|&i| row.get(i).cloned().flatten()).collect::<Vec<_>>()).copied(),
+            _ => old.get(n),
+        };
+        for ci in 0..row.len() {
+            if before.is_none_or(|b| b.get(ci) != row.get(ci)) {
+                out.insert((n, ci));
+            }
+        }
+    }
+    out
 }
 
 /// A fingerprint of what a grid shows, for its tbody's `data-gen` (see `GRID_NAV`).
@@ -2850,6 +3007,30 @@ if (!window.__nidoranGridCopy) {
 }
 "#;
 
+/// Under the tab bar while the open tab is on a production (confirm) or read-only
+/// connection, so nobody edits the wrong server by accident.
+#[component]
+pub fn SafetyBanner() -> Element {
+    let state = use_context::<AppState>();
+    let active = *state.active_tab.read();
+    let Some(tab) = state.tabs.read().iter().find(|t| Some(t.id) == active).cloned() else { return rsx! {} };
+    let sessions = state.sessions.read();
+    let safety = safety_of(&sessions, tab.conn);
+    let name = connection_name(&sessions, tab.conn);
+    let (class, label, note) = match safety {
+        Safety::Confirm => ("safety-banner prod", "PRODUCTION", "every change asks first"),
+        Safety::ReadOnly => ("safety-banner readonly", "READ-ONLY", "changes are refused"),
+        Safety::Off => return rsx! {},
+    };
+    rsx! {
+        div { class, role: "status",
+            strong { "{label}" }
+            span { "{name} / {tab.table.database}" }
+            span { class: "muted", "· {note}" }
+        }
+    }
+}
+
 /// One tab per open table; middle-click or ✕ closes.
 #[component]
 pub fn TabBar() -> Element {
@@ -2872,6 +3053,9 @@ pub fn TabBar() -> Element {
                         key: "{tab.id}",
                         class: if active_tab() == Some(tab.id) { "tab active" } else { "tab" },
                         class: "safety-{safety_of(&sessions, tab.conn).key()}",
+                        // A strip in the connection's colour, so tabs of one server read as a group.
+                        class: if state.data.read().color_of(tab.conn).is_some() { "has-color" },
+                        style: if let Some(c) = state.data.read().color_of(tab.conn) { format!("--conn: {c}") } else { String::new() },
                         role: "tab",
                         title: "{connection_name(&sessions, tab.conn)} / {tab.table.database} / {tab.table.display}",
                         onclick: move |_| active_tab.set(Some(tab.id)),
@@ -2925,6 +3109,14 @@ pub fn TabBar() -> Element {
                             Icon { icon: LdX }
                         }
                     }
+                }
+            }
+            if state.tabs.read().len() > 1 {
+                button {
+                    class: if (state.split)().is_some() { "icon-btn tab-split on" } else { "icon-btn tab-split" },
+                    title: "Split view: show two tabs side by side (Ctrl+\\)",
+                    onclick: move |_| state.toggle_split(),
+                    Icon { icon: LdColumns2 }
                 }
             }
             button {
@@ -3016,6 +3208,20 @@ fn connection_name(sessions: &HashMap<u64, Session>, conn: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diffs_refreshed_rows_by_key_or_position() {
+        let col = |n: &str| Column { name: n.into(), data_type: "text".into() };
+        let cols = [col("id"), col("name")];
+        let r = |id: &str, name: &str| vec![Some(id.to_string()), Some(name.to_string())];
+        let old = vec![r("1", "a"), r("2", "b")];
+        // Row 2 moved to the top and changed; row 3 is new; row 1 is the same.
+        let new = vec![r("2", "B"), r("1", "a"), r("3", "c")];
+        let by_key = diff_rows(&old, &new, &cols, &["id".into()]);
+        assert_eq!(by_key, HashSet::from([(0, 1), (2, 0), (2, 1)]));
+        // Without a key, by position: rows 0 and 1 both differ, and 2 is new.
+        assert_eq!(diff_rows(&old, &new, &cols, &[]).len(), 6);
+    }
 
     #[test]
     fn reads_a_groups_key_values() {
@@ -3179,6 +3385,9 @@ pub(crate) fn tool_icon(tool: Tool) -> Element {
         },
         Tool::MongoQuery => rsx! {
             Icon { icon: LdLeaf }
+        },
+        Tool::Notebook => rsx! {
+            Icon { icon: LdNotebookPen }
         },
     }
 }

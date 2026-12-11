@@ -20,6 +20,10 @@ enum Action {
     PreviousTab,
     Save,
     SearchTables,
+    NewNotebook,
+    OpenNotebook(u64),
+    Scratch,
+    ToggleSplit,
     ToggleSidebar,
     ToggleColumns,
     Preferences,
@@ -93,6 +97,7 @@ fn commands(state: AppState) -> Vec<Command> {
         Command::new("Previous tab", "", Action::PreviousTab).unless(tabs.len() < 2, "Fewer than two tabs"),
         Command::new("Save", "Ctrl+S", Action::Save).unless(!tab_open, "No tab open"),
         Command::new("Go to table…", "Ctrl+P", Action::SearchTables).unless(state.current_db().is_none(), "Pick a database first"),
+        Command::new("Toggle split view", "Ctrl+\\", Action::ToggleSplit).unless(tabs.len() < 2, "Fewer than two tabs"),
         Command::new("Toggle sidebar", "Ctrl+B", Action::ToggleSidebar),
         Command::new("Toggle columns panel", "Ctrl+L", Action::ToggleColumns),
         Command::new("Preferences", "", Action::Preferences),
@@ -100,6 +105,10 @@ fn commands(state: AppState) -> Vec<Command> {
         Command::new("Import connections", "Nidoran or DbGate", Action::ImportConnections),
         Command::new("Export config", "", Action::ExportConfig),
         Command::new("Query log", "", Action::QueryLog),
+        Command::new("Open scratch database", "local SQLite for joins", Action::Scratch),
+        Command::new("New notebook", db_hint, Action::NewNotebook)
+            .unless(query_db.is_none(), "Pick a database first")
+            .unless(not_sql, "Not for Redis or MongoDB"),
         Command::new("Search query history", "Runs from the SQL editor", Action::History),
     ];
     for tool in [Tool::Activity, Tool::Search, Tool::DataCompare, Tool::Health] {
@@ -116,6 +125,10 @@ fn commands(state: AppState) -> Vec<Command> {
             &format!("{conn} / {}", tab.table.database),
             Action::GoToTab(tab.id),
         ));
+    }
+    for nb in &state.data.read().notebooks {
+        let conn = state.data.read().connections.iter().find(|c| c.id == nb.conn).map(|c| c.display_name()).unwrap_or_default();
+        list.push(Command::new(&format!("Notebook: {}", nb.title), &format!("{conn} / {}", nb.database), Action::OpenNotebook(nb.id)));
     }
     for c in state.data.read().connections.iter().filter(|c| !sessions.contains_key(&c.id)) {
         list.push(Command::new(&format!("Connect: {}", c.display_name()), c.engine.label(), Action::Connect(c.id)));
@@ -145,12 +158,20 @@ fn run(state: AppState, action: Action) {
         }
         // The picker opens as the palette closes (see `choose`).
         Action::SearchTables => open(state.table_finder),
+        Action::ToggleSplit => state.toggle_split(),
         Action::ToggleSidebar => sidebar_hidden.toggle(),
         Action::ToggleColumns => columns_panel_open.toggle(),
         Action::Preferences => open(state.prefs_open),
         Action::ImportConnections => open(state.import_open),
         Action::ExportConfig => open(state.export_open),
         Action::QueryLog => open(state.log_open),
+        Action::NewNotebook => {
+            if let Some((conn, db)) = state.selected_db.peek().clone() {
+                state.new_notebook(conn, db);
+            }
+        }
+        Action::OpenNotebook(id) => state.open_notebook(id),
+        Action::Scratch => state.open_scratch("-- Tables copied with \"To scratch\" (from grids and results)\nSELECT name FROM sqlite_master WHERE type = 'table';\n".into()),
         Action::History => open(state.history_open),
         Action::OpenTool(tool) => {
             if let Some((conn, db)) = state.selected_db.peek().clone() {

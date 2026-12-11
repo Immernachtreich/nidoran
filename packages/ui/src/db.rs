@@ -2481,7 +2481,7 @@ macro_rules! apply_statements {
 }
 
 impl Pool {
-    fn engine(&self) -> Engine {
+    pub fn engine(&self) -> Engine {
         match self {
             Self::Postgres(_) => Engine::Postgres,
             Self::MySql(_) => Engine::MySql,

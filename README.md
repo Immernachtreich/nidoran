@@ -146,6 +146,7 @@ It is a database tool in the spirit of DbGate, written in Rust. It starts quickl
 | `Ctrl+W` | Close tab |
 | `Ctrl+Shift+W` | Close all tabs |
 | `Ctrl+Shift+T` | Reopen the last closed tab |
+| `Ctrl+\` | Split view: the tab and its neighbour side by side |
 | `Ctrl+Enter` | Run the statement under the cursor |
 | `Ctrl+Shift+Enter` | Run everything |
 | `Ctrl+/` | Toggle comment |

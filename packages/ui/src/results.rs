@@ -10,7 +10,7 @@ use std::{
 use dioxus::prelude::*;
 use dioxus_free_icons::{
     icons::ld_icons::{
-        LdCalendarDays,LdArrowDown, LdArrowUp, LdChevronDown, LdBarChart3, LdColumns3, LdFilterX},
+        LdCalendarDays,LdArrowDown, LdArrowUp, LdChevronDown, LdBarChart3, LdColumns3, LdFlaskConical, LdFilterX},
     Icon,
 };
 
@@ -42,6 +42,10 @@ pub fn ResultGrid(
     let state = use_context::<AppState>();
     let mut sort = use_signal(|| None::<Sort>);
     let mut menu = use_signal(|| None::<usize>);
+    // Column profile, worked out from the rows that pass the filters.
+    let profiling = use_signal(|| None::<(String, crate::profile::Profile)>);
+    // "To scratch" dialog (scratch.rs).
+    let mut to_scratch = use_signal(|| false);
     // Column whose date picker is open.
     let mut date_pick = use_signal(|| None::<usize>);
     let hidden = use_signal(HashSet::<String>::new);
@@ -172,16 +176,37 @@ pub fn ResultGrid(
     let shown_rows = if active_filters > 0 { format!(" · {} shown", order.len()) } else { String::new() };
 
     let mut viewing = viewing;
+    let mut profiling = profiling;
     let chart_rows: Vec<Vec<Option<String>>> =
         if chart_open() { order.iter().map(|&r| out.rows[r].clone()).collect() } else { Vec::new() };
     rsx! {
         if let Some(view) = viewing() {
             CellViewer { view, on_close: move |_| viewing.set(None) }
         }
+        if to_scratch() {
+            crate::scratch::SendToScratch {
+                name: "result",
+                source: crate::scratch::Source::Rows {
+                    names: columns.iter().map(|c| c.name.clone()).collect(),
+                    rows: order.iter().map(|&r| out.rows[r].clone()).collect(),
+                },
+                on_close: move |_| to_scratch.set(false),
+            }
+        }
+        if let Some((column, p)) = profiling() {
+            crate::profile::ProfileDialog { column, profile: Some(Ok(p)), on_close: move |_| profiling.set(None) }
+        }
         div { class: "result-bar muted num",
             span { "{summary}{shown_rows}" }
             span { class: "spacer" }
             crate::table::CardsToggle {}
+            button {
+                class: "icon-btn",
+                title: "Copy these rows to the scratch database, to join them with rows from other connections",
+                disabled: out.columns.is_empty(),
+                onclick: move |_| to_scratch.set(true),
+                Icon { icon: LdFlaskConical }
+            }
             button {
                 class: if chart_open() { "icon-btn on" } else { "icon-btn" },
                 title: if chart_open() { "Hide chart" } else { "Chart these rows" },
@@ -286,6 +311,11 @@ pub fn ResultGrid(
                                                     menu.set(None);
                                                 },
                                                 on_close: move |_| menu.set(None),
+                                                on_profile: {
+                                                    let (name, numeric, shown_rows): (String, bool, Vec<Vec<Option<String>>>) =
+                                                        (c.name.clone(), numeric[ci], order.iter().map(|&r| out.rows[r].clone()).collect());
+                                                    move |_| profiling.set(Some((name.clone(), crate::profile::for_rows(&shown_rows, ci, numeric))))
+                                                },
                                             }
                                         }
                                         FilterInput {
@@ -394,7 +424,7 @@ fn js_string(name: &str) -> String {
 }
 
 /// Whether every non-NULL value of column `ci` is a number (and there is one).
-fn is_numeric_column(rows: &[Vec<Option<String>>], ci: usize) -> bool {
+pub(crate) fn is_numeric_column(rows: &[Vec<Option<String>>], ci: usize) -> bool {
     let mut any = false;
     for v in rows.iter().filter_map(|r| r.get(ci)?.as_deref()) {
         if v.trim().parse::<f64>().is_err() {

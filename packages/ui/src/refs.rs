@@ -30,10 +30,41 @@ pub fn filters(r: &Reference, values: &[(String, Option<String>)]) -> Option<Vec
 
 /// One referencing key and how many rows use it.
 #[derive(Clone, PartialEq)]
-struct Found {
-    reference: Reference,
-    filter: Option<Vec<(String, String)>>,
-    count: Result<String, String>,
+pub(crate) struct Found {
+    pub reference: Reference,
+    pub filter: Option<Vec<(String, String)>>,
+    pub count: Result<String, String>,
+}
+
+/// The foreign keys pointing at `table`, each with how many rows use it for the row with
+/// `values` (column name → value).
+pub(crate) async fn find(state: AppState, conn: u64, table: TableRef, values: Vec<(String, Option<String>)>) -> Result<Vec<Found>, String> {
+    let pool = state.sessions.peek().get(&conn).and_then(|s| s.sql()).ok_or("Not connected")?;
+    let refs = pool.referencing(&table).await?;
+    let counts = refs.into_iter().map(|reference| {
+        let pool = pool.clone();
+        let filter = filters(&reference, &values);
+        async move {
+            let count = match &filter {
+                None => Ok("0".to_string()),
+                Some(f) => {
+                    let exact: Vec<Filter> = f
+                        .iter()
+                        .map(|(c, input)| Filter {
+                            column: c.clone(),
+                            op: FilterOp::Eq,
+                            values: vec![input.trim_start_matches('=').to_string()],
+                        })
+                        .collect();
+                    pool.aggregate(&reference.table, &exact, &[], &[])
+                        .await
+                        .map(|o| o.rows.first().and_then(|r| r.first().cloned().flatten()).unwrap_or_default())
+                }
+            };
+            Found { reference, filter, count }
+        }
+    });
+    Ok(futures_util::future::join_all(counts).await)
 }
 
 /// The "Referenced by" dialog for the row of `table` with `values`; `title` names the row.
@@ -42,34 +73,7 @@ pub fn ReferencedBy(conn: u64, table: TableRef, values: Vec<(String, Option<Stri
     let state = use_context::<AppState>();
     let found = use_resource(move || {
         let (table, values) = (table.clone(), values.clone());
-        async move {
-            let pool = state.sessions.peek().get(&conn).and_then(|s| s.sql()).ok_or("Not connected")?;
-            let refs = pool.referencing(&table).await?;
-            let counts = refs.into_iter().map(|reference| {
-                let pool = pool.clone();
-                let filter = filters(&reference, &values);
-                async move {
-                    let count = match &filter {
-                        None => Ok("0".to_string()),
-                        Some(f) => {
-                            let exact: Vec<Filter> = f
-                                .iter()
-                                .map(|(c, input)| Filter {
-                                    column: c.clone(),
-                                    op: FilterOp::Eq,
-                                    values: vec![input.trim_start_matches('=').to_string()],
-                                })
-                                .collect();
-                            pool.aggregate(&reference.table, &exact, &[], &[])
-                                .await
-                                .map(|o| o.rows.first().and_then(|r| r.first().cloned().flatten()).unwrap_or_default())
-                        }
-                    };
-                    Found { reference, filter, count }
-                }
-            });
-            Ok::<_, String>(futures_util::future::join_all(counts).await)
-        }
+        async move { find(state, conn, table, values).await }
     });
 
     rsx! {
@@ -115,48 +119,57 @@ pub fn ReferencedBy(conn: u64, table: TableRef, values: Vec<(String, Option<Stri
                     p { class: "empty", "No foreign keys point at this table" }
                 },
                 Some(Ok(list)) => rsx! {
-                    div { class: "refs-list",
-                        for (i, f) in list.iter().cloned().enumerate() {
-                            {
-                                let none = matches!(f.count.as_deref(), Ok("0"));
-                                let open = f.filter.clone().filter(|_| !none);
-                                let target = f.reference.table.clone();
-                                let keys = f.reference.columns.join(", ");
-                                rsx! {
-                                    button {
-                                        key: "{i}",
-                                        class: "refs-item",
-                                        disabled: open.is_none(),
-                                        title: if open.is_some() { "Open {target.display} filtered to these rows" } else { "No rows refer to this one" },
-                                        onclick: move |_| {
-                                            if let Some(filter) = open.clone() {
-                                                state.open_filtered(conn, target.clone(), filter);
-                                                on_close.call(());
-                                            }
-                                        },
-                                        span { class: "refs-table", "{f.reference.table.display}" }
-                                        span { class: "muted", "({keys})" }
-                                        span { class: "spacer" }
-                                        match &f.count {
-                                            Ok(n) => rsx! {
-                                                span { class: "muted num",
-                                                    "{n} row"
-                                                    if n != "1" {
-                                                        "s"
-                                                    }
-                                                }
-                                            },
-                                            Err(e) => rsx! {
-                                                span { class: "history-err", title: "{e}", "failed" }
-                                            },
-                                        }
-                                        Icon { icon: LdArrowUpRight }
-                                    }
+                    RefsList { conn, list: list.clone(), on_open: move |_| on_close.call(()) }
+                },
+            }
+        }
+    }
+}
+
+/// The referencing keys with their counts; a click opens that table filtered (then `on_open`).
+#[component]
+pub(crate) fn RefsList(conn: u64, list: Vec<Found>, on_open: EventHandler<()>) -> Element {
+    let state = use_context::<AppState>();
+    rsx! {
+        div { class: "refs-list",
+            for (i, f) in list.iter().cloned().enumerate() {
+                {
+                    let none = matches!(f.count.as_deref(), Ok("0"));
+                    let open = f.filter.clone().filter(|_| !none);
+                    let target = f.reference.table.clone();
+                    let keys = f.reference.columns.join(", ");
+                    rsx! {
+                        button {
+                            key: "{i}",
+                            class: "refs-item",
+                            disabled: open.is_none(),
+                            title: if open.is_some() { "Open {target.display} filtered to these rows" } else { "No rows refer to this one" },
+                            onclick: move |_| {
+                                if let Some(filter) = open.clone() {
+                                    state.open_filtered(conn, target.clone(), filter);
+                                    on_open.call(());
                                 }
+                            },
+                            span { class: "refs-table", "{f.reference.table.display}" }
+                            span { class: "muted", "({keys})" }
+                            span { class: "spacer" }
+                            match &f.count {
+                                Ok(n) => rsx! {
+                                    span { class: "muted num",
+                                        "{n} row"
+                                        if n != "1" {
+                                            "s"
+                                        }
+                                    }
+                                },
+                                Err(e) => rsx! {
+                                    span { class: "history-err", title: "{e}", "failed" }
+                                },
                             }
+                            Icon { icon: LdArrowUpRight }
                         }
                     }
-                },
+                }
             }
         }
     }

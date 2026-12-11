@@ -66,7 +66,7 @@ fn matches(h: &HistoryEntry, query: &str) -> bool {
     query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
 }
 
-fn when(at: u64) -> String {
+pub(crate) fn when(at: u64) -> String {
     let secs = now().saturating_sub(at);
     match secs {
         0..60 => "just now".into(),

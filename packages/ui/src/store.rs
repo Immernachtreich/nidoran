@@ -47,6 +47,11 @@ pub struct Data {
     /// reopened at startup when [`crate::prefs::Prefs::restore_tabs`] is on.
     pub open_tabs: Vec<ClosedTab>,
     pub active_open: Option<usize>,
+    /// Tables, views, collections and keys opened lately, newest first, at most
+    /// [`RECENT_LIMIT`]: listed first by Ctrl+P and on the welcome page.
+    pub recent: Vec<Recent>,
+    /// Query notebooks: notes and SQL cells, per connection and database.
+    pub notebooks: Vec<Notebook>,
     /// The highest project/connection id ever given out, so a deleted connection's id
     /// (still named by remembered tabs elsewhere) is never reused.
     pub last_id: u64,
@@ -117,6 +122,8 @@ pub enum Tool {
     MongoCollection,
     /// Find / aggregate / command on MongoDB database `table.database`.
     MongoQuery,
+    /// A query notebook: `table.name` is its id, `table.display` its title.
+    Notebook,
 }
 
 impl Tool {
@@ -130,12 +137,13 @@ impl Tool {
             Tool::RedisConsole => "Redis console",
             Tool::MongoCollection => "Collection",
             Tool::MongoQuery => "MongoDB query",
+            Tool::Notebook => "Notebook",
         }
     }
 
     /// Tabs about one key or collection (named by `table.name`), one tab each.
     pub fn is_object(self) -> bool {
-        matches!(self, Tool::RedisKey | Tool::MongoCollection)
+        matches!(self, Tool::RedisKey | Tool::MongoCollection | Tool::Notebook)
     }
 }
 
@@ -153,6 +161,45 @@ pub struct ClosedTab {
     /// Table tabs opened filtered (e.g. from a foreign key).
     #[serde(default)]
     pub filter: Vec<(String, String)>,
+}
+
+/// A query notebook (notebook.rs). Results aren't saved, only the cells.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notebook {
+    /// Own id space.
+    pub id: u64,
+    pub conn: u64,
+    pub database: String,
+    pub title: String,
+    pub cells: Vec<Cell>,
+}
+
+/// A notebook cell: a note, or SQL (`sql`) whose result can be charted (`chart`).
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cell {
+    /// Unique in its notebook, so results stay with their cell as cells move.
+    pub id: u64,
+    pub sql: bool,
+    pub text: String,
+    pub chart: bool,
+}
+
+/// Objects kept in [`Data::recent`].
+pub const RECENT_LIMIT: usize = 40;
+
+/// An object opened lately. `table.display` is its name as listed (Ctrl+P matches on it);
+/// `tool` is set for Redis keys and MongoDB collections.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Recent {
+    pub conn: u64,
+    pub table: TableRef,
+    #[serde(default)]
+    pub tool: Option<Tool>,
+    /// When it was opened, in seconds since 1970.
+    #[serde(default)]
+    pub at: u64,
 }
 
 /// Runs kept in the history.
@@ -286,6 +333,14 @@ impl Data {
         self.closed_tabs.retain(|t| *t != tab);
         self.closed_tabs.insert(0, tab);
         self.closed_tabs.truncate(CLOSED_TABS_LIMIT);
+    }
+
+    /// Put an opened object at the top of [`Data::recent`], dropping an older entry for it.
+    pub fn remember_recent(&mut self, conn: u64, table: TableRef, tool: Option<Tool>) {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.recent.retain(|r| !(r.conn == conn && r.table == table && r.tool == tool));
+        self.recent.insert(0, Recent { conn, table, tool, at });
+        self.recent.truncate(RECENT_LIMIT);
     }
 
     pub fn push_history(&mut self, mut entry: HistoryEntry) {
@@ -527,6 +582,7 @@ pub fn export(data: &Data, passwords: bool, history: bool) -> Data {
             c.ssh.password.clear();
             c.ssh.passphrase.clear();
         }
+        out.prefs.ai_key.clear();
     }
     if !history {
         out.history.clear();

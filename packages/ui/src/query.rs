@@ -20,7 +20,7 @@ use std::{
 use dioxus::{core::Task, prelude::*};
 use dioxus_free_icons::{
     icons::ld_icons::{
-        LdArrowDown, LdArrowUp, LdCaseSensitive, LdCheck, LdCode, LdListTree, LdTimer, LdUndo2, LdCircleAlert, LdColumns3, LdHistory, LdLoaderCircle, LdPlay,
+        LdArrowDown, LdArrowUp, LdCaseSensitive, LdCheck, LdEye, LdSparkles, LdCode, LdListTree, LdTimer, LdUndo2, LdCircleAlert, LdColumns3, LdHistory, LdLoaderCircle, LdPlay,
         LdRefreshCw, LdReplace, LdSave, LdSquare, LdSquareTerminal, LdTable, LdTriangleAlert, LdWandSparkles, LdX,
     },
     Icon,
@@ -297,6 +297,8 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     let mut show_plan = use_signal(|| false);
     let mut analyze = use_signal(|| false);
     let last_run = use_signal(|| None::<(String, usize)>);
+    // The AI assistant's dialog: Some(None) asks for SQL, Some(Some(ask)) explains.
+    let mut ai_open = use_signal(|| None::<Option<crate::ai::Ask>>);
     // Bumped per finished run, so each result gets a fresh grid (sort, filters…).
     let run_seq = use_signal(|| 0u64);
     let elapsed = use_signal(|| 0u64);
@@ -308,6 +310,9 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     // Editor line (0-based) the last error points at; cleared on the next edit.
     let mut err_line = use_signal(|| None::<usize>);
     let mut pending = use_signal(|| None::<Pending>);
+    // "Preview changes": the statement, its offset, and the preview once it's back.
+    type PreviewState = (String, usize, Option<Result<crate::preview::WritePreview, String>>);
+    let mut write_preview = use_signal(|| None::<PreviewState>);
     // Parameter values, remembered for the next run of this tab.
     let mut param_values = use_signal(HashMap::<String, String>::new);
 
@@ -613,6 +618,25 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
         };
         run_text(chosen, offset);
     };
+    // Run an UPDATE / DELETE in a transaction that is rolled back, and show what it would do.
+    let start_preview = move |text: String, offset: usize| {
+        let mut write_preview = write_preview;
+        if !sql::params(&text, engine).is_empty() {
+            write_preview.set(Some((text, offset, Some(Err("Statements with parameters can't be previewed".into())))));
+            return;
+        }
+        let Some(pool) = pool() else { return };
+        write_preview.set(Some((text.clone(), offset, None)));
+        let database = db.peek().clone();
+        spawn(async move {
+            let out = crate::preview::preview(&pool, &database, &text).await;
+            // Only if this preview is still the one showing.
+            let current = write_preview.peek().as_ref().is_some_and(|(t, o, p)| *t == text && *o == offset && p.is_none());
+            if current {
+                write_preview.set(Some((text, offset, Some(out))));
+            }
+        });
+    };
     let cancel = move || {
         let mut cancelling = cancelling;
         let Some(pool) = pool() else { return };
@@ -828,6 +852,17 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
     let line_count = text.matches('\n').count() + 1;
     let starts = starts.read();
 
+    // The statement Run would run, if it can be previewed (not on read-only connections,
+    // which refuse writes anyway).
+    let preview_pick: Option<(String, usize)> = if running() || safety == Safety::ReadOnly {
+        None
+    } else if has_selection {
+        Some((text[sel_start..sel_end].to_string(), sel_start))
+    } else {
+        sql::statement_at(&text, sel_end).map(|r| (text[r.clone()].to_string(), r.start))
+    }
+    .filter(|(t, _)| crate::preview::target(t, engine, &db.read()).is_ok());
+    let ai_on = state.data.read().prefs.ai;
     let run_label = if has_selection {
         "Run selection"
     } else if statement_count > 1 {
@@ -1026,6 +1061,57 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                                 title: "Toggle ANALYZE: run the statement to measure real times",
                                 onclick: move |_| analyze.toggle(),
                                 Icon { icon: LdTimer }
+                            }
+                        }
+                    }
+                    if let Some((text, offset)) = preview_pick.clone() {
+                        button {
+                            class: "btn",
+                            title: "Run this UPDATE / DELETE in a transaction that is rolled back, and show the rows it would change",
+                            onclick: move |_| start_preview(text.clone(), offset),
+                            Icon { icon: LdEye }
+                            "Preview"
+                        }
+                    }
+                    if ai_on {
+                        button {
+                            class: "btn",
+                            title: "Ask Claude to write SQL for what you describe",
+                            onclick: move |_| ai_open.set(Some(None)),
+                            Icon { icon: LdSparkles }
+                            "Ask"
+                        }
+                        if let (Some(Err(e)), Some((text, _))) = (result.read().as_ref(), last_run.read().as_ref()) {
+                            {
+                                let ask = crate::ai::Ask::Error { sql: text.clone(), error: e.message.clone() };
+                                rsx! {
+                                    button {
+                                        class: "btn",
+                                        title: "Ask Claude why the last run failed",
+                                        onclick: move |_| ai_open.set(Some(Some(ask.clone()))),
+                                        Icon { icon: LdSparkles }
+                                        "Explain error"
+                                    }
+                                }
+                            }
+                        }
+                        if let (true, Some(Ok(p))) = (show_plan(), plan.read().as_ref()) {
+                            {
+                                let statement = if has_selection {
+                                    text[sel_start..sel_end].to_string()
+                                } else {
+                                    sql::statement_at(&text, sel_end).map(|r| text[r].to_string()).unwrap_or_default()
+                                };
+                                let ask = crate::ai::Ask::Plan { sql: statement, plan: crate::ai::plan_text(p) };
+                                rsx! {
+                                    button {
+                                        class: "btn",
+                                        title: "Ask Claude what the plan says and how to speed the query up",
+                                        onclick: move |_| ai_open.set(Some(Some(ask.clone()))),
+                                        Icon { icon: LdSparkles }
+                                        "Explain plan"
+                                    }
+                                }
                             }
                         }
                     }
@@ -1433,6 +1519,21 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                         }
                         div { class: "actions",
                             button { class: "btn", onclick: move |_| pending.set(None), "Cancel" }
+                            if crate::preview::target(&text, engine, &db.read()).is_ok() {
+                                button {
+                                    class: "btn",
+                                    title: "Run it in a transaction that is rolled back, and show the rows it would change",
+                                    onclick: {
+                                        let text = text.clone();
+                                        move |_| {
+                                            pending.set(None);
+                                            start_preview(text.clone(), offset);
+                                        }
+                                    },
+                                    Icon { icon: LdEye }
+                                    "Preview changes"
+                                }
+                            }
                             button {
                                 class: "btn btn-danger-solid",
                                 onclick: move |_| {
@@ -1445,6 +1546,30 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                     }
                 },
                 None => rsx! {},
+            }
+            if let Some(ask) = ai_open() {
+                crate::ai::AiDialog {
+                    conn,
+                    db: db(),
+                    ask,
+                    on_insert: move |new_sql: String| {
+                        let end = sql.peek().len();
+                        let sep = if sql.peek().trim().is_empty() { "" } else { "\n\n" };
+                        insert(end, end, format!("{sep}{}", new_sql.trim()));
+                    },
+                    on_close: move |_| ai_open.set(None),
+                }
+            }
+            if let Some((text, offset, state)) = write_preview() {
+                crate::preview::PreviewDialog {
+                    preview: state,
+                    // Seeing the rows is the confirmation: it runs as previewed.
+                    on_run: move |_| {
+                        write_preview.set(None);
+                        execute(text.clone(), offset);
+                    },
+                    on_close: move |_| write_preview.set(None),
+                }
             }
         }
     }
