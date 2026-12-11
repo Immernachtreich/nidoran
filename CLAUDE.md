@@ -94,7 +94,7 @@ There is no `web` package; it was removed from the workspace.
 - **`net.rs`**: `fastest_addr` (Happy Eyeballs). `db::connect` and the SSH tunnel resolve the host themselves and race its addresses, because tokio tries them one by one and an IPv6 address that goes nowhere (common on mobile data) would eat the whole connect timeout. Postgres pins the winner with `hostaddr` (TLS still uses the name); MySQL connects by IP unless it verifies the server name.
 - **`store.rs`** holds the following.
   - Persisted `Data`: projects, connections, pins, saved queries, run history (newest first, 200 max) and closed tabs.
-  - Storage path: `~/.config/nidoran/connections.json`, `%APPDATA%\nidoran\connections.json` on Windows, or app files on Android.
+  - Storage path: `~/.config/nidoran/connections.json`, `%APPDATA%\nidoran\connections.json` on Windows, or app files on Android. Debug builds (`dx serve`, `dx build`, `cargo run`, tests) use `nidoran-dev` instead (`store::DIR_NAME`), so a development build never sees the installed app's connections, which are real production databases.
   - Writes are atomic with mode 0600. A corrupt file is moved to `.json.bak`.
 - **`assets/styling/app.css`**: all styles. Theme tokens are on `:root`, using the coolors palette 355070-6d597a-b56576-e56b6f-eaac8b. Inter is bundled in `assets/fonts`.
 
@@ -161,7 +161,6 @@ The expected fixtures (tables, views, routines, triggers, events) are listed in 
 
 ## Known issues / not done
 
-- Dragging connections and projects in the sidebar does not work reliably. The user deferred it.
 - Raw queries:
   - Postgres transaction state is detected with `now() <> statement_timestamp()` (simple protocol); MySQL/SQLite infer it from the statements run.
   - Cancel and timeouts stop the query on the server for Postgres (`pg_cancel_backend`) and MySQL (`KILL QUERY`). SQLite can't be interrupted: the UI stops waiting but the query finishes in the background.
@@ -170,6 +169,8 @@ The expected fixtures (tables, views, routines, triggers, events) are listed in 
 - The Android build is untested recently.
 
 ## Working agreements
+
+- Never connect to, query or test against a database whose connection, host or database name contains "prod" or "production", nor any connection saved in the installed app's config. Database tests use only the containers above.
 
 - Commit only when asked. The work so far is uncommitted on `main`.
 - After changes, run clippy, the tests and the desktop build.

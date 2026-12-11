@@ -1062,6 +1062,13 @@ pub fn App() -> Element {
     let theme_css = prefs.read().css();
     let skin = prefs.read().skin();
     let phosphor = skin == crate::prefs::Skin::Phosphor;
+    let font_faces = use_hook(|| {
+        format!(
+            "@font-face {{ font-family: 'Inter'; src: url('{INTER_FONT}') format('woff2'); font-weight: 100 900; font-display: swap; }}\n\
+             @font-face {{ font-family: 'JetBrains Mono'; src: url('{MONO_FONT}') format('woff2'); font-weight: 100 800; font-display: swap; }}\n\
+             @font-face {{ font-family: 'VT323'; src: url('{CRT_FONT}') format('woff2'); font-display: swap; }}"
+        )
+    });
     let show_table = !(state.form_open)() && state.active_tab.read().is_some();
     let split_pair = (state.split)();
     let active_now = (state.active_tab)();
@@ -1254,11 +1261,9 @@ pub fn App() -> Element {
         }
         document::Stylesheet { href: APP_CSS }
         // Declared here, not in app.css, because only rsx can resolve the bundled asset path.
-        document::Style {
-            "@font-face {{ font-family: 'Inter'; src: url('{INTER_FONT}') format('woff2'); font-weight: 100 900; font-display: swap; }}"
-            "@font-face {{ font-family: 'JetBrains Mono'; src: url('{MONO_FONT}') format('woff2'); font-weight: 100 800; font-display: swap; }}"
-            "@font-face {{ font-family: 'VT323'; src: url('{CRT_FONT}') format('woff2'); font-display: swap; }}"
-        }
+        // One text node: `Style` takes a single text child (more fail to render, and the
+        // fonts never load), and its props mustn't change, so the text is made once.
+        document::Style { "{font_faces}" }
         // The user's theme; comes after app.css so its `:root` wins.
         style { {theme_css} }
         if phosphor {
@@ -1914,7 +1919,7 @@ fn ConnectionForm() -> Element {
                         "New connection"
                     }
                 }
-                p { class: "muted", "Connect to a PostgreSQL, MySQL or SQLite database." }
+                p { class: "muted", "Connect to a PostgreSQL, MySQL, SQLite, Redis or MongoDB database." }
             }
             if engine != Engine::Sqlite {
                 div { class: "form-tabs", role: "tablist",

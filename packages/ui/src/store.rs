@@ -487,8 +487,12 @@ enum OnDisk {
     Current(Box<Data>),
 }
 
-/// `~/.config/nidoran` on Linux, `%APPDATA%\nidoran` on Windows, the app's private files dir
-/// on Android.
+/// The app's folder name. Debug builds (`dx serve`, `dx build`, `cargo run`) keep their own
+/// config, so a development build never sees the connections of the installed app.
+const DIR_NAME: &str = if cfg!(debug_assertions) { "nidoran-dev" } else { "nidoran" };
+
+/// `~/.config/nidoran` on Linux, `%APPDATA%\nidoran` on Windows (`nidoran-dev` in debug
+/// builds, see [`DIR_NAME`]), the app's private files dir on Android.
 pub(crate) fn dir() -> Option<PathBuf> {
     #[cfg(target_os = "android")]
     {
@@ -506,7 +510,7 @@ pub(crate) fn dir() -> Option<PathBuf> {
             // Windows sets neither XDG_CONFIG_HOME nor HOME, but always APPDATA (Roaming).
             .or_else(|| if cfg!(windows) { std::env::var_os("APPDATA").map(PathBuf::from) } else { None })
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(base.join("nidoran"))
+        Some(base.join(DIR_NAME))
     }
 }
 
@@ -652,6 +656,14 @@ fn save_to(path: &Path, data: &Data) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn debug_builds_keep_their_own_config() {
+        // Tests are debug builds: they must never resolve the installed app's folder.
+        assert_eq!(DIR_NAME, "nidoran-dev");
+        #[cfg(not(target_os = "android"))]
+        assert!(dir().is_none_or(|d| d.ends_with("nidoran-dev")));
+    }
+
     use super::*;
 
     #[test]
