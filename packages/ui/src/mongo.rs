@@ -52,6 +52,13 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+impl Mongo {
+    /// Stop the driver's monitors and pools; a dropped client leaves them running a while.
+    pub async fn shutdown(self) {
+        self.client.shutdown().await;
+    }
+}
+
 /// Connect and check the server answers; returns the server version and the SSH tunnel.
 pub async fn connect(c: &ConnConfig) -> Result<(Mongo, String, Option<crate::ssh::Tunnel>), String> {
     let attempt = async {

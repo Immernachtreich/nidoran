@@ -553,10 +553,12 @@ svg {
   gap: 1px;
 }
 .group-head:hover .group-actions,
-.group-head:focus-within .group-actions {
+.group-head:focus-within .group-actions,
+.group-head:has(.swatches) .group-actions {
   display: flex;
 }
-.group-head:hover .count {
+.group-head:hover .count,
+.group-head:has(.swatches) .count {
   display: none;
 }
 
@@ -663,7 +665,9 @@ svg {
   height: 20px;
 }
 .conn-item:hover .item-actions,
-.conn-item:focus-within .item-actions {
+.conn-item:focus-within .item-actions,
+/* While the colour strip is open: hiding it would close the native colour dialog (WebKitGTK). */
+.conn-item:has(.swatches) .item-actions {
   display: flex;
 }
 

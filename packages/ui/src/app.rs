@@ -66,6 +66,27 @@ pub(crate) enum Backend {
     Mongo(crate::mongo::Mongo),
 }
 
+impl Backend {
+    /// Connect with the engine's own client. Returns the server version and the SSH tunnel,
+    /// which must outlive the backend.
+    pub async fn open(config: &ConnConfig) -> Result<(Self, String, Option<crate::ssh::Tunnel>), String> {
+        match config.engine {
+            Engine::Redis => crate::rediskv::connect(config).await.map(|(r, v, t)| (Self::Redis(Box::new(r)), v, t)),
+            Engine::Mongo => crate::mongo::connect(config).await.map(|(m, v, t)| (Self::Mongo(m), v, t)),
+            Engine::Postgres | Engine::MySql | Engine::Sqlite => db::connect(config).await.map(|(p, v, t)| (Self::Sql(p), v, t)),
+        }
+    }
+
+    /// Close the pool or client (before dropping its tunnel). Redis connections close on drop.
+    pub async fn close(self) {
+        match self {
+            Self::Sql(p) => p.close().await,
+            Self::Mongo(m) => m.shutdown().await,
+            Self::Redis(_) => {}
+        }
+    }
+}
+
 impl Session {
     /// The SQL pool; None for Redis and MongoDB, which every SQL view treats as
     /// "not connected".
@@ -255,11 +276,7 @@ impl AppState {
         }
         let _connecting = Connecting(self.connecting, id);
         self.connect_errors.write().remove(&id);
-        let result = match config.engine {
-            Engine::Redis => crate::rediskv::connect(&config).await.map(|(r, v, t)| (Backend::Redis(Box::new(r)), v, t)),
-            Engine::Mongo => crate::mongo::connect(&config).await.map(|(m, v, t)| (Backend::Mongo(m), v, t)),
-            _ => db::connect(&config).await.map(|(p, v, t)| (Backend::Sql(p), v, t)),
-        };
+        let result = Backend::open(&config).await;
         self.connecting.write().remove(&id);
         match result {
             Ok((backend, version, tunnel)) => {
@@ -1832,21 +1849,12 @@ fn ConnectionForm() -> Element {
 
     let test = move |_| async move {
         status.set(Status::Busy);
-        let config = draft();
-        let result = match config.engine {
-            Engine::Redis => crate::rediskv::connect(&config).await.map(|(_, version, _)| version),
-            Engine::Mongo => crate::mongo::connect(&config).await.map(|(_, version, _)| version),
-            // The tunnel stays up until the pool has closed.
-            _ => match db::connect(&config).await {
-                Ok((pool, version, _tunnel)) => {
-                    pool.close().await;
-                    Ok(version)
-                }
-                Err(e) => Err(e),
-            },
-        };
-        status.set(match result {
-            Ok(version) => Status::Ok(format!("Connection OK · {version}")),
+        status.set(match Backend::open(&draft()).await {
+            // The tunnel stays up until the backend has closed.
+            Ok((backend, version, _tunnel)) => {
+                backend.close().await;
+                Status::Ok(if version.is_empty() { "Connection OK".into() } else { format!("Connection OK · {version}") })
+            }
             Err(e) => Status::Err(e),
         });
     };
