@@ -1832,12 +1832,21 @@ fn ConnectionForm() -> Element {
 
     let test = move |_| async move {
         status.set(Status::Busy);
-        status.set(match db::connect(&draft()).await {
+        let config = draft();
+        let result = match config.engine {
+            Engine::Redis => crate::rediskv::connect(&config).await.map(|(_, version, _)| version),
+            Engine::Mongo => crate::mongo::connect(&config).await.map(|(_, version, _)| version),
             // The tunnel stays up until the pool has closed.
-            Ok((pool, version, _tunnel)) => {
-                pool.close().await;
-                Status::Ok(format!("Connection OK · {version}"))
-            }
+            _ => match db::connect(&config).await {
+                Ok((pool, version, _tunnel)) => {
+                    pool.close().await;
+                    Ok(version)
+                }
+                Err(e) => Err(e),
+            },
+        };
+        status.set(match result {
+            Ok(version) => Status::Ok(format!("Connection OK · {version}")),
             Err(e) => Status::Err(e),
         });
     };
