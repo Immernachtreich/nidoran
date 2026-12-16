@@ -230,6 +230,37 @@ pub fn plan_paste(
     Paste { lines, whole_rows, copied_rows: whole_rows && from_copy, skipped }
 }
 
+/// Fills a selection of `height` × `width` cells with pasted `rows`, repeated like a
+/// spreadsheet does: one value goes in every cell, a line of values in every selected row,
+/// and so on. `None` when the pasted block doesn't divide the selection evenly (or its lines
+/// differ in width), or the selection is a single cell; the paste then goes the normal way.
+/// A cell left `None` was shown cut short in the grid copy (`marks` as in [`plan_paste`]).
+pub fn plan_fill(rows: Vec<Vec<String>>, marks: Option<Vec<Vec<u8>>>, height: usize, width: usize) -> Option<Vec<Vec<Option<Field>>>> {
+    let h = rows.len();
+    let w = rows.first().map_or(0, Vec::len);
+    if h == 0 || w == 0 || height * width < 2 || rows.iter().any(|r| r.len() != w) || !height.is_multiple_of(h) || !width.is_multiple_of(w) {
+        return None;
+    }
+    let from_copy = marks.is_some();
+    let marks = marks.unwrap_or_default();
+    let block: Vec<Vec<Option<Field>>> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(r, line)| {
+            line.into_iter()
+                .enumerate()
+                .map(|(f, v)| match marks.get(r).and_then(|m| m.get(f)).copied().unwrap_or(0) {
+                    1 => None,
+                    2 => Some(Field::Null),
+                    _ if v.is_empty() && !from_copy => Some(Field::Blank),
+                    _ => Some(Field::Text(v)),
+                })
+                .collect()
+        })
+        .collect();
+    Some((0..height).map(|r| (0..width).map(|c| block[r % h][c % w].clone()).collect()).collect())
+}
+
 /// One INSERT per new row.
 pub fn inserts(rows: &[NewRow], pk: Option<&[String]>, columns: &[Column]) -> Vec<RowInsert> {
     let type_of = |name: &str| columns.iter().find(|c| c.name == name).map(|c| c.data_type.clone()).unwrap_or_default();
@@ -494,6 +525,23 @@ mod tests {
         ]);
         assert_eq!(parse_tsv("\"say \"\"hi\"\"\nthere\""), vec![vec!["say \"hi\"\nthere".to_string()]]);
         assert!(parse_tsv("").is_empty());
+    }
+
+    #[test]
+    fn fills_a_selection_by_repeating_the_paste() {
+        let t = |s: &str| Some(Field::Text(s.into()));
+        // One value in every cell.
+        assert_eq!(plan_fill(parse_tsv("x\n"), None, 2, 3), Some(vec![vec![t("x"), t("x"), t("x")]; 2]));
+        // A line in every row; a block repeated both ways.
+        assert_eq!(plan_fill(parse_tsv("a\tb"), None, 2, 2), Some(vec![vec![t("a"), t("b")]; 2]));
+        assert_eq!(plan_fill(parse_tsv("a\nb"), None, 4, 1), Some(vec![vec![t("a")], vec![t("b")], vec![t("a")], vec![t("b")]]));
+        // Doesn't divide, ragged, or one cell: the normal paste.
+        assert_eq!(plan_fill(parse_tsv("a\tb"), None, 2, 3), None);
+        assert_eq!(plan_fill(parse_tsv("a\tb\nc"), None, 2, 2), None);
+        assert_eq!(plan_fill(parse_tsv("x"), None, 1, 1), None);
+        // Blank from elsewhere, NULL and cut short from the grid's own copy.
+        assert_eq!(plan_fill(parse_tsv("\t"), None, 1, 2), Some(vec![vec![Some(Field::Blank), Some(Field::Blank)]]));
+        assert_eq!(plan_fill(parse_tsv("\tv"), Some(vec![vec![2, 1]]), 1, 2), Some(vec![vec![Some(Field::Null), None]]));
     }
 
     #[test]

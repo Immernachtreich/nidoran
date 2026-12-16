@@ -672,6 +672,67 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                     use crate::rowedit::Field;
                     let Some(text) = m.text.filter(|_| !locked()) else { continue };
                     let names: Vec<String> = columns.peek().iter().map(|c| c.name.clone()).collect();
+                    // Several cells selected: the pasted value (or block) fills all of them.
+                    let fill = m.sel.as_ref().and_then(|s| {
+                        crate::rowedit::plan_fill(crate::rowedit::parse_tsv(&text), m.cut.clone(), s.rows.len(), s.cols.len())
+                    });
+                    if let (Some(fill), Some(sel)) = (fill, m.sel) {
+                        let types: Vec<String> = columns.peek().iter().map(|c| c.data_type.clone()).collect();
+                        let (mut skipped, mut no_key) = (0, 0);
+                        for (&(kind, target), line) in sel.rows.iter().zip(fill) {
+                            let cells = sel.cols.iter().copied().zip(line).filter(|(ci, _)| *ci < names.len());
+                            if kind == 1 {
+                                if let Some(r) = new_rows.write().iter_mut().find(|r| r.id == target) {
+                                    for (ci, v) in cells {
+                                        let Some(v) = v else {
+                                            skipped += 1;
+                                            continue;
+                                        };
+                                        if let Some(slot) = r.values.get_mut(ci) {
+                                            *slot = match v {
+                                                Field::Text(v) => NewValue::Value(Some(v)),
+                                                Field::Null => NewValue::Value(None),
+                                                Field::Blank => NewValue::Default,
+                                            };
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            let i = target as usize;
+                            let Some(Some(key)) = keys_of(i) else {
+                                no_key += 1;
+                                continue;
+                            };
+                            if deleted.peek().contains(&key) {
+                                continue;
+                            }
+                            let row = rows.peek().get(i).cloned().unwrap_or_default();
+                            for (ci, v) in cells {
+                                let Some(v) = v else {
+                                    skipped += 1;
+                                    continue;
+                                };
+                                let loaded = row.get(ci).cloned().flatten();
+                                let new = match v {
+                                    Field::Text(v) => Some(v),
+                                    Field::Null | Field::Blank => None,
+                                };
+                                if editable(&types[ci], loaded.as_deref()) {
+                                    record(&mut edits.write(), key.clone(), &names[ci], loaded, new);
+                                }
+                            }
+                        }
+                        let mut notes = Vec::new();
+                        if skipped > 0 {
+                            notes.push(format!("{skipped} cell(s) left out: the grid showed the copied value cut short, so the copy isn't the whole value"));
+                        }
+                        if no_key > 0 {
+                            notes.push(format!("{no_key} row(s) not pasted: rows of a table without a primary key can't be edited"));
+                        }
+                        paste_note.set((!notes.is_empty()).then(|| notes.join(". ")));
+                        continue;
+                    }
                     let hidden_now = hidden.peek().clone();
                     let visible: Vec<usize> = (0..names.len()).filter(|&i| !hidden_now.contains(&names[i])).collect();
                     let plan = crate::rowedit::plan_paste(crate::rowedit::parse_tsv(&text), &visible, &names, m.ci, m.cut);
@@ -995,7 +1056,8 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                 tabindex: if can_edit { "0" } else { "-1" },
                 // A loaded value that may be cut short (or a binary preview): copying it
                 // doesn't give the whole value, so a paste skips it.
-                "data-cut": edit.is_none() && loaded.is_some() && !editable(&column.data_type, loaded.as_deref()),
+                "data-cut": edit.is_none() && loaded.is_some()
+                    && !editable(&column.data_type, loaded.as_deref()),
                 {value.clone().unwrap_or_else(|| "NULL".into())}
                 if let Some((target, filter)) = link {
                     button {
@@ -1423,9 +1485,15 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                                 {
                                     let row_count = rows.read().len();
                                     let at = detail_row().filter(|&i| i < row_count);
-                                    let values = at.map(|i| {
-                                        columns.read().iter().map(|c| c.name.clone()).zip(rows.read()[i].iter().cloned()).collect::<Vec<_>>()
-                                    });
+                                    let values = at
+                                        .map(|i| {
+                                            columns
+                                                .read()
+                                                .iter()
+                                                .map(|c| c.name.clone())
+                                                .zip(rows.read()[i].iter().cloned())
+                                                .collect::<Vec<_>>()
+                                        });
                                     let label = at.map(|i| format!("row {}", i + 1)).unwrap_or_default();
                                     rsx! {
                                         crate::details::RowDetails {
@@ -1584,19 +1652,37 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                                                                 },
                                                                 on_close: move |_| menu.set(None),
                                                                 on_profile: {
-                                                                    let (name, numeric) = (c.name.clone(), engine.is_some_and(|e| is_numeric(e, &c.data_type)));
+                                                                    let (name, numeric) = (
+                                                                        c.name.clone(),
+                                                                        engine.is_some_and(|e| is_numeric(e, &c.data_type)),
+                                                                    );
                                                                     move |_| {
                                                                         let name = name.clone();
                                                                         profiling.set(Some((name.clone(), None)));
-                                                                        let Some(pool) = state.sessions.peek().get(&conn).and_then(|s| s.sql()) else { return };
-                                                                        // The rows on view: the tab's filters and the selected group.
-                                                                        let mut filters: Vec<Filter> =
-                                                                            applied.peek().iter().filter_map(|(col, input)| parse_filter(col, input)).collect();
+                                                                        let Some(pool) = state.sessions.peek().get(&conn).and_then(|s| s.sql()) else {
+                                                                            return
+                                                                        };
+                                                                        let mut filters: Vec<Filter> = applied
+                                                                            .peek()
+                                                                            .iter()
+                                                                            .filter_map(|(col, input)| parse_filter(col, input))
+                                                                            .collect();
                                                                         filters.extend(group_filters());
                                                                         let table = source.peek().clone();
                                                                         spawn(async move {
-                                                                            let p = crate::profile::for_table(&pool, &table, &filters, &name, numeric).await;
-                                                                            if profiling.peek().as_ref().is_some_and(|(n, r)| *n == name && r.is_none()) {
+                                                                            let p = crate::profile::for_table(
+                                                                                    &pool,
+                                                                                    &table,
+                                                                                    &filters,
+                                                                                    &name,
+                                                                                    numeric,
+                                                                                )
+                                                                                .await;
+                                                                            if profiling
+                                                                                .peek()
+                                                                                .as_ref()
+                                                                                .is_some_and(|(n, r)| *n == name && r.is_none())
+                                                                            {
                                                                                 profiling.set(Some((name, Some(p))));
                                                                             }
                                                                         });
@@ -1733,7 +1819,11 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                 CellViewer { view, on_close: move |_| viewing.set(None) }
             }
             if let Some((column, profile)) = profiling() {
-                crate::profile::ProfileDialog { column, profile, on_close: move |_| profiling.set(None) }
+                crate::profile::ProfileDialog {
+                    column,
+                    profile,
+                    on_close: move |_| profiling.set(None),
+                }
             }
             if let Some((i, running, error)) = undoing() {
                 if let Some(change) = saves.read().get(i).cloned() {
@@ -1761,7 +1851,12 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                     source: crate::scratch::Source::Table {
                         conn,
                         table: source(),
-                        filters: applied.read().iter().filter_map(|(c, v)| parse_filter(c, v)).chain(group_filters()).collect::<Vec<_>>(),
+                        filters: applied
+                            .read()
+                            .iter()
+                            .filter_map(|(c, v)| parse_filter(c, v))
+                            .chain(group_filters())
+                            .collect::<Vec<_>>(),
                         sort: sort(),
                     },
                     on_close: move |_| to_scratch.set(false),
@@ -1937,6 +2032,18 @@ pub(crate) struct GridAction {
     /// it cut short, 2 if it was NULL, 0 otherwise.
     #[serde(default)]
     pub cut: Option<Vec<Vec<u8>>>,
+    /// For a paste into a selection of several cells: its rows, top to bottom, and columns.
+    #[serde(default)]
+    pub sel: Option<PasteSelection>,
+}
+
+/// The selected cells a paste fills (`GridAction::sel`).
+#[derive(serde::Deserialize)]
+pub(crate) struct PasteSelection {
+    /// Per selected row: `[0, index]` for a loaded row, `[1, id]` for a new one.
+    pub rows: Vec<(u8, u64)>,
+    /// Grid column indices, left to right.
+    pub cols: Vec<usize>,
 }
 
 /// Receives the actions of the grid marked `data-grid="{grid_id}"`.
@@ -2914,7 +3021,15 @@ if (!window.__nidoranGridNav) {
       const grid = td.closest('[data-grid]');
       // Not in the form view (a row per column).
       if (!grid || td.parentElement.dataset.ci !== undefined) return;
-      const ta = Object.assign(document.createElement('textarea'), { className: 'paste-catcher' });
+      // Pasting into a selection of several cells (that holds this one) fills them all.
+      const picked = inRange(td) ? selRows(tbody) : [];
+      const cols = picked.length ? pick(dataCells(picked[0]), selCols(tbody)).map(colIndex) : [];
+      const target = (r) => (r.dataset.new !== undefined ? [1, Number(r.dataset.new)] : r.dataset.row !== undefined ? [0, Number(r.dataset.row)] : null);
+      const targets = picked.map(target);
+      const sel = targets.length * cols.length > 1 && cols.every((c) => c !== null) && targets.every((t) => t)
+        ? { rows: targets, cols }
+        : null;
+      const ta =Object.assign(document.createElement('textarea'), { className: 'paste-catcher' });
       ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
       document.body.appendChild(ta);
       ta.focus();
@@ -2927,7 +3042,7 @@ if (!window.__nidoranGridNav) {
         const tr = td.parentElement;
         const id = (k) => (tr.dataset[k] !== undefined ? [Number(tr.dataset[k])] : []);
         const same = lastCopy && lastCopy.text === text.replace(/\r\n/g, '\n');
-        f({ a: 'paste', rows: id('row'), news: id('new'), ci: colIndex(td), text, cut: same ? lastCopy.cut : null });
+        f({ a: 'paste', rows: id('row'), news: id('new'), ci: colIndex(td), text, cut: same ? lastCopy.cut : null, sel });
       }, 0);
       return;
     }
