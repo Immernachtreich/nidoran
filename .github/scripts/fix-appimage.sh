@@ -8,7 +8,11 @@
 # so the relative path resolves and the helpers load the bundled libraries. It also drops
 # the bundled libwayland, which breaks the host's Mesa EGL (see below).
 #
-# Usage: [APPIMAGETOOL=…] [APPIMAGE_RUNTIME=…] fix-appimage.sh <file.AppImage> [webkit helper dir]
+# With UPDATE_INFO set (e.g. "gh-releases-zsync|owner|repo|latest|name_*.AppImage.zsync") it
+# embeds that update information, so AppImageUpdate and similar tools can update the file, and
+# writes <file.AppImage>.zsync next to it (appimagetool runs zsyncmake, which must be installed).
+#
+# Usage: [APPIMAGETOOL=…] [APPIMAGE_RUNTIME=…] [UPDATE_INFO=…] fix-appimage.sh <file.AppImage> [webkit helper dir]
 set -euo pipefail
 
 appimage=$(realpath "$1")
@@ -56,5 +60,17 @@ tool=${APPIMAGETOOL:-appimagetool}
 # APPIMAGE_RUNTIME: a pre-downloaded runtime, so appimagetool doesn't fetch it itself.
 runtime=()
 if [ -n "${APPIMAGE_RUNTIME:-}" ]; then runtime=(--runtime-file "$APPIMAGE_RUNTIME"); fi
-ARCH=x86_64 "$tool" --no-appstream "${runtime[@]}" "$root" "$appimage" >/dev/null
+update=()
+if [ -n "${UPDATE_INFO:-}" ]; then
+  command -v zsyncmake >/dev/null || { echo "UPDATE_INFO needs zsyncmake (package zsync)" >&2; exit 1; }
+  update=(-u "$UPDATE_INFO")
+  rm -f "$appimage.zsync"
+fi
+# appimagetool writes the .zsync into the working directory on some versions.
+cd "$(dirname "$appimage")"
+ARCH=x86_64 "$tool" --no-appstream "${runtime[@]}" "${update[@]}" "$root" "$appimage" >/dev/null
+if [ -n "${UPDATE_INFO:-}" ] && [ ! -f "$appimage.zsync" ]; then
+  echo "appimagetool wrote no $appimage.zsync" >&2
+  exit 1
+fi
 echo "patched $appimage"

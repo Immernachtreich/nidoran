@@ -48,7 +48,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev \
-            libayatana-appindicator3-dev librsvg2-dev libfuse2 file
+            libayatana-appindicator3-dev librsvg2-dev libfuse2 file zsync
       - uses: cargo-bins/cargo-binstall@main
       - run: cargo binstall -y dioxus-cli@${{ env.DX_VERSION }}
       - name: Bundle
@@ -65,7 +65,9 @@ jobs:
           get "$RUNNER_TEMP/runtime-x86_64" \
             https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
           chmod +x "$RUNNER_TEMP/appimagetool"
+          # Update information for AppImageUpdate: the .zsync of the latest release.
           APPIMAGETOOL="$RUNNER_TEMP/appimagetool" APPIMAGE_RUNTIME="$RUNNER_TEMP/runtime-x86_64" \
+            UPDATE_INFO="gh-releases-zsync|${GITHUB_REPOSITORY_OWNER}|${GITHUB_REPOSITORY#*/}|latest|nidoran_*_x86_64.AppImage.zsync" \
             .github/scripts/fix-appimage.sh dist/*.AppImage
       - uses: actions/upload-artifact@v4
         with: { name: linux, path: dist/* }

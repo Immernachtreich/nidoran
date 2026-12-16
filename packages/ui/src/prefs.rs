@@ -15,8 +15,17 @@ use crate::app::AppState;
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
-    /// Id of a [`PRESETS`] entry.
+    /// Id of a [`PRESETS`] entry; with `follow_system`, the one used in dark mode.
     pub theme: String,
+    /// Use `light_theme` while the system is in light mode and `theme` in dark mode. On for
+    /// new installs; `false` when missing from an older file, which keeps the theme picked.
+    #[serde(default)]
+    pub follow_system: bool,
+    /// The theme used in light mode when `follow_system` is on.
+    pub light_theme: String,
+    /// Whether the system is in dark mode, as last detected (`system_dark` in app.rs). Not saved.
+    #[serde(skip)]
+    pub system_dark: bool,
     /// Colour token (without `--`) to `#rrggbb`, overriding the preset.
     pub colors: BTreeMap<String, String>,
     /// Text and UI size, in percent.
@@ -35,9 +44,17 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: PRESETS[0].id.into(), colors: BTreeMap::new(), text_size: 100, sidebar_width: 0.0, restore_tabs: true, booted: String::new(), ai: false, ai_key: String::new() }
+        Self {
+            theme: PRESETS[0].id.into(),
+            follow_system: true,
+            light_theme: LIGHT_DEFAULT.into(),
+            system_dark: false,
+            colors: BTreeMap::new(), text_size: 100, sidebar_width: 0.0, restore_tabs: true, booted: String::new(), ai: false, ai_key: String::new() }
     }
 }
+
+/// The light theme paired with the default dark one when following the system.
+const LIGHT_DEFAULT: &str = "instrument-paper";
 
 pub const TEXT_SIZES: std::ops::RangeInclusive<u32> = 80..=150;
 
@@ -229,24 +246,56 @@ fn is_hex_color(v: &str) -> bool {
 }
 
 impl Prefs {
+    /// The theme in use: `theme`, or `light_theme` while following a system in light mode.
+    pub fn theme_id(&self) -> &str {
+        if self.follow_system && !self.system_dark { &self.light_theme } else { &self.theme }
+    }
+
+    /// Picks preset `id`. While following the system it becomes the light or the dark
+    /// theme, by its kind; otherwise the only one.
+    pub fn pick(&mut self, id: &str) {
+        if self.follow_system && preset(id).light {
+            self.light_theme = id.into();
+        } else {
+            self.theme = id.into();
+        }
+        self.colors.clear();
+    }
+
+    /// Turns following the system on or off. Turning it on with a light theme picked keeps
+    /// that as the light one and pairs it with the default dark theme; turning it off keeps
+    /// the theme on screen.
+    pub fn set_follow_system(&mut self, on: bool) {
+        if !on {
+            self.theme = self.theme_id().into();
+        }
+        if on && !self.follow_system && preset(&self.theme).light {
+            self.light_theme = std::mem::replace(&mut self.theme, PRESETS[0].id.into());
+        }
+        if on && !preset(&self.light_theme).light {
+            self.light_theme = LIGHT_DEFAULT.into();
+        }
+        self.follow_system = on;
+    }
+
     /// The colour shown for `token`: the override if valid, else the preset's.
     pub fn color(&self, token: &str) -> String {
         match self.colors.get(token).filter(|v| is_hex_color(v)) {
             Some(v) => v.clone(),
             None => {
                 let i = token_names().position(|t| t == token).unwrap_or(0);
-                preset(&self.theme).colors[i].into()
+                preset(self.theme_id()).colors[i].into()
             }
         }
     }
 
     /// Whether the theme is a light one.
     pub fn light(&self) -> bool {
-        preset(&self.theme).light
+        preset(self.theme_id()).light
     }
 
     pub fn skin(&self) -> Skin {
-        preset(&self.theme).skin
+        preset(self.theme_id()).skin
     }
 
     /// Whether the theme draws the app as a CRT terminal.
@@ -256,7 +305,7 @@ impl Prefs {
 
     /// Whether the theme shows the black-and-white logo.
     pub fn mono_logo(&self) -> bool {
-        preset(&self.theme).mono_logo
+        preset(self.theme_id()).mono_logo
     }
 
     pub fn text_size(&self) -> u32 {
@@ -269,13 +318,96 @@ impl Prefs {
         for t in token_names() {
             css += &format!(" --{t}: {};", self.color(t));
         }
-        css += if preset(&self.theme).light { " color-scheme: light; }" } else { " color-scheme: dark; }" };
+        css += if preset(self.theme_id()).light { " color-scheme: light; }" } else { " color-scheme: dark; }" };
         // Desktop scales through the webview's zoom (see App); elsewhere through CSS.
         if !cfg!(feature = "desktop") {
             css += &format!(" html {{ zoom: {}%; }}", self.text_size());
         }
         css
     }
+}
+
+/// Whether the system is in dark mode, read at startup before the first render (so the
+/// theme doesn't flash) where that can be done synchronously: on Linux the desktop portal's
+/// `color-scheme`, else GTK's dark-theme setting. Elsewhere `false` until the webview's
+/// `prefers-color-scheme` reports (see `use_system_dark`).
+pub fn system_dark_at_start() -> bool {
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    {
+        use gtk::prelude::ObjectExt;
+        if let Some(dark) = portal_dark() {
+            return dark;
+        }
+        let Some(settings) = gtk::Settings::default() else { return false };
+        let name = settings.property::<Option<String>>("gtk-theme-name").unwrap_or_default();
+        settings.property::<bool>("gtk-application-prefer-dark-theme") || name.to_lowercase().ends_with("-dark")
+    }
+    #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+    false
+}
+
+/// The freedesktop appearance setting: `Some(true)` for dark, `Some(false)` for light, `None`
+/// when there's no portal or no preference. GNOME, KDE and most portals provide it.
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+fn portal_dark() -> Option<bool> {
+    use gtk::{gio, glib, prelude::*};
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+    let reply = bus
+        .call_sync(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Settings",
+            "Read",
+            Some(&("org.freedesktop.appearance", "color-scheme").to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            500,
+            gio::Cancellable::NONE,
+        )
+        .ok()?;
+    // `(v)`, the value wrapped in one more `v` by most portals.
+    let mut value: glib::Variant = reply.child_value(0);
+    while let Some(inner) = value.as_variant() {
+        value = inner;
+    }
+    match value.get::<u32>()? {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// Keeps `Prefs.system_dark` in step with the system while the app runs: on Linux by asking
+/// the portal every few seconds, elsewhere through the webview's `prefers-color-scheme`.
+pub fn use_system_dark() {
+    let state = use_context::<AppState>();
+    use_future(move || async move {
+        let mut data = state.data;
+        let mut set = move |dark: bool| {
+            if data.peek().prefs.system_dark != dark {
+                data.write().prefs.system_dark = dark;
+            }
+        };
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            if let Ok(Some(dark)) = tokio::task::spawn_blocking(portal_dark).await {
+                set(dark);
+            }
+        }
+        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+        {
+            let mut mode = document::eval(
+                "const m = matchMedia('(prefers-color-scheme: dark)');\n\
+                 dioxus.send(m.matches);\n\
+                 m.addEventListener('change', e => dioxus.send(e.matches));\n\
+                 await new Promise(() => {});",
+            );
+            while let Ok(dark) = mode.recv::<bool>().await {
+                set(dark);
+            }
+        }
+    });
 }
 
 /// Theme presets, colour overrides and text size. Changes apply live and are saved
@@ -357,6 +489,15 @@ pub const KEYS: [(&str, &[(&str, &str)]); 4] = [
     ),
 ];
 
+/// A theme card's tooltip: while following the system a theme is picked for its mode.
+fn card_title(p: &Preset, follow: bool) -> String {
+    match (follow, p.light) {
+        (false, _) => format!("Use the {} theme (resets custom colours)", p.name),
+        (true, true) => format!("Use {} in light mode (resets custom colours)", p.name),
+        (true, false) => format!("Use {} in dark mode (resets custom colours)", p.name),
+    }
+}
+
 #[component]
 pub fn PrefsDialog(open: Signal<bool>) -> Element {
     let state = use_context::<AppState>();
@@ -365,6 +506,11 @@ pub fn PrefsDialog(open: Signal<bool>) -> Element {
     // Shown while dragging; applied on release, since zooming under the pointer moves the slider.
     let mut size = use_signal(|| prefs.text_size());
     let mut tab = state.prefs_tab;
+    // The theme in use, and while following the system the other mode's theme too.
+    let picked = {
+        let (theme, light, follow) = (prefs.theme.clone(), prefs.light_theme.clone(), prefs.follow_system);
+        move |id: &str| theme == id || (follow && light == id)
+    };
     let save = move || state.update(|_| {});
     let mut close = move || {
         save();
@@ -419,6 +565,27 @@ pub fn PrefsDialog(open: Signal<bool>) -> Element {
                 }
             }
             div { class: "prefs-body", hidden: tab() != PrefsTab::Theme,
+                div { class: "prefs-row",
+                    label { class: "check",
+                        input {
+                            r#type: "checkbox",
+                            checked: prefs.follow_system,
+                            onchange: move |e| state.update(|d| d.prefs.set_follow_system(e.checked())),
+                        }
+                        "Match the system's light or dark mode"
+                    }
+                    if prefs.follow_system {
+                        p { class: "muted small",
+                            "Pick one dark and one light theme; the system's setting chooses between them. Now in "
+                            if prefs.system_dark {
+                                "dark"
+                            } else {
+                                "light"
+                            }
+                            " mode."
+                        }
+                    }
+                }
                 for (skin, style) in STYLES {
                     div { key: "{style}", class: "theme-style",
                         span { class: "section-label", "{style}" }
@@ -426,16 +593,10 @@ pub fn PrefsDialog(open: Signal<bool>) -> Element {
                             for p in PRESETS.iter().filter(|p| p.skin == skin) {
                                 button {
                                     key: "{p.id}",
-                                    class: if prefs.theme == p.id { "theme-card on" } else { "theme-card" },
-                                    title: "Use the {p.name} theme (resets custom colours)",
+                                    class: if picked(p.id) { "theme-card on" } else { "theme-card" },
+                                    title: card_title(p, prefs.follow_system),
                                     // Picking a theme starts over from its colours.
-                                    onclick: move |_| {
-                                        state
-                                            .update(|d| {
-                                                d.prefs.theme = p.id.into();
-                                                d.prefs.colors.clear();
-                                            })
-                                    },
+                                    onclick: move |_| state.update(|d| d.prefs.pick(p.id)),
                                     span {
                                         class: "theme-swatches",
                                         style: "background: {p.colors[0]}",
@@ -444,7 +605,7 @@ pub fn PrefsDialog(open: Signal<bool>) -> Element {
                                         }
                                     }
                                     span { class: "theme-name",
-                                        if prefs.theme == p.id {
+                                        if picked(p.id) {
                                             Icon { icon: LdCheck }
                                         }
                                         "{p.name}"
@@ -599,27 +760,63 @@ mod tests {
         }
     }
 
+    /// Preferences with one fixed theme, not following the system.
+    fn fixed(theme: &str) -> Prefs {
+        Prefs { theme: theme.into(), follow_system: false, ..Default::default() }
+    }
+
+    #[test]
+    fn new_installs_follow_the_system_and_old_files_keep_their_theme() {
+        let mut p = Prefs::default();
+        assert!(p.follow_system && p.light() && !p.phosphor());
+        p.system_dark = true;
+        assert!(p.phosphor() && !p.light());
+        // A file from before the setting existed keeps the theme it had.
+        let old: Prefs = serde_json::from_str(r#"{"theme":"phosphor","text_size":100}"#).unwrap();
+        assert!(!old.follow_system && old.phosphor());
+        assert_eq!(old.light_theme, LIGHT_DEFAULT);
+        // The detected mode is never written.
+        assert!(!serde_json::to_string(&p).unwrap().contains("system_dark"));
+    }
+
+    #[test]
+    fn picking_while_following_fills_the_matching_slot() {
+        let mut p = Prefs::default();
+        p.colors.insert("bg".into(), "#000000".into());
+        p.pick("daylight");
+        assert_eq!((p.theme.as_str(), p.light_theme.as_str()), ("phosphor", "daylight"));
+        assert!(p.colors.is_empty());
+        p.pick("midnight");
+        assert_eq!((p.theme.as_str(), p.light_theme.as_str()), ("midnight", "daylight"));
+        // Off keeps what's on screen (light mode here); on again keeps a light pick as the light theme.
+        p.set_follow_system(false);
+        assert_eq!(p.theme_id(), "daylight");
+        p.pick("instrument-paper");
+        p.set_follow_system(true);
+        assert_eq!((p.theme.as_str(), p.light_theme.as_str()), ("phosphor", "instrument-paper"));
+    }
+
     #[test]
     fn phosphor_is_the_default_and_classic_stays() {
-        assert!(Prefs::default().phosphor());
-        assert!(!Prefs { theme: "nidoran".into(), ..Default::default() }.phosphor());
-        let css = Prefs::default().css();
+        assert!(Prefs { system_dark: true, ..Default::default() }.phosphor());
+        assert!(fixed("phosphor").phosphor() && !fixed("nidoran").phosphor());
+        let css = fixed("phosphor").css();
         assert!(css.contains("--text: #ffb000;") && css.contains("color-scheme: dark"));
     }
 
     #[test]
     fn instrument_has_its_own_skin() {
-        let p = Prefs { theme: "instrument".into(), ..Default::default() };
+        let p = fixed("instrument");
         assert_eq!(p.skin(), Skin::Instrument);
         assert!(!p.phosphor() && p.mono_logo() && !p.light());
-        let paper = Prefs { theme: "instrument-paper".into(), ..Default::default() };
+        let paper = fixed("instrument-paper");
         assert!(paper.skin() == Skin::Instrument && paper.light());
         assert!(paper.css().contains("color-scheme: light"));
     }
 
     #[test]
     fn overrides_apply_and_bad_values_fall_back() {
-        let mut prefs = Prefs { theme: "daylight".into(), ..Default::default() };
+        let mut prefs = fixed("daylight");
         assert_eq!(prefs.color("bg"), "#f6f7f9");
         prefs.colors.insert("bg".into(), "#123456".into());
         prefs.colors.insert("text".into(), "red; } body { display: none".into());
@@ -628,6 +825,6 @@ mod tests {
         let css = prefs.css();
         assert!(css.contains("--bg: #123456;") && css.contains("color-scheme: light") && !css.contains("display"));
         // Unknown theme ids fall back to the first preset.
-        assert_eq!(Prefs { theme: "gone".into(), ..Default::default() }.color("bg"), PRESETS[0].colors[0]);
+        assert_eq!(fixed("gone").color("bg"), PRESETS[0].colors[0]);
     }
 }

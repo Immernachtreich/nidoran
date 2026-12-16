@@ -1005,7 +1005,8 @@ enum Status {
 #[component]
 pub fn App() -> Element {
     let state = use_context_provider(|| {
-        let data = store::load();
+        let mut data = store::load();
+        data.prefs.system_dark = crate::prefs::system_dark_at_start();
         AppState {
             draft: Signal::new(ConnConfig::default()),
             editing: Signal::new(None),
@@ -1069,6 +1070,7 @@ pub fn App() -> Element {
     // notch, times the user's text size. (Other platforms scale with CSS, see `Prefs::css`.)
     // Prefs on their own, so App re-renders when they change, not on every save.
     let prefs = use_memo(move || state.data.read().prefs.clone());
+    crate::prefs::use_system_dark();
     #[cfg(feature = "desktop")]
     use_effect(move || {
         let size = prefs.read().text_size();
@@ -2352,7 +2354,7 @@ fn BootScreen() -> Element {
     let state = use_context::<AppState>();
     // Plays the first time a Phosphor theme is used (first launch, or after picking another
     // theme), not on every start: it holds the window for almost three seconds.
-    let theme = use_hook(|| state.data.peek().prefs.theme.clone());
+    let theme = use_hook(|| state.data.peek().prefs.theme_id().to_string());
     let fresh = use_hook(|| state.data.peek().prefs.booted != theme);
     let mut skipped = use_signal(move || !fresh);
     use_effect(move || {
