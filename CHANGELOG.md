@@ -1,0 +1,33 @@
+# Changelog
+
+## 1.0.0
+
+Nidoran's first stable release: one keyboard-first app for Postgres, MySQL/MariaDB, SQLite, Redis and MongoDB on Linux, Windows and Android.
+
+### What 1.0 includes
+
+- **Browse and edit**: a paged grid with per-column filters, sorting, grouping and aggregates. Edits are previewed as SQL, run in one transaction, and the last save can be undone. The grid also has form and card views, a Details panel that follows foreign keys both ways, and column profiles.
+- **Query**: an editor with autocomplete, snippets, formatting and parameters. Each tab keeps its own session, so transactions persist and long queries can be cancelled on the server. There are visual explain plans with index suggestions, searchable history with stars and diffs, charts, and notebooks you can export to HTML.
+- **Write preview**: see how many rows an `UPDATE` or `DELETE` matches and each row before and after, in a transaction that is always rolled back.
+- **Tools**: schema compare with ordered migration scripts, data compare and sync, a health dashboard, server activity, whole-database search, import/export (CSV, TSV, JSON, Excel, SQL), dump and restore, schema docs, and a local scratch database.
+- **Connections**: SSH tunnels through bastions, TLS with client certificates, per-connection safety modes (Off, Confirm, Read-only), projects and colours, and import from DbGate.
+- **Workflow**: a command palette, Ctrl+P / Ctrl+F pickers, split view, watch mode, restored tabs, reopening closed tabs, and recent work on the welcome page.
+- **Optional AI assistant**: off by default and used with your own Anthropic API key. It writes queries and explains errors and plans, and never sends row data.
+- **Self-updating** on every platform, with downloads checked against the release's SHA-256 sums.
+
+### New since 0.10
+
+- Follows the system's light/dark setting, with a theme for each (on by default).
+- Ctrl+V with a range selected fills every selected cell, repeating the copied block like a spreadsheet.
+- The AppImage carries update information for AppImageUpdate.
+
+### Fixed since 0.10
+
+- Testing a Redis connection could show an SQL error.
+- Test and Connect now open connections the same way for every engine. Test reports "Connection OK" when the server gives no version, and closes what it opened (MongoDB clients included) before the SSH tunnel drops.
+- On Linux the native colour picker no longer closes itself while a connection's colour is being picked.
+- Several layout fixes on phones.
+
+## Earlier versions
+
+Notes for 0.1 to 0.10 are on the [releases page](https://github.com/Immernachtreich/nidoran/releases).
