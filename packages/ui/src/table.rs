@@ -258,7 +258,6 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
         });
     };
 
-    let conn_name = state.sessions.read().get(&conn).map(|s| s.config.display_name()).unwrap_or_default();
     let shown: Vec<bool> = columns.read().iter().map(|c| !hidden.read().contains(&c.name)).collect();
     let flash_index = flash.read().as_ref().and_then(|f| columns.read().iter().position(|c| &c.name == f));
     let cell_class = move |index: usize, null: bool| match (null, flash_index == Some(index)) {
@@ -1123,7 +1122,6 @@ pub fn TableView(id: u64, conn: u64, table: TableRef, filter: Vec<(String, Strin
                 }
                 div { class: "table-title",
                     h2 { "{table.display}" }
-                    span { class: "muted", "{conn_name} / {table.database}" }
                 }
                 span { class: "spacer" }
                 if loading() {
@@ -3121,30 +3119,6 @@ if (!window.__nidoranGridCopy) {
   });
 }
 "#;
-
-/// Under the tab bar while the open tab is on a production (confirm) or read-only
-/// connection, so nobody edits the wrong server by accident.
-#[component]
-pub fn SafetyBanner() -> Element {
-    let state = use_context::<AppState>();
-    let active = *state.active_tab.read();
-    let Some(tab) = state.tabs.read().iter().find(|t| Some(t.id) == active).cloned() else { return rsx! {} };
-    let sessions = state.sessions.read();
-    let safety = safety_of(&sessions, tab.conn);
-    let name = connection_name(&sessions, tab.conn);
-    let (class, label, note) = match safety {
-        Safety::Confirm => ("safety-banner prod", "PRODUCTION", "every change asks first"),
-        Safety::ReadOnly => ("safety-banner readonly", "READ-ONLY", "changes are refused"),
-        Safety::Off => return rsx! {},
-    };
-    rsx! {
-        div { class, role: "status",
-            strong { "{label}" }
-            span { "{name} / {tab.table.database}" }
-            span { class: "muted", "· {note}" }
-        }
-    }
-}
 
 /// One tab per open table; middle-click or ✕ closes.
 #[component]

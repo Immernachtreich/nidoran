@@ -155,6 +155,12 @@ fn SqlObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
         }
     });
 
+    // A new search shows its first matches: the list shrinks to them, but a pane scrolled
+    // down before would stay scrolled past them.
+    use_effect(move || {
+        let _ = query.read();
+        document::eval("document.querySelectorAll('.objects-body').forEach((el) => { el.scrollTop = 0; })");
+    });
     let (conn, db) = (state.selected_db)().unwrap_or_default();
     let conn_name = state.sessions.read().get(&conn).map(|s| s.config.display_name()).unwrap_or_default();
     let q = query.read().trim().to_lowercase();
@@ -336,7 +342,7 @@ fn SqlObjectsPanel(open: Signal<bool>, grow: f64) -> Element {
                         placeholder: "Search tables, views…  (Ctrl+P)",
                     }
                 }
-                div { class: "pane-body",
+                div { class: "pane-body objects-body",
                     match groups {
                         None => rsx! {
                             Loading { text: "Loading objects…" }

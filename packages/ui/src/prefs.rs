@@ -435,6 +435,7 @@ pub const KEYS: [(&str, &[(&str, &str)]); 4] = [
             ("Ctrl+W", "Close tab"),
             ("Ctrl+Shift+W", "Close all tabs"),
             ("Ctrl+Shift+T", "Reopen the last closed tab"),
+            ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
             ("Ctrl+S", "Save (preview the SQL, then Enter to run)"),
             ("Ctrl+P", "Go to a table, view, routine, collection or key"),
             ("Ctrl+F", "Go to a column of the grid on screen"),

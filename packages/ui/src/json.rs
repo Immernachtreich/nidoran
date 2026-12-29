@@ -128,15 +128,13 @@ pub fn JsonCode(text: ReadSignal<String>) -> Element {
     }
 }
 
-/// A grid cell holding JSON. Click: view in a modal. Its button: open in a new tab.
-/// With `on_edit`, double-click or Enter edits the value instead.
+/// A grid cell holding JSON. Double-click: view (and edit) in a modal. Its button: open in
+/// a new tab. With `on_edit`, Enter edits the value in the grid.
 #[component]
 pub fn JsonCell(doc: JsonDoc, #[props(default)] class: String, on_edit: Option<EventHandler<()>>) -> Element {
     let state = use_context::<AppState>();
     let mut modal = state.json_modal;
     let tab_doc = doc.clone();
-    // Counts double-clicks, so the click that starts one doesn't also open the modal.
-    let mut double = use_signal(|| 0u32);
     let preview: String = doc.text.chars().take(PREVIEW_CHARS).collect();
 
     rsx! {
@@ -144,36 +142,13 @@ pub fn JsonCell(doc: JsonDoc, #[props(default)] class: String, on_edit: Option<E
             class: "json-cell {class}",
             // The cell shows (and copies) only a preview.
             "data-cut": doc.text.chars().nth(PREVIEW_CHARS).is_some(),
-            title: if on_edit.is_some() { "Click to view, double-click to edit" } else { "Click to view" },
+            title: if on_edit.is_some() { "Double-click to view or edit, Enter to edit here" } else { "Double-click to view" },
             tabindex: if on_edit.is_some() { "0" } else { "-1" },
-            onclick: move |_| {
-                let doc = doc.clone();
-                let before = *double.peek();
-                let wait = on_edit.is_some();
-                spawn(async move {
-                    if wait {
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                        if *double.peek() != before {
-                            return;
-                        }
-                    }
-                    // Dragging to select text also ends in a click; don't open over a selection.
-                    let selected = document::eval(
-                            "return window.getSelection().toString().length",
-                        )
-                        .join::<usize>()
-                        .await
-                        .unwrap_or(0);
-                    if selected == 0 {
-                        modal.set(Some(doc));
-                    }
-                });
-            },
+            // A single click only picks the cell, like any other.
             ondoubleclick: move |_| {
-                if let Some(edit) = on_edit {
-                    double += 1;
-                    edit.call(());
-                }
+                // The double-click also selected a word of the preview.
+                document::eval("window.getSelection().removeAllRanges()");
+                modal.set(Some(doc.clone()));
             },
             onkeydown: move |e: KeyboardEvent| {
                 if let (Some(edit), Key::Enter) = (on_edit, e.key()) {

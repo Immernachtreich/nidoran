@@ -818,6 +818,12 @@ document.addEventListener('keydown', (e) => {
   }
   if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
   const key = e.key.toLowerCase();
+  if (key === 'tab') {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!dialogOpen()) dioxus.send(e.shiftKey ? 'prev-tab' : 'next-tab');
+    return;
+  }
   if (e.shiftKey && key === 'p') {
     e.preventDefault();
     dioxus.send('palette');
@@ -1166,6 +1172,12 @@ pub fn App() -> Element {
                 hidden.toggle();
                 continue;
             }
+            if command == "next-tab" || command == "prev-tab" {
+                if !*state.form_open.peek() {
+                    state.cycle_tab(if command == "next-tab" { 1 } else { -1 });
+                }
+                continue;
+            }
             if command == "reopen-tab" {
                 state.reopen_closed(0);
                 continue;
@@ -1357,7 +1369,6 @@ pub fn App() -> Element {
                     ConnectionForm {}
                 } else if show_table {
                     TabBar {}
-                    crate::table::SafetyBanner {}
                     div {
                         class: "tab-panes",
                         class: if split_pair.is_some() { "split" },
@@ -1938,7 +1949,9 @@ fn ConnectionForm() -> Element {
                         "New connection"
                     }
                 }
-                p { class: "muted", "Connect to a PostgreSQL, MySQL, SQLite, Redis or MongoDB database." }
+                p { class: "muted",
+                    "Connect to a PostgreSQL, MySQL, SQLite, Redis or MongoDB database."
+                }
             }
             if engine != Engine::Sqlite {
                 div { class: "form-tabs", role: "tablist",

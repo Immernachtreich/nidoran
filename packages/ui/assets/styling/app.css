@@ -1042,30 +1042,6 @@ select:focus {
   height: 3px;
   opacity: 1;
 }
-.safety-banner {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 3px 12px;
-  font-size: 12px;
-  border-bottom: 1px solid var(--border);
-}
-.safety-banner strong {
-  letter-spacing: 0.08em;
-}
-.safety-banner.prod {
-  background: color-mix(in srgb, var(--err) 16%, transparent);
-  color: var(--text);
-}
-.safety-banner.prod strong {
-  color: var(--err);
-}
-.safety-banner.readonly {
-  background: color-mix(in srgb, var(--sx-fn) 12%, transparent);
-}
-.safety-banner.readonly strong {
-  color: var(--sx-fn);
-}
 .tab-name {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1102,12 +1078,22 @@ select:focus {
 }
 .table-head {
   display: flex;
+  /* Too narrow for every button (say, once Save shows up): the buttons move to a second
+     row instead of squeezing their labels onto two lines. */
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   padding: 10px 14px 10px 18px;
   border-bottom: 1px solid var(--border);
   background: var(--panel);
   flex-shrink: 0;
+}
+/* Labels never wrap; flex items then can't shrink below them (min-width: auto). */
+.table-head {
+  white-space: nowrap;
+}
+.table-head > .table-title {
+  max-width: 40%;
 }
 .table-head .object-icon svg {
   width: 16px;
