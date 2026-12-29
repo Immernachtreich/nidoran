@@ -23,7 +23,7 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: v
         run: |
           version=$(grep -m1 '^version' packages/ui/Cargo.toml | cut -d'"' -f2)
@@ -41,7 +41,7 @@ jobs:
     needs: version
     runs-on: ubuntu-22.04 # oldest supported glibc, so the AppImage runs on more distros
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: System libraries
@@ -69,14 +69,14 @@ jobs:
           APPIMAGETOOL="$RUNNER_TEMP/appimagetool" APPIMAGE_RUNTIME="$RUNNER_TEMP/runtime-x86_64" \
             UPDATE_INFO="gh-releases-zsync|${GITHUB_REPOSITORY_OWNER}|${GITHUB_REPOSITORY#*/}|latest|nidoran_*_x86_64.AppImage.zsync" \
             .github/scripts/fix-appimage.sh dist/*.AppImage
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: linux, path: dist/* }
 
   windows:
     needs: version
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: cargo-bins/cargo-binstall@main
@@ -84,7 +84,7 @@ jobs:
       - name: Bundle
         working-directory: packages/desktop
         run: dx bundle --platform desktop --release --package-types nsis --package-types msi --out-dir ../../dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: windows, path: dist/* }
 
   android:
@@ -93,14 +93,14 @@ jobs:
     env:
       NDK_VERSION: 27.2.12479018
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with: { distribution: temurin, java-version: "17" }
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
         # Default also installs the legacy 'tools' package, which cmdline-tools 16 no longer has.
         with: { packages: platform-tools }
       - name: NDK
@@ -169,14 +169,14 @@ jobs:
             echo "::error::lib/arm64-v8a/libmain.so is not AArch64 (e_machine=$machine)"; exit 1
           fi
           echo "APK_PATH=dist/$apk" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: android, path: "${{ env.APK_PATH }}", if-no-files-found: error }
 
   release:
     needs: [version, linux, windows, android]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { sparse-checkout: CHANGELOG.md, sparse-checkout-cone-mode: false }
       - name: Release notes
         # The version's section of CHANGELOG.md ("## 1.0.0" up to the next "## "), if any;
@@ -185,12 +185,12 @@ jobs:
           awk -v v="## ${{ needs.version.outputs.version }}" \
             '$0 == v {on=1; next} on && /^## / {exit} on' CHANGELOG.md > "$RUNNER_TEMP/notes.md" || true
           cat "$RUNNER_TEMP/notes.md"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { path: dist, merge-multiple: true }
       # The in-app updater checks downloads against these (update.rs).
       - name: Checksums
         run: cd dist && sha256sum -- * > SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           draft: ${{ github.event_name == 'workflow_dispatch' }}
