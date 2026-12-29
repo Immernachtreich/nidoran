@@ -1,25 +1,43 @@
-//! Comparing tables between two databases (possibly on different connections) of the same
-//! engine, and the statements that make the target's tables match the source's: CREATE for
-//! tables only in the source, ALTER for tables that differ, DROP for tables only in the target.
+//! Comparing tables, views, routines, triggers and events between two databases (possibly
+//! on different connections) of the same engine, and the statements that make the target
+//! match the source: CREATE for objects only in the source, ALTER for tables that differ
+//! (other objects are dropped and created again, or replaced for Postgres routines), DROP
+//! for objects only in the target.
 
 use std::collections::HashSet;
 
 use crate::{
-    db::{quote_ident, quote_mysql, Engine, Pool, TableRef},
+    db::{quote_ident, quote_mysql, DbObject, Engine, ObjectKind, Pool, TableRef},
     structure::{column_sql, pg_relation, q, relation, string_literal, ColumnDef, ForeignKey, Index, Structure},
 };
 
-/// When a statement runs: phases run in this order across all tables, so foreign keys
-/// are dropped before what they point at changes, and added once it all exists.
+/// When a statement runs: phases run in this order across all objects, so foreign keys
+/// are dropped before what they point at changes, and added once it all exists. Views,
+/// routines and triggers go before the tables change (they may use changed columns) and
+/// come back after.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Phase {
+    DropTriggers,
+    DropViews,
+    DropRoutines,
     DropForeignKeys,
     DropIndexes,
     Create,
     Alter,
     AddIndexes,
     AddForeignKeys,
+    CreateRoutines,
+    CreateViews,
+    CreateTriggers,
     Drop,
+}
+
+impl Phase {
+    /// Drops of views and the like run newest-first, the reverse of creation order, so a
+    /// view goes before the views it uses.
+    fn reversed(self) -> bool {
+        matches!(self, Self::DropTriggers | Self::DropViews | Self::DropRoutines)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,9 +59,10 @@ impl Change {
     }
 }
 
-/// What to do to one table in the target.
+/// What to do to one table (or view, routine, trigger, event) in the target.
 #[derive(Clone, PartialEq, Debug)]
 pub struct TablePlan {
+    pub kind: ObjectKind,
     /// As the sidebar shows it, e.g. `billing.invoices`.
     pub name: String,
     pub change: Change,
@@ -54,13 +73,35 @@ pub struct TablePlan {
     pub notes: Vec<String>,
     /// Why the table can't be synced (e.g. SQLite can't alter a column).
     pub error: Option<String>,
-    /// Tables this one's foreign keys point at, so new tables are created after them.
+    /// Tables this one's foreign keys point at (or views a view uses), so new ones are
+    /// created after them.
     pub depends: Vec<String>,
 }
 
 impl TablePlan {
-    fn new(name: &str, change: Change) -> Self {
-        Self { name: name.into(), change, summary: Vec::new(), statements: Vec::new(), notes: Vec::new(), error: None, depends: Vec::new() }
+    pub fn new(kind: ObjectKind, name: &str, change: Change) -> Self {
+        Self { kind, name: name.into(), change, summary: Vec::new(), statements: Vec::new(), notes: Vec::new(), error: None, depends: Vec::new() }
+    }
+
+    /// Unique across kinds (a function may share a table's name).
+    pub fn key(&self) -> String {
+        object_key(self.kind, &self.name)
+    }
+}
+
+pub fn object_key(kind: ObjectKind, name: &str) -> String {
+    format!("{kind:?}:{name}")
+}
+
+/// "view", "procedure"…
+pub fn kind_name(kind: ObjectKind) -> &'static str {
+    match kind {
+        ObjectKind::Table => "table",
+        ObjectKind::View => "view",
+        ObjectKind::Procedure => "procedure",
+        ObjectKind::Function => "function",
+        ObjectKind::Trigger => "trigger",
+        ObjectKind::Event => "event",
     }
 }
 
@@ -76,7 +117,7 @@ fn plural(n: usize, what: &str) -> String {
 /// A table only in the source. `ddl`: the source server's own CREATE statements (MySQL,
 /// SQLite); Postgres has none, so its CREATE is built from `source`.
 pub fn plan_create(engine: Engine, target: &TableRef, source: &Structure, ddl: Option<Vec<String>>) -> TablePlan {
-    let mut plan = TablePlan::new(&target.display, Change::Create);
+    let mut plan = TablePlan::new(ObjectKind::Table, &target.display, Change::Create);
     plan.summary.push(plural(source.columns.len(), "column"));
     plan.depends = source.foreign_keys.iter().map(|fk| fk.ref_table.clone()).filter(|t| *t != target.display).collect();
     match ddl {
@@ -131,14 +172,14 @@ fn pg_column(c: &ColumnDef) -> String {
 }
 
 pub fn plan_drop(engine: Engine, target: &TableRef) -> TablePlan {
-    let mut plan = TablePlan::new(&target.display, Change::Drop);
+    let mut plan = TablePlan::new(ObjectKind::Table, &target.display, Change::Drop);
     plan.statements.push((Phase::Drop, format!("DROP TABLE {};", relation(target, engine))));
     plan
 }
 
 /// A table in both: statements turning `old` (the target's) into `new` (the source's).
 pub fn plan_alter(engine: Engine, target: &TableRef, old: &Structure, new: &Structure) -> TablePlan {
-    let mut plan = TablePlan::new(&target.display, Change::Alter);
+    let mut plan = TablePlan::new(ObjectKind::Table, &target.display, Change::Alter);
 
     // Columns: matched by name and handed to the structure editor's ALTER generator, which
     // matches by id. Renames show as a drop plus an add.
@@ -304,9 +345,13 @@ fn add_foreign_key(engine: Engine, t: &TableRef, fk: &ForeignKey) -> String {
 }
 
 /// The statements of `plans`, in run order: by phase, with new tables created after the
-/// new tables they reference.
+/// new tables they reference (and views after the views they use).
 pub fn script(plans: &[&TablePlan]) -> Vec<String> {
-    let creating: HashSet<&str> = plans.iter().filter(|p| p.change == Change::Create).map(|p| p.name.as_str()).collect();
+    let creating: HashSet<&str> = plans
+        .iter()
+        .filter(|p| p.statements.iter().any(|(phase, _)| matches!(phase, Phase::Create | Phase::CreateViews)))
+        .map(|p| p.name.as_str())
+        .collect();
     let mut order: Vec<&TablePlan> = Vec::new();
     let mut pending: Vec<&TablePlan> = plans.to_vec();
     // Repeatedly take tables whose referenced new tables are already placed; a cycle is
@@ -321,7 +366,7 @@ pub fn script(plans: &[&TablePlan]) -> Vec<String> {
     }
     let mut statements: Vec<(Phase, usize, &String)> =
         order.iter().enumerate().flat_map(|(i, p)| p.statements.iter().map(move |(phase, s)| (*phase, i, s))).collect();
-    statements.sort_by_key(|(phase, i, _)| (*phase, *i));
+    statements.sort_by_key(|(phase, i, _)| (*phase, if phase.reversed() { usize::MAX - i } else { *i }));
     statements.into_iter().map(|(_, _, s)| s.clone()).collect()
 }
 
@@ -371,6 +416,230 @@ fn strip_auto_increment(ddl: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Views, routines, triggers and events
+// ---------------------------------------------------------------------------
+
+/// A view, routine, trigger or event as one side has it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ObjectDef {
+    pub object: DbObject,
+    /// The database it is in.
+    pub database: String,
+    /// Its CREATE statements: one, or one per overload for Postgres routines.
+    pub statements: Vec<String>,
+    /// Postgres routines: each overload's argument types, in the order of `statements`.
+    pub signatures: Vec<String>,
+}
+
+impl Pool {
+    /// `object`'s definition in `database`, ready to compare.
+    pub async fn object_def(&self, database: &str, object: &DbObject) -> Result<ObjectDef, String> {
+        let mut def = ObjectDef { object: object.clone(), database: database.into(), statements: Vec::new(), signatures: Vec::new() };
+        match (self, object.kind) {
+            // Overloads are compared, dropped and replaced one by one.
+            (Self::Postgres(p), ObjectKind::Procedure | ObjectKind::Function) => {
+                let schema = object.schema.clone().unwrap_or_else(|| "public".into());
+                let rows: Result<Vec<(String, String)>, sqlx::Error> = async {
+                    let mut conn = p.conn(database).await?;
+                    let rows = sqlx::query_as(
+                        "SELECT pg_get_functiondef(p.oid) || ';', pg_get_function_identity_arguments(p.oid) \
+                         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                         WHERE n.nspname = $1 AND p.proname = $2 ORDER BY 2",
+                    )
+                    .bind(&schema)
+                    .bind(&object.table)
+                    .fetch_all(&mut *conn)
+                    .await;
+                    let _ = conn.close().await;
+                    rows
+                }
+                .await;
+                (def.statements, def.signatures) = rows.map_err(|e| e.to_string())?.into_iter().unzip();
+            }
+            _ => def.statements.push(self.definition(database, object).await?),
+        }
+        Ok(def)
+    }
+}
+
+/// MySQL's `DEFINER=`user`@`host``: the account that created the object on the source,
+/// which may not exist on the target (and setting it needs extra privileges). Without it
+/// the object belongs to whoever runs the script.
+fn strip_definer(sql: &str) -> String {
+    let Some(at) = sql.find("DEFINER=") else { return sql.to_string() };
+    let rest = &sql[at + "DEFINER=".len()..];
+    let mut end = rest.len();
+    let mut quoted = false;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '`' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    format!("{}{}", &sql[..at], rest[end..].trim_start())
+}
+
+/// The statement as it should run on the other side. MySQL: no definer, and no
+/// qualifier naming the source database (views list `db`.`table`), since the script runs in
+/// the target database.
+fn portable(engine: Engine, sql: &str, database: &str) -> String {
+    match engine {
+        Engine::MySql => strip_definer(sql).replace(&format!("{}.", quote_mysql(database)), ""),
+        _ => sql.to_string(),
+    }
+}
+
+/// For comparing: `portable`, with whitespace runs and the final `;` ignored.
+fn normalized(engine: Engine, sql: &str, database: &str) -> String {
+    let s = portable(engine, sql, database);
+    s.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(';').trim_end().to_string()
+}
+
+fn create_phase(kind: ObjectKind) -> Phase {
+    match kind {
+        ObjectKind::View => Phase::CreateViews,
+        ObjectKind::Procedure | ObjectKind::Function => Phase::CreateRoutines,
+        ObjectKind::Trigger | ObjectKind::Event => Phase::CreateTriggers,
+        ObjectKind::Table => Phase::Create,
+    }
+}
+
+fn drop_phase(kind: ObjectKind) -> Phase {
+    match kind {
+        ObjectKind::View => Phase::DropViews,
+        ObjectKind::Procedure | ObjectKind::Function => Phase::DropRoutines,
+        ObjectKind::Trigger | ObjectKind::Event => Phase::DropTriggers,
+        ObjectKind::Table => Phase::Drop,
+    }
+}
+
+/// The DROP statements for `d`; `only` limits Postgres routines to those overloads.
+fn drop_object(engine: Engine, d: &ObjectDef, only: Option<&[&String]>) -> Vec<String> {
+    let o = &d.object;
+    let name = relation(&o.table_ref(&d.database), engine);
+    match o.kind {
+        ObjectKind::View => vec![format!("DROP {}VIEW {name};", if o.detail == "materialized" { "MATERIALIZED " } else { "" })],
+        ObjectKind::Procedure | ObjectKind::Function => {
+            let what = if o.kind == ObjectKind::Procedure { "PROCEDURE" } else { "FUNCTION" };
+            if engine == Engine::Postgres && !d.signatures.is_empty() {
+                d.signatures
+                    .iter()
+                    .filter(|sig| only.is_none_or(|only| only.contains(sig)))
+                    .map(|sig| format!("DROP {what} {name}({sig});"))
+                    .collect()
+            } else {
+                vec![format!("DROP {what} {name};")]
+            }
+        }
+        ObjectKind::Trigger if engine == Engine::Postgres => {
+            // A Postgres trigger is named per table: `detail` is "on <table>", in the
+            // trigger's schema (see `Pool::objects`).
+            let table = o.detail.strip_prefix("on ").unwrap_or(&o.detail);
+            let on = TableRef { database: d.database.clone(), schema: o.schema.clone(), name: table.into(), display: table.into() };
+            vec![format!("DROP TRIGGER {} ON {};", quote_ident(&o.table), pg_relation(&on))]
+        }
+        ObjectKind::Trigger => vec![format!("DROP TRIGGER {name};")],
+        ObjectKind::Event => vec![format!("DROP EVENT {name};")],
+        ObjectKind::Table => vec![format!("DROP TABLE {name};")],
+    }
+}
+
+/// What to do to one view, routine, trigger or event, from its definition on each side.
+pub fn plan_object(engine: Engine, name: &str, source: Option<&ObjectDef>, target: Option<&ObjectDef>) -> TablePlan {
+    let kind = source.or(target).map_or(ObjectKind::View, |d| d.object.kind);
+    let creates = |d: &ObjectDef, pick: &dyn Fn(usize) -> bool| -> Vec<(Phase, String)> {
+        d.statements.iter().enumerate().filter(|(i, _)| pick(*i)).map(|(_, s)| (create_phase(kind), portable(engine, s, &d.database))).collect()
+    };
+    let drops = |d: &ObjectDef, only: Option<&[&String]>| -> Vec<(Phase, String)> {
+        drop_object(engine, d, only).into_iter().map(|s| (drop_phase(kind), s)).collect()
+    };
+    match (source, target) {
+        (Some(s), None) => {
+            let mut plan = TablePlan::new(kind, name, Change::Create);
+            plan.statements = creates(s, &|_| true);
+            if s.statements.len() > 1 {
+                plan.summary.push(plural(s.statements.len(), "overload"));
+            }
+            plan
+        }
+        (None, Some(t)) => {
+            let mut plan = TablePlan::new(kind, name, Change::Drop);
+            plan.statements = drops(t, None);
+            plan
+        }
+        (Some(s), Some(t)) => {
+            let norm = |d: &ObjectDef| -> Vec<String> { d.statements.iter().map(|x| normalized(engine, x, &d.database)).collect() };
+            let (a, b) = (norm(s), norm(t));
+            if a == b && s.signatures == t.signatures {
+                return TablePlan::new(kind, name, Change::Same);
+            }
+            let mut plan = TablePlan::new(kind, name, Change::Alter);
+            if engine == Engine::Postgres && !s.signatures.is_empty() {
+                // CREATE OR REPLACE keeps what depends on the routine (triggers, views);
+                // overloads the source doesn't have are dropped.
+                let gone: Vec<&String> = t.signatures.iter().filter(|sig| !s.signatures.contains(sig)).collect();
+                let changed = |i: usize| match t.signatures.iter().position(|sig| *sig == s.signatures[i]) {
+                    Some(j) => b.get(j) != a.get(i),
+                    None => true,
+                };
+                let replaced = (0..s.statements.len()).filter(|&i| changed(i)).count();
+                if !gone.is_empty() {
+                    plan.statements = drops(t, Some(&gone));
+                    plan.summary.push(format!("{} dropped", plural(gone.len(), "overload")));
+                }
+                plan.statements.extend(creates(s, &changed));
+                if replaced > 0 {
+                    plan.summary.push(if s.statements.len() == 1 { "definition changed".into() } else { format!("{} changed", plural(replaced, "overload")) });
+                    plan.notes.push("Replaced with CREATE OR REPLACE, which fails if the return type changed: drop it first in that case.".into());
+                }
+            } else {
+                plan.statements = drops(t, None);
+                plan.statements.extend(creates(s, &|_| true));
+                plan.summary.push("definition changed".into());
+            }
+            plan
+        }
+        (None, None) => TablePlan::new(kind, name, Change::Same),
+    }
+}
+
+/// Points each view plan that creates a view at the other created views its SQL names,
+/// so `script` creates those first.
+pub fn link_views(plans: &mut [TablePlan]) {
+    let views: Vec<String> = plans
+        .iter()
+        .filter(|p| p.kind == ObjectKind::View && p.statements.iter().any(|(phase, _)| *phase == Phase::CreateViews))
+        .map(|p| p.name.clone())
+        .collect();
+    for p in plans.iter_mut().filter(|p| p.kind == ObjectKind::View) {
+        let sql: String = p.statements.iter().filter(|(phase, _)| *phase == Phase::CreateViews).map(|(_, s)| s.to_lowercase()).collect();
+        p.depends = views
+            .iter()
+            .filter(|v| **v != p.name)
+            .filter(|v| {
+                let short = v.rsplit('.').next().unwrap_or(v).to_lowercase();
+                mentions(&sql, &short)
+            })
+            .cloned()
+            .collect();
+    }
+}
+
+/// Whether `word` appears in `text` as a whole identifier.
+fn mentions(text: &str, word: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(ident) && !after.is_some_and(ident)
+    })
+}
+
+// ---------------------------------------------------------------------------
 // UI
 // ---------------------------------------------------------------------------
 
@@ -380,20 +649,27 @@ use dioxus_free_icons::{
     Icon,
 };
 
-use crate::{app::AppState, db::ObjectKind, querylog::LogEntry};
+use crate::{app::AppState, querylog::LogEntry};
 
 /// One side of the comparison: connection id and database.
 pub(crate) type Side = Option<(u64, String)>;
 
-/// A table in either database: where it is in the source and in the target.
+/// An object in either database: what it is in the source and in the target.
 #[derive(Clone, PartialEq, Debug)]
 struct Entry {
+    kind: ObjectKind,
     name: String,
-    source: Option<TableRef>,
-    target: Option<TableRef>,
+    source: Option<DbObject>,
+    target: Option<DbObject>,
 }
 
-/// Compare a source database's tables with a target's and sync the target.
+impl Entry {
+    fn key(&self) -> String {
+        object_key(self.kind, &self.name)
+    }
+}
+
+/// Compare a source database's objects with a target's and sync the target.
 #[component]
 pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
     let state = use_context::<AppState>();
@@ -433,22 +709,30 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
         spawn(async move {
             let result = async {
                 let (a, b) = futures_util::future::join(sp.objects(&sdb), dp.objects(&ddb)).await;
-                let only = |list: Vec<crate::db::DbObject>, db: &str| -> Vec<TableRef> {
-                    list.into_iter().filter(|o| o.kind == ObjectKind::Table).map(|o| o.table_ref(db)).collect()
+                // Postgres lists each overload of a routine; they are compared together.
+                let dedup = |mut list: Vec<DbObject>| {
+                    let mut seen = HashSet::new();
+                    list.retain(|o| seen.insert(object_key(o.kind, &o.name)));
+                    list
                 };
-                let (a, b) = (only(a?, &sdb), only(b?, &ddb));
+                let (a, b) = (dedup(a?), dedup(b?));
+                let same = |x: &DbObject, y: &DbObject| x.kind == y.kind && x.name == y.name;
                 let mut entries: Vec<Entry> = a
                     .iter()
-                    .map(|s| Entry { name: s.display.clone(), source: Some(s.clone()), target: b.iter().find(|t| t.display == s.display).cloned() })
+                    .map(|s| Entry { kind: s.kind, name: s.name.clone(), source: Some(s.clone()), target: b.iter().find(|t| same(s, t)).cloned() })
                     .collect();
                 entries.extend(
-                    b.iter().filter(|t| !a.iter().any(|s| s.display == t.display)).map(|t| Entry { name: t.display.clone(), source: None, target: Some(t.clone()) }),
+                    b.iter()
+                        .filter(|t| !a.iter().any(|s| same(s, t)))
+                        .map(|t| Entry { kind: t.kind, name: t.name.clone(), source: None, target: Some(t.clone()) }),
                 );
+                // Grouped by kind, in the objects pane's order.
+                entries.sort_by_key(|e| ObjectKind::ALL.iter().position(|k| *k == e.kind));
                 Ok::<_, String>(entries)
             }
             .await;
             if let Ok(entries) = &result {
-                picked.set(entries.iter().map(|e| e.name.clone()).collect());
+                picked.set(entries.iter().map(|e| e.key()).collect());
             }
             tables.set(Some(result));
         });
@@ -457,9 +741,9 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
     let compare = move || {
         let (mut plans, mut preview, mut ran, mut progress, mut include) = (plans, preview, ran, progress, include);
         let (Some((sp, engine)), Some((dp, _))) = (pool_of(&source()), pool_of(&target())) else { return };
-        let Some((_, ddb)) = target() else { return };
+        let (Some((_, sdb)), Some((_, ddb))) = (source(), target()) else { return };
         let Some(Ok(all)) = tables() else { return };
-        let chosen: Vec<(usize, Entry)> = all.into_iter().filter(|e| picked.peek().contains(&e.name)).enumerate().collect();
+        let chosen: Vec<(usize, Entry)> = all.into_iter().filter(|e| picked.peek().contains(&e.key())).enumerate().collect();
         let total = chosen.len();
         plans.set(None);
         preview.set(None);
@@ -468,10 +752,24 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
         spawn(async move {
             use futures_util::StreamExt;
             let work = chosen.into_iter().map(|(i, e)| {
-                let (sp, dp, ddb) = (sp.clone(), dp.clone(), ddb.clone());
+                let (sp, dp, sdb, ddb) = (sp.clone(), dp.clone(), sdb.clone(), ddb.clone());
                 async move {
                     let plan = async {
-                        Ok::<_, String>(match (&e.source, &e.target) {
+                        if e.kind != ObjectKind::Table {
+                            let side = |pool: &Pool, db: &str, o: &Option<DbObject>| {
+                                let (pool, db, o) = (pool.clone(), db.to_string(), o.clone());
+                                async move {
+                                    match o {
+                                        Some(o) => pool.object_def(&db, &o).await.map(Some),
+                                        None => Ok(None),
+                                    }
+                                }
+                            };
+                            let (a, b) = futures_util::future::join(side(&sp, &sdb, &e.source), side(&dp, &ddb, &e.target)).await;
+                            return Ok(plan_object(engine, &e.name, a?.as_ref(), b?.as_ref()));
+                        }
+                        let (s, t) = (e.source.as_ref().map(|o| o.table_ref(&sdb)), e.target.as_ref().map(|o| o.table_ref(&ddb)));
+                        Ok::<_, String>(match (&s, &t) {
                             (Some(s), Some(t)) => {
                                 let (a, b) = futures_util::future::join(sp.structure(s), dp.structure(t)).await;
                                 plan_alter(engine, t, &b?, &a?)
@@ -489,7 +787,7 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
                     .await;
                     let plan = plan.unwrap_or_else(|err| {
                         let change = if e.target.is_none() { Change::Create } else if e.source.is_none() { Change::Drop } else { Change::Alter };
-                        TablePlan { error: Some(err), ..TablePlan::new(&e.name, change) }
+                        TablePlan { error: Some(err), ..TablePlan::new(e.kind, &e.name, change) }
                     });
                     (i, plan)
                 }
@@ -501,12 +799,13 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
                 progress.set(Some((done.len(), total)));
             }
             done.sort_by_key(|(i, _)| *i);
-            let list: Vec<TablePlan> = done.into_iter().map(|(_, p)| p).collect();
+            let mut list: Vec<TablePlan> = done.into_iter().map(|(_, p)| p).collect();
+            link_views(&mut list);
             // Creates and alters are ticked; drops destroy data, so they wait to be asked for.
             include.set(
                 list.iter()
                     .filter(|p| matches!(p.change, Change::Create | Change::Alter) && p.error.is_none() && !p.statements.is_empty())
-                    .map(|p| p.name.clone())
+                    .map(|p| p.key())
                     .collect(),
             );
             progress.set(None);
@@ -516,7 +815,7 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
 
     let chosen_plans = move || -> Vec<TablePlan> {
         match &*plans.read() {
-            Some(Ok(list)) => list.iter().filter(|p| include.read().contains(&p.name) && p.error.is_none()).cloned().collect(),
+            Some(Ok(list)) => list.iter().filter(|p| include.read().contains(&p.key()) && p.error.is_none()).cloned().collect(),
             _ => Vec::new(),
         }
     };
@@ -524,7 +823,9 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
         let chosen = chosen_plans();
         script(&chosen.iter().collect::<Vec<_>>())
     };
-    let drops = chosen_plans().iter().filter(|p| p.change == Change::Drop).count();
+    let (drops, other_drops) = chosen_plans().iter().filter(|p| p.change == Change::Drop).fold((0, 0), |(t, o), p| {
+        if p.kind == ObjectKind::Table { (t + 1, o) } else { (t, o + 1) }
+    });
 
     let run = move || {
         let (mut confirming, mut running, mut ran) = (confirming, running, ran);
@@ -583,9 +884,9 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
                 button {
                     class: "btn btn-primary",
                     disabled: !ready,
-                    title: if ready { "List the tables of both databases" } else { "Pick and connect both databases first" },
+                    title: if ready { "List the objects of both databases" } else { "Pick and connect both databases first" },
                     onclick: move |_| load_tables(),
-                    "Load tables"
+                    "Load objects"
                 }
             }
             match tables() {
@@ -598,20 +899,52 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
                 Some(Ok(entries)) if entries.is_empty() => rsx! {
                     div { class: "table-note",
                         Icon { icon: LdLoaderCircle, class: "spin" }
-                        "Loading tables…"
+                        "Loading objects…"
                     }
                 },
                 Some(Ok(entries)) => {
                     let (total, names): (usize, HashSet<String>) = (
                         entries.len(),
-                        entries.iter().map(|e| e.name.clone()).collect(),
+                        entries.iter().map(|e| e.key()).collect(),
                     );
+                    // Each kind present, with its keys: its button ticks them all, or unticks
+                    // them if they all are.
+                    let kinds: Vec<(ObjectKind, Vec<String>)> = ObjectKind::ALL
+                        .into_iter()
+                        .map(|k| (
+                            k,
+                            entries
+                                .iter()
+                                .filter(|e| e.kind == k)
+                                .map(|e| e.key())
+                                .collect::<Vec<_>>(),
+                        ))
+                        .filter(|(_, keys)| !keys.is_empty())
+                        .collect();
                     rsx! {
                         div { class: "compare-pick",
                             div { class: "compare-pick-head",
-                                span { class: "section-label", "Tables to compare ({picked.read().len()}/{total})" }
+                                span { class: "section-label", "Objects to compare ({picked.read().len()}/{total})" }
                                 button { class: "link-btn", onclick: move |_| picked.set(names.clone()), "All" }
                                 button { class: "link-btn", onclick: move |_| picked.set(HashSet::new()), "None" }
+                                for (kind, keys) in kinds {
+                                    button {
+                                        key: "{kind:?}",
+                                        class: "link-btn",
+                                        title: "Tick or untick every one of these",
+                                        onclick: move |_| {
+                                            let mut set = picked.write();
+                                            if keys.iter().all(|k| set.contains(k)) {
+                                                for k in &keys {
+                                                    set.remove(k);
+                                                }
+                                            } else {
+                                                set.extend(keys.iter().cloned());
+                                            }
+                                        },
+                                        "{kind.label()} ({keys.len()})"
+                                    }
+                                }
                                 span { class: "spacer" }
                                 button {
                                     class: "btn btn-primary",
@@ -627,12 +960,12 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
                             }
                             div { class: "compare-pick-list",
                                 for e in entries {
-                                    label { key: "{e.name}", class: "col-item",
+                                    label { key: "{e.key()}", class: "col-item",
                                         input {
                                             r#type: "checkbox",
-                                            checked: picked.read().contains(&e.name),
+                                            checked: picked.read().contains(&e.key()),
                                             onchange: {
-                                                let name = e.name.clone();
+                                                let name = e.key();
                                                 move |_| {
                                                     let mut set = picked.write();
                                                     if !set.remove(&name) {
@@ -643,6 +976,8 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
                                         }
                                         span { class: "col-item-name", "{e.name}" }
                                         span { class: "col-type",
+                                            {kind_name(e.kind)}
+                                            " · "
                                             match (e.source.is_some(), e.target.is_some()) {
                                                 (true, true) => "both",
                                                 (true, false) => "source only",
@@ -687,19 +1022,19 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
                                             if !collapsed {
                                                 for p in group {
                                                     div {
-                                                        key: "{p.name}",
-                                                        class: if preview() == Some(p.name.clone()) { "compare-row on" } else { "compare-row" },
+                                                        key: "{p.key()}",
+                                                        class: if preview() == Some(p.key()) { "compare-row on" } else { "compare-row" },
                                                         onclick: {
-                                                            let name = p.name.clone();
+                                                            let name = p.key();
                                                             move |_| preview.set(Some(name.clone()))
                                                         },
                                                         input {
                                                             r#type: "checkbox",
                                                             disabled: p.error.is_some() || p.statements.is_empty(),
-                                                            checked: include.read().contains(&p.name),
+                                                            checked: include.read().contains(&p.key()),
                                                             onclick: move |e| e.stop_propagation(),
                                                             onchange: {
-                                                                let name = p.name.clone();
+                                                                let name = p.key();
                                                                 move |_| {
                                                                     let mut set = include.write();
                                                                     if !set.remove(&name) {
@@ -709,6 +1044,9 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
                                                             },
                                                         }
                                                         span { class: "compare-name", "{p.name}" }
+                                                        if p.kind != ObjectKind::Table {
+                                                            span { class: "col-type", "{kind_name(p.kind)}" }
+                                                        }
                                                         span { class: "muted compare-summary", "{p.summary.join(\", \")}" }
                                                         if p.error.is_some() {
                                                             span {
@@ -733,11 +1071,12 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
                         }
                     }
                     div { class: "compare-preview",
-                        match preview().and_then(|name| list.iter().find(|p| p.name == name).cloned()) {
+                        match preview().and_then(|key| list.iter().find(|p| p.key() == key).cloned()) {
                             Some(p) => rsx! {
                                 div { class: "compare-preview-head",
                                     span { class: "change-badge change-{p.change.label().to_lowercase()}", "{p.change.label()}" }
                                     strong { "{p.name}" }
+                                    span { class: "col-type", "{kind_name(p.kind)}" }
                                     span { class: "spacer" }
                                     button {
                                         class: "icon-btn",
@@ -759,20 +1098,20 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
                                     }
                                 }
                                 if p.statements.is_empty() {
-                                    p { class: "muted", "No statements: the table is the same on both sides." }
+                                    p { class: "muted", "No statements: the {kind_name(p.kind)} is the same on both sides." }
                                 } else {
                                     pre { class: "compare-sql", "{script(&[&p]).join(\"\\n\\n\")}" }
                                 }
                             },
                             None => rsx! {
-                                p { class: "muted compare-hint", "Select a table to see its statements." }
+                                p { class: "muted compare-hint", "Select an object to see its statements." }
                             },
                         }
                     }
                 }
                 div { class: "compare-bar",
                     span { class: "muted",
-                        "{statements.len()} statement(s) for {include.read().len()} table(s)"
+                        "{statements.len()} statement(s) for {include.read().len()} object(s)"
                     }
                     span { class: "spacer" }
                     button {
@@ -855,6 +1194,14 @@ pub fn CompareView(conn: u64, database: String, visible: bool) -> Element {
                         div { class: "alert err",
                             Icon { icon: LdTriangleAlert }
                             span { "This drops {drops} table(s) and all their rows." }
+                        }
+                    }
+                    if other_drops > 0 {
+                        div { class: "alert warn",
+                            Icon { icon: LdTriangleAlert }
+                            span {
+                                "This drops {other_drops} view(s), routine(s), trigger(s) or event(s) only in the target."
+                            }
                         }
                     }
                     div { class: "actions",
@@ -1135,6 +1482,166 @@ mod tests {
                 assert!(p.change == Change::Same || p.summary == ["1 column changed"], "{p:#?}");
             }
             exec(&pool, "DROP SCHEMA cmp_a CASCADE; DROP SCHEMA cmp_b CASCADE;").await;
+        }
+    }
+
+    async fn defs(pool: &Pool, db: &str) -> Vec<ObjectDef> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for o in pool.objects(db).await.unwrap().into_iter().filter(|o| o.kind != ObjectKind::Table && seen.insert(object_key(o.kind, &o.name))) {
+            out.push(pool.object_def(db, &o).await.unwrap());
+        }
+        out
+    }
+
+    /// Plans every view, routine, trigger and event of `a` against `b`.
+    fn plan_all(engine: Engine, a: &[ObjectDef], b: &[ObjectDef]) -> Vec<TablePlan> {
+        let same = |x: &ObjectDef, y: &ObjectDef| x.object.kind == y.object.kind && x.object.name == y.object.name;
+        let mut out: Vec<TablePlan> = a.iter().map(|s| plan_object(engine, &s.object.name, Some(s), b.iter().find(|t| same(s, t)))).collect();
+        out.extend(b.iter().filter(|t| !a.iter().any(|s| same(s, t))).map(|t| plan_object(engine, &t.object.name, None, Some(t))));
+        link_views(&mut out);
+        out
+    }
+
+    #[tokio::test]
+    async fn syncs_sqlite_views_and_triggers() {
+        let tables = "CREATE TABLE t (id INTEGER PRIMARY KEY, n INT); CREATE TABLE log (msg TEXT);";
+        let (source, sp) = sqlite(&format!(
+            "{tables} CREATE VIEW big AS SELECT * FROM t WHERE n > 10; \
+             CREATE VIEW bigger AS SELECT * FROM big WHERE n > 100; \
+             CREATE TRIGGER t_ins AFTER INSERT ON t BEGIN INSERT INTO log VALUES ('new'); END;"
+        ))
+        .await;
+        let (target, tp) = sqlite(&format!(
+            "{tables}  CREATE VIEW big AS SELECT * FROM t WHERE n > 5; CREATE VIEW stale AS SELECT 1; \
+             CREATE TRIGGER t_ins AFTER INSERT ON t BEGIN INSERT INTO log VALUES ('new'); END;"
+        ))
+        .await;
+        let plans = plan_all(Engine::Sqlite, &defs(&source, "main").await, &defs(&target, "main").await);
+        let change = |name: &str| plans.iter().find(|p| p.name == name).map(|p| p.change);
+        assert_eq!(change("big"), Some(Change::Alter));
+        assert_eq!(change("bigger"), Some(Change::Create));
+        assert_eq!(change("stale"), Some(Change::Drop));
+        assert_eq!(change("t_ins"), Some(Change::Same));
+        assert_eq!(plans.iter().find(|p| p.name == "bigger").unwrap().depends, ["big"]);
+
+        // `bigger` listed first: still created after `big`.
+        let mut order: Vec<&TablePlan> = plans.iter().collect();
+        order.sort_by_key(|p| p.name != "bigger");
+        let script = script(&order);
+        let at = |prefix: &str| script.iter().position(|s| s.starts_with(prefix)).unwrap();
+        assert!(at("DROP VIEW \"big\"") < at("CREATE VIEW big") && at("CREATE VIEW big ") < at("CREATE VIEW bigger"), "{script:#?}");
+        for statement in &script {
+            target.run("main", statement).await.unwrap_or_else(|e| panic!("{statement}: {e}"));
+        }
+        let again = plan_all(Engine::Sqlite, &defs(&source, "main").await, &defs(&target, "main").await);
+        assert!(again.iter().all(|p| p.change == Change::Same), "{again:#?}");
+        drop((source, target));
+        let _ = (std::fs::remove_file(sp), std::fs::remove_file(tp));
+    }
+
+    #[test]
+    fn strips_mysql_definer() {
+        assert_eq!(
+            portable(Engine::MySql, "CREATE ALGORITHM=UNDEFINED DEFINER=`ro ot`@`%` SQL SECURITY DEFINER VIEW `v` AS select `shop`.`t`.`id` AS `id` from `shop`.`t`", "shop"),
+            "CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select `t`.`id` AS `id` from `t`"
+        );
+        assert_eq!(strip_definer("CREATE PROCEDURE p() SELECT 1"), "CREATE PROCEDURE p() SELECT 1");
+        assert!(mentions("select * from big where", "big") && !mentions("select * from bigger", "big"));
+    }
+
+    #[test]
+    fn replaces_postgres_overloads() {
+        let def = |sigs: &[(&str, &str)]| ObjectDef {
+            object: DbObject { kind: ObjectKind::Function, name: "f".into(), detail: String::new(), schema: Some("public".into()), table: "f".into() },
+            database: "db".into(),
+            statements: sigs.iter().map(|(_, body)| format!("CREATE OR REPLACE FUNCTION public.f {body};")).collect(),
+            signatures: sigs.iter().map(|(sig, _)| sig.to_string()).collect(),
+        };
+        let source = def(&[("a integer", "one"), ("a text", "two")]);
+        let target = def(&[("a integer", "one"), ("a text", "old"), ("a bigint", "gone")]);
+        let plan = plan_object(Engine::Postgres, "f", Some(&source), Some(&target));
+        assert_eq!(plan.change, Change::Alter);
+        assert_eq!(plan.summary, ["1 overload dropped", "1 overload changed"]);
+        assert_eq!(
+            script(&[&plan]),
+            ["DROP FUNCTION \"public\".\"f\"(a bigint);", "CREATE OR REPLACE FUNCTION public.f two;"]
+        );
+        assert_eq!(plan_object(Engine::Postgres, "f", Some(&source), Some(&source)).change, Change::Same);
+    }
+
+    /// Views, routines, triggers and events on each real server: diffs, syncs, then
+    /// checks both sides compare identical. Run with the servers from `db.rs`.
+    #[tokio::test]
+    #[ignore]
+    async fn syncs_real_server_objects() {
+        if let Ok(url) = std::env::var("NIDORAN_TEST_MYSQL") {
+            let (pool, _, _) = connect(&ConnConfig { use_url: true, url, ..Default::default() }).await.unwrap();
+            let Pool::MySql(p) = &pool else { unreachable!() };
+            let base = "CREATE TABLE t (id INT PRIMARY KEY, n INT)";
+            for sql in [
+                "DROP DATABASE IF EXISTS cmpo_src", "DROP DATABASE IF EXISTS cmpo_dst", "CREATE DATABASE cmpo_src", "CREATE DATABASE cmpo_dst",
+                &base.replace("TABLE t", "TABLE cmpo_src.t"), &base.replace("TABLE t", "TABLE cmpo_dst.t"),
+                "CREATE VIEW cmpo_src.big AS SELECT id FROM cmpo_src.t WHERE n > 10",
+                "CREATE VIEW cmpo_dst.big AS SELECT id FROM cmpo_dst.t WHERE n > 5",
+                "CREATE PROCEDURE cmpo_src.p() BEGIN SELECT 1; SELECT 2; END",
+                "CREATE FUNCTION cmpo_dst.f() RETURNS INT DETERMINISTIC RETURN 1",
+                "CREATE TRIGGER cmpo_src.t_ins BEFORE INSERT ON cmpo_src.t FOR EACH ROW SET NEW.n = 1",
+                "CREATE EVENT cmpo_src.e ON SCHEDULE EVERY 1 DAY STARTS '2030-01-01 00:00:00' DISABLE DO DELETE FROM cmpo_src.t",
+            ] {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string())).execute(p).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            let plans = plan_all(Engine::MySql, &defs(&pool, "cmpo_src").await, &defs(&pool, "cmpo_dst").await);
+            let changes: Vec<(&str, Change)> = plans.iter().map(|p| (p.name.as_str(), p.change)).collect();
+            for want in [("big", Change::Alter), ("p", Change::Create), ("f", Change::Drop), ("t_ins", Change::Create), ("e", Change::Create)] {
+                assert!(changes.contains(&want), "{changes:?}");
+            }
+            for sql in script(&plans.iter().collect::<Vec<_>>()) {
+                pool.run("cmpo_dst", &sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            let again = plan_all(Engine::MySql, &defs(&pool, "cmpo_src").await, &defs(&pool, "cmpo_dst").await);
+            assert!(again.iter().all(|p| p.change == Change::Same), "{again:#?}");
+            for sql in ["DROP DATABASE cmpo_src", "DROP DATABASE cmpo_dst"] {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string())).execute(p).await.unwrap();
+            }
+        }
+        if let Ok(url) = std::env::var("NIDORAN_TEST_PG") {
+            let (pool, _, _) = connect(&ConnConfig { use_url: true, url, ..Default::default() }).await.unwrap();
+            let Pool::Postgres(p) = &pool else { unreachable!() };
+            let exec = |db: &'static str, sql: &'static str| {
+                let pool = pool.clone();
+                async move { pool.run(db, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")) }
+            };
+            for db in ["cmpo_src", "cmpo_dst"] {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {db}"))).execute(&**p).await.unwrap();
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db}"))).execute(&**p).await.unwrap();
+            }
+            exec("cmpo_src", "CREATE TABLE t (id int PRIMARY KEY, n int); \
+                CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 2'; \
+                CREATE FUNCTION f(a text) RETURNS text LANGUAGE sql AS 'SELECT a'; \
+                CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.n := 1; RETURN NEW; END'; \
+                CREATE TRIGGER t_ins BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION touch(); \
+                CREATE VIEW big AS SELECT id, f(n) AS m FROM t; \
+                CREATE MATERIALIZED VIEW snap AS SELECT count(*) FROM big;").await;
+            exec("cmpo_dst", "CREATE TABLE t (id int PRIMARY KEY, n int); \
+                CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1'; \
+                CREATE FUNCTION f(a bigint) RETURNS bigint LANGUAGE sql AS 'SELECT a'; \
+                CREATE VIEW big AS SELECT id FROM t; \
+                CREATE VIEW stale AS SELECT 1 AS one;").await;
+            let plans = plan_all(Engine::Postgres, &defs(&pool, "cmpo_src").await, &defs(&pool, "cmpo_dst").await);
+            let changes: Vec<(&str, Change)> = plans.iter().map(|p| (p.name.as_str(), p.change)).collect();
+            for want in [("f", Change::Alter), ("touch", Change::Create), ("t_ins", Change::Create), ("big", Change::Alter), ("snap", Change::Create), ("stale", Change::Drop)] {
+                assert!(changes.contains(&want), "{changes:?}");
+            }
+            for sql in script(&plans.iter().collect::<Vec<_>>()) {
+                pool.run("cmpo_dst", &sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            let again = plan_all(Engine::Postgres, &defs(&pool, "cmpo_src").await, &defs(&pool, "cmpo_dst").await);
+            assert!(again.iter().all(|p| p.change == Change::Same), "{again:#?}");
+            drop(plans);
+            for db in ["cmpo_src", "cmpo_dst"] {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {db} WITH (FORCE)"))).execute(&**p).await.unwrap();
+            }
         }
     }
 

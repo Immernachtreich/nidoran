@@ -706,8 +706,8 @@ impl Pool {
         list.map_err(|e| e.to_string())
     }
 
-    /// The `CREATE` statement of a routine, trigger or event in `database`, as the server
-    /// reports it.
+    /// The `CREATE` statement of a view, routine, trigger or event in `database`, as the
+    /// server reports it.
     pub async fn definition(&self, database: &str, object: &DbObject) -> Result<String, String> {
         tokio::time::timeout(BROWSE_TIMEOUT, self.definition_inner(database, object))
             .await
@@ -726,7 +726,8 @@ impl Pool {
                     Function => "FUNCTION",
                     Trigger => "TRIGGER",
                     Event => "EVENT",
-                    Table | View => return Ok(None),
+                    View => "VIEW",
+                    Table => return Ok(None),
                 };
                 let sql = format!("SHOW CREATE {kind} {}.{}", quote_mysql(db), quote_mysql(&o.table));
                 let row = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch_one(p).await?;
@@ -759,19 +760,30 @@ impl Pool {
                          JOIN pg_namespace n ON n.oid = c.relnamespace \
                          WHERE NOT t.tgisinternal AND n.nspname = $1 AND t.tgname = $2"
                     }
-                    Table | View | Event => return Ok(None),
+                    // Ends with `;` already.
+                    View => {
+                        "SELECT 'CREATE ' || CASE c.relkind WHEN 'm' THEN 'MATERIALIZED ' ELSE '' END || 'VIEW ' \
+                         || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || E' AS\n' || pg_get_viewdef(c.oid, true) \
+                         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE c.relkind IN ('v', 'm') AND n.nspname = $1 AND c.relname = $2"
+                    }
+                    Table | Event => return Ok(None),
                 };
+                // The aggregates always return a row; the view query may return none.
                 let def: Option<String> =
-                    sqlx::query_scalar(sql).bind(&schema).bind(&o.table).fetch_one(&mut *conn).await?;
+                    sqlx::query_scalar(sql).bind(&schema).bind(&o.table).fetch_optional(&mut *conn).await?.flatten();
                 let _ = conn.close().await;
                 def
             }
             Self::Sqlite(p) => {
-                if o.kind != Trigger {
-                    return Ok(None);
-                }
-                let sql = format!("SELECT sql FROM {}.sqlite_master WHERE type = 'trigger' AND name = ?", quote_ident(db));
+                let kind = match o.kind {
+                    Trigger => "trigger",
+                    View => "view",
+                    _ => return Ok(None),
+                };
+                let sql = format!("SELECT sql FROM {}.sqlite_master WHERE type = ? AND name = ?", quote_ident(db));
                 sqlx::query_scalar::<_, Option<String>>(sqlx::AssertSqlSafe(sql))
+                    .bind(kind)
                     .bind(&o.table)
                     .fetch_optional(p)
                     .await?
