@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.1.0
+
+### New
+
+- Schema compare also compares views, procedures, functions, triggers and events. Missing ones are created, changed ones are dropped and created again (Postgres routines are replaced overload by overload), and ones only in the target can be dropped. MySQL definers and database names are ignored when comparing. Buttons above the list tick or untick each kind.
+- Ctrl+Tab and Ctrl+Shift+Tab switch to the next and previous tab.
+
+### Changed
+
+- JSON cells open in the viewer on double-click; a single click only selects the cell.
+- The table toolbar moves its buttons to a second row when they don't fit, instead of squeezing their labels.
+- The production / read-only banner under the tab bar and the connection name next to the table name are gone. Confirm and read-only connections still guard every change.
+
+### Fixed
+
+- Searching the objects pane after scrolling down left the matches out of view; the list now scrolls back to the top.
+
 ## 1.0.0
 
 Nidoran's first stable release: one keyboard-first app for Postgres, MySQL/MariaDB, SQLite, Redis and MongoDB on Linux, Windows and Android.
