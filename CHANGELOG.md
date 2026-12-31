@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.2
+
+### New
+
+- The JSON editor highlights the JSON while you edit and shows line numbers. Tab and Shift+Tab indent and outdent by two spaces (every selected line), Enter keeps the indent, brackets and quotes close themselves, Ctrl+D duplicates, Ctrl+Shift+K deletes and Alt+Up/Down moves lines, and Home goes to the first character. Undo and redo cover every edit, Format included.
+- The split between the SQL editor and its results can be dragged; double-click the divider to reset it.
+
+### Changed
+
+- Every dropdown follows the theme, its list included, instead of the system's grey one. Arrow keys, Enter and Escape work in the list, letters jump to a choice, and long lists (tables, databases, collections, connections) have a search box.
+
 ## 1.1.1
 
 ### Fixed
