@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.1
+
+### Fixed
+
+- The whole app lagged on Wayland (typing in the query and JSON editors, browsing a table's structure): WebKit's GPU renderer was always turned off, so every frame was painted on the CPU. It is now off only when an NVIDIA GPU drives the displays; `WEBKIT_DISABLE_DMABUF_RENDERER=1` still turns it off.
+- Typing in a query tab no longer stalls every few seconds while the open tabs are saved.
+- Switching back to the window no longer flashes white while it redraws; the background is the theme's.
+
 ## 1.1.0
 
 ### New
