@@ -27,6 +27,7 @@ use dioxus_free_icons::{
 };
 use serde::Deserialize;
 
+use crate::dropdown::{Opt, Select};
 use crate::{
     app::AppState,
     db::{Engine, Pool, QueryOutput, QuerySession, Safety, RunError, RunId, QUERY_ROW_LIMIT},
@@ -112,6 +113,36 @@ window.nidoranSelect ??= (id, from, to) => {
   // Reported like a caret move.
   ta.dispatchEvent(new KeyboardEvent('keyup'));
 };
+// The divider under the editor: dragging sets the editor's height in JS alone (no render per
+// mouse move); Dioxus leaves the inline height alone, and tabs stay mounted, so it lasts.
+if (!window.__nidoranQuerySplit) {
+  window.__nidoranQuerySplit = true;
+  document.addEventListener('mousedown', (e) => {
+    const bar = e.button === 0 && e.target.closest && e.target.closest('.query-divider');
+    const box = bar && bar.parentElement.querySelector(':scope > .sql-editor');
+    if (!box) return;
+    e.preventDefault();
+    const view = bar.parentElement.getBoundingClientRect();
+    const top = box.getBoundingClientRect().top;
+    // CSS zoom (text size on phones) scales client coordinates.
+    const k = box.getBoundingClientRect().height / (box.offsetHeight || 1) || 1;
+    const max = (view.bottom - top) / k - 60;
+    document.body.classList.add('query-resizing');
+    const move = (m) => { box.style.height = Math.max(90, Math.min(max, (m.clientY - top) / k)) + 'px'; };
+    const up = () => {
+      document.body.classList.remove('query-resizing');
+      document.removeEventListener('mousemove', move);
+      document.removeEventListener('mouseup', up);
+    };
+    document.addEventListener('mousemove', move);
+    document.addEventListener('mouseup', up);
+  });
+  document.addEventListener('dblclick', (e) => {
+    const bar = e.target.closest && e.target.closest('.query-divider');
+    const box = bar && bar.parentElement.querySelector(':scope > .sql-editor');
+    if (box) box.style.height = '';
+  });
+}
 let ta;
 while (!(ta = document.getElementById(ID))) await new Promise((r) => setTimeout(r, 20));
 const editor = ta.closest('.sql-editor');
@@ -918,12 +949,23 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                         }
                     }
                     span { class: "muted", "{conn_name} /" }
-                    select {
+                    Select {
                         class: "db-picker",
-                        title: if tx_open() { "Commit or roll back the open transaction first" } else { "Database the query runs in" },
+                        title: String::from(
+                            if tx_open() {
+                                "Commit or roll back the open transaction first"
+                            } else {
+                                "Database the query runs in"
+                            },
+                        ),
                         disabled: tx_open(),
-                        onchange: move |e| {
-                            let value = e.value();
+                        value: db(),
+                        // The current database first, in case the list is still loading.
+                        options: std::iter::once(db())
+                            .chain(databases.read().iter().flatten().filter(|n| **n != db()).cloned())
+                            .map(Opt::plain)
+                            .collect::<Vec<_>>(),
+                        onchange: move |value: String| {
                             db.set(value.clone());
                             let mut tabs = state.tabs;
                             let mut tabs = tabs.write();
@@ -931,11 +973,6 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                                 t.table.database = value;
                             }
                         },
-                        // The current database first, in case the list is still loading.
-                        option { value: "{db}", selected: true, "{db}" }
-                        for name in databases.read().iter().flatten().filter(|n| **n != db()) {
-                            option { key: "{name}", value: "{name}", "{name}" }
-                        }
                     }
                     button {
                         class: "icon-btn",
@@ -969,13 +1006,12 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                         "Rollback"
                     }
                 }
-                select {
+                Select {
                     class: "timeout-picker",
                     title: "Stop a query that runs longer than this",
-                    onchange: move |e| timeout_secs.set(e.value().parse().unwrap_or(DEFAULT_TIMEOUT)),
-                    for (secs, label) in TIMEOUTS {
-                        option { value: "{secs}", selected: timeout_secs() == secs, "{label}" }
-                    }
+                    value: timeout_secs().to_string(),
+                    options: TIMEOUTS.iter().map(|(secs, label)| Opt::new(secs, label)).collect::<Vec<_>>(),
+                    onchange: move |v: String| timeout_secs.set(v.parse().unwrap_or(DEFAULT_TIMEOUT)),
                 }
                 div { class: "guide",
                     button {
@@ -1081,9 +1117,16 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                             Icon { icon: LdSparkles }
                             "Ask"
                         }
-                        if let (Some(Err(e)), Some((text, _))) = (result.read().as_ref(), last_run.read().as_ref()) {
+                        if let (Some(Err(e)), Some((text, _))) = (
+                            result.read().as_ref(),
+                            last_run.read().as_ref(),
+                        )
+                        {
                             {
-                                let ask = crate::ai::Ask::Error { sql: text.clone(), error: e.message.clone() };
+                                let ask = crate::ai::Ask::Error {
+                                    sql: text.clone(),
+                                    error: e.message.clone(),
+                                };
                                 rsx! {
                                     button {
                                         class: "btn",
@@ -1100,9 +1143,14 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                                 let statement = if has_selection {
                                     text[sel_start..sel_end].to_string()
                                 } else {
-                                    sql::statement_at(&text, sel_end).map(|r| text[r].to_string()).unwrap_or_default()
+                                    sql::statement_at(&text, sel_end)
+                                        .map(|r| text[r].to_string())
+                                        .unwrap_or_default()
                                 };
-                                let ask = crate::ai::Ask::Plan { sql: statement, plan: crate::ai::plan_text(p) };
+                                let ask = crate::ai::Ask::Plan {
+                                    sql: statement,
+                                    plan: crate::ai::plan_text(p),
+                                };
                                 rsx! {
                                     button {
                                         class: "btn",
@@ -1337,6 +1385,13 @@ pub fn QueryView(id: u64, conn: u64, database: String, initial: String, visible:
                         initial_value: "{initial}",
                     }
                 }
+            }
+            // Drag to resize the editor against the results (`EDITOR_JS`), double-click to reset.
+            div {
+                class: "pane-divider query-divider",
+                role: "separator",
+                aria_orientation: "horizontal",
+                title: "Drag to resize, double-click to reset",
             }
             // Phones: the main actions as large buttons under the editor (the head scrolls).
             div { class: "query-touchbar",

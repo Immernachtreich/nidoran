@@ -10,6 +10,7 @@ use dioxus_free_icons::{
     Icon,
 };
 
+use crate::dropdown::{Opt, Select};
 use crate::{
     app::AppState,
     dataexport::literal,
@@ -305,16 +306,19 @@ pub fn DataCompareView(conn: u64, database: String, visible: bool) -> Element {
                 }
                 div { class: "compare-side",
                     span { class: "section-label", "Table" }
-                    select {
-                        value: "{table}",
-                        onchange: move |e| {
-                            table.set(e.value());
+                    Select {
+                        value: table(),
+                        placeholder: "Table…",
+                        options: tables()
+                            .flatten()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(Opt::plain)
+                            .collect::<Vec<_>>(),
+                        onchange: move |v: String| {
+                            table.set(v);
                             reset();
                         },
-                        option { value: "", disabled: true, "Table…" }
-                        for name in tables().flatten().unwrap_or_default() {
-                            option { key: "{name}", value: "{name}", "{name}" }
-                        }
                     }
                 }
                 button {

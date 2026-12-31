@@ -62,6 +62,126 @@ select {
   color: inherit;
 }
 
+/* Dropdowns (dropdown.rs): a button styled like the inputs, and the list drawn at the root. */
+.dropdown {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+.dropdown:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+.dropdown:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+.dropdown-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dropdown svg.dropdown-chevron {
+  width: 13px;
+  height: 13px;
+  color: var(--muted);
+  transition: transform 0.12s;
+}
+.dropdown.open svg.dropdown-chevron {
+  transform: rotate(180deg);
+  color: var(--accent);
+}
+.dropdown-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+}
+.dropdown-menu {
+  position: fixed;
+  z-index: 1001;
+  display: flex;
+  flex-direction: column;
+  max-width: min(480px, calc(100vw - 16px));
+  padding: 4px;
+  overflow: hidden;
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  outline: none;
+  font-size: 12.5px;
+}
+.dropdown-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: -4px -4px 4px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--border);
+}
+.dropdown-search svg {
+  width: 13px;
+  height: 13px;
+  color: var(--faint);
+}
+.dropdown-search input,
+.dropdown-search input:focus {
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.dropdown-options {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+.dropdown-option {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.dropdown-option-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dropdown-option.active {
+  background: var(--selected);
+}
+.dropdown-option.picked {
+  color: var(--peach);
+  font-weight: 600;
+}
+.dropdown-option svg {
+  width: 13px;
+  height: 13px;
+  color: currentColor;
+}
+.dropdown-empty {
+  padding: 8px 10px;
+  color: var(--faint);
+}
+
 /* Icons (Lucide via dioxus-free-icons): size set here so markup stays bare */
 svg {
   width: 14px;
@@ -238,7 +358,8 @@ svg {
   z-index: 1;
 }
 .pane-divider:hover,
-.splitting .pane-divider {
+.splitting .pane-divider,
+.query-resizing .query-divider {
   background: var(--accent);
 }
 .sidebar.splitting {
@@ -782,7 +903,8 @@ svg {
 }
 
 input,
-select {
+select,
+.dropdown {
   width: 100%;
   height: 30px;
   padding: 0 10px;
@@ -798,7 +920,9 @@ input::placeholder {
   color: var(--faint);
 }
 input:focus,
-select:focus {
+select:focus,
+.dropdown:focus-visible,
+.dropdown.open {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
@@ -1262,6 +1386,7 @@ select:focus {
   margin-top: 6px;
 }
 .add-filter select,
+.add-filter .dropdown,
 .add-filter input {
   height: 26px;
   font-size: 11.5px;
@@ -1524,11 +1649,18 @@ select:focus {
   flex: 0 0 auto;
   height: 38%;
   min-height: 90px;
-  max-height: 85%;
+  max-height: calc(100% - 60px);
   overflow: auto;
-  resize: vertical;
-  border-bottom: 1px solid var(--border);
   background: var(--input);
+}
+/* Between the editor and the results (query.rs EDITOR_JS); a bigger grab area than its 1px. */
+.query-divider::after {
+  inset: -5px 0;
+}
+.query-resizing,
+.query-resizing * {
+  cursor: row-resize !important;
+  user-select: none;
 }
 /* Text and highlight share one grid cell, so the textarea grows with the text
    and both scroll together inside .sql-editor. */
@@ -1987,7 +2119,8 @@ th:hover .col-menu-btn,
   max-width: 420px;
 }
 .struct-grid td input:not([type="checkbox"]),
-.struct-grid td select {
+.struct-grid td select,
+.struct-grid td .dropdown {
   height: 26px;
   min-width: 90px;
   padding: 0 7px;
@@ -1996,10 +2129,13 @@ th:hover .col-menu-btn,
   font-size: 12px;
 }
 .struct-grid td input:not([type="checkbox"]):hover,
+.struct-grid td .dropdown:hover,
 .struct-grid td select:hover {
   border-color: var(--border);
 }
 .struct-grid td input:focus,
+.struct-grid td .dropdown:focus-visible,
+.struct-grid td .dropdown.open,
 .struct-grid td select:focus {
   border-color: var(--accent);
   background: var(--input);
@@ -2559,28 +2695,70 @@ th:hover .col-menu-btn,
   text-decoration: none;
 }
 
-/* JSON modal: edit mode */
-.json-edit {
+/* JSON modal: edit mode (json.rs JsonEditor). A transparent text box over the highlighted
+   text, sharing one grid cell so the box grows with the text; the editor scrolls both. */
+.json-editor {
   flex: 1;
   min-height: 320px;
-  width: 100%;
-  margin: 0;
-  padding: 12px 16px;
-  resize: none;
-  border: 0;
+  overflow: auto;
   border-radius: 0 0 10px 10px;
-  outline: none;
   background: var(--input);
-  color: var(--text);
-  caret-color: var(--peach);
-  font:
-    12.5px/1.6 "JetBrains Mono",
-    "Fira Code",
-    ui-monospace,
-    "DejaVu Sans Mono",
-    monospace;
+}
+.json-stack {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  min-height: 100%;
+  min-width: 100%;
+  width: max-content;
+}
+.json-gutter,
+.json-hl,
+.json-input {
+  grid-row: 1;
+  margin: 0;
+  border: 0;
+  font-family: "JetBrains Mono", "Fira Code", ui-monospace, "DejaVu Sans Mono", monospace;
+  font-size: 12.5px;
+  line-height: 1.6;
+  letter-spacing: 0;
   tab-size: 2;
   white-space: pre;
+  overflow-wrap: normal;
+}
+.json-gutter {
+  grid-column: 1;
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  padding: 12px 10px 12px 12px;
+  border-right: 1px solid var(--border);
+  background: var(--input);
+  color: var(--faint);
+  text-align: right;
+  user-select: none;
+}
+.json-hl,
+.json-input {
+  grid-column: 2;
+  padding: 12px 16px;
+}
+.json-hl {
+  color: var(--text);
+  pointer-events: none;
+}
+.json-input {
+  z-index: 1;
+  min-width: 100%;
+  resize: none;
+  overflow: hidden;
+  outline: none;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--peach);
+}
+.json-input::selection {
+  background: color-mix(in srgb, var(--plum) 55%, transparent);
+  color: transparent;
 }
 .json-dialog .json-note {
   flex-shrink: 0;
@@ -3080,7 +3258,8 @@ th:hover .col-menu-btn,
   height: 14px;
 }
 .map-row input[type="text"],
-.map-row select {
+.map-row select,
+.map-row .dropdown {
   height: 26px;
 }
 .type-input {
@@ -3616,7 +3795,7 @@ th:hover .col-menu-btn,
 .compare-sides { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
 .compare-side { display: flex; flex-direction: column; gap: 6px; min-width: 220px; }
 .compare-side .section-label { margin: 0; }
-.compare-side select { height: 28px; }
+.compare-side select, .compare-side .dropdown { height: 28px; }
 .compare-arrow { display: flex; align-self: center; color: var(--faint); padding-top: 14px; }
 .compare-error { color: var(--err); font-size: 11.5px; }
 .compare-pick { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); }
@@ -4376,7 +4555,8 @@ th:hover .col-menu-btn,
 .history-filters .search {
   flex: 1 1 220px;
 }
-.history-filters select {
+.history-filters select,
+.history-filters .dropdown {
   width: auto;
   max-width: 200px;
 }
@@ -5047,6 +5227,8 @@ th:hover .col-menu-btn,
 }
 .page-size,
 .coll-pick {
+  width: auto;
+  height: 26px;
   background: var(--input);
   color: var(--text);
   border: 1px solid var(--border);

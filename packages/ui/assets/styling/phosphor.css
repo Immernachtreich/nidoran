@@ -86,6 +86,7 @@ body {
   #main,
   .modal,
   .menu,
+  .dropdown-menu,
   .palette,
   .banner,
   .welcome h1::after {
@@ -208,7 +209,8 @@ body {
   border-top: 3px double var(--border);
 }
 .pane-divider:hover,
-.splitting .pane-divider {
+.splitting .pane-divider,
+.query-resizing .query-divider {
   border-top-color: var(--text);
 }
 .section-label {
@@ -258,7 +260,8 @@ body {
 .card,
 .modal,
 .palette,
-.menu {
+.menu,
+.dropdown-menu {
   background: var(--card);
   border: 3px double var(--navy);
   box-shadow: 6px 6px 0 rgba(0, 0, 0, 0.6);
@@ -277,7 +280,8 @@ body {
 .palette {
   animation-name: crt-in-centred;
 }
-.menu {
+.menu,
+.dropdown-menu {
   animation: crt-in 0.12s ease-out;
   transform-origin: top;
 }
@@ -360,7 +364,8 @@ body {
 
 input,
 select,
-textarea {
+textarea,
+.dropdown {
   font-family: var(--font);
   background: var(--input);
   border: 1px solid var(--border);
@@ -368,7 +373,9 @@ textarea {
   transition: none;
 }
 input:focus,
-select:focus {
+select:focus,
+.dropdown:focus-visible,
+.dropdown.open {
   border-color: var(--text);
   box-shadow: 0 0 0 1px var(--text);
 }
@@ -422,7 +429,8 @@ input[type="radio"] {
 .palette-item.active,
 .palette-item[aria-selected="true"],
 .ac-item.on,
-.ac-item:hover {
+.ac-item:hover,
+.dropdown-option.active {
   background: var(--text);
   color: var(--bg);
   text-shadow: none;
@@ -431,14 +439,17 @@ input[type="radio"] {
 .menu-item:focus-visible svg,
 .palette-item:hover svg,
 .palette-item.on svg,
-.palette-item.active svg {
+.palette-item.active svg,
+.dropdown-option.active svg {
   color: var(--bg);
   filter: none;
 }
 .menu-item:hover *,
 .palette-item:hover *,
 .palette-item.on *,
-.palette-item.active * {
+.palette-item.active *,
+.dropdown-option.active,
+.dropdown-option.active * {
   color: var(--bg) !important;
 }
 .menu-sep {
@@ -651,6 +662,21 @@ kbd {
   border-bottom: 3px double var(--navy);
 }
 
+/* Dropdowns: square, with the list's picked entry marked like a menu's. */
+.dropdown svg.dropdown-chevron {
+  color: var(--text);
+}
+.dropdown-menu {
+  border-radius: 0;
+  padding: 2px;
+}
+.dropdown-option {
+  border-radius: 0;
+}
+.dropdown-option.picked {
+  font-weight: normal;
+  text-decoration: underline;
+}
 /* Native selects draw a grey GTK widget; draw our own with a ▼ instead. */
 select {
   -webkit-appearance: none;

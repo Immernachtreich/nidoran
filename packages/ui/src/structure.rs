@@ -14,6 +14,7 @@ use dioxus_free_icons::{
 };
 use sqlx::postgres::PgConnection;
 
+use crate::dropdown::{Opt, Select};
 use crate::{
     app::AppState,
     querylog::LogEntry,
@@ -1162,17 +1163,10 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
                                                 }
                                             }
                                             td {
-                                                select { onchange: move |e| edited.write().columns[i].nullable = e.value() == "null",
-                                                    option {
-                                                        value: "null",
-                                                        selected: c.nullable,
-                                                        "NULL"
-                                                    }
-                                                    option {
-                                                        value: "not",
-                                                        selected: !c.nullable,
-                                                        "NOT NULL"
-                                                    }
+                                                Select {
+                                                    value: if c.nullable { "null" } else { "not" },
+                                                    options: vec![Opt::new("null", "NULL"), Opt::new("not", "NOT NULL")],
+                                                    onchange: move |v: String| edited.write().columns[i].nullable = v == "null",
                                                 }
                                             }
                                             td {
@@ -1277,7 +1271,7 @@ pub fn StructureView(id: u64, conn: u64, table: TableRef, visible: bool) -> Elem
                             "On delete".into(),
                         ],
                         rows: s
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    .foreign_keys
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            .foreign_keys
                             .iter()
                             .map(|fk| {
                                 vec![

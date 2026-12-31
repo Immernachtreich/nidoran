@@ -14,6 +14,7 @@ use dioxus_free_icons::{
 };
 use mongodb::bson::{Bson, Document};
 
+use crate::dropdown::{Opt, Select};
 use crate::{
     app::AppState,
     db::QueryOutput,
@@ -319,7 +320,10 @@ pub fn MongoCollectionsPanel(open: Signal<bool>, grow: f64, conn: u64, db: Strin
         if confirm_create() {
             ConfirmDialog {
                 title: "Create this collection?",
-                detail: format!("db.createCollection(\"{}\")", creating.read().as_deref().unwrap_or_default().trim()),
+                detail: format!(
+                    "db.createCollection(\"{}\")",
+                    creating.read().as_deref().unwrap_or_default().trim(),
+                ),
                 action: "Create".to_string(),
                 danger: false,
                 on_confirm: move |_| {
@@ -816,20 +820,18 @@ pub fn MongoCollectionView(id: u64, conn: u64, db: String, coll: String, visible
                     },
                     Icon { icon: LdChevronRight }
                 }
-                select {
+                Select {
                     class: "page-size",
                     title: "Documents per page",
-                    value: "{page}",
-                    onchange: move |e| {
-                        if let Ok(n) = e.value().parse::<i64>() {
+                    value: page.to_string(),
+                    options: PAGE_SIZES.iter().map(|n| Opt::new(n, format!("{n} / page"))).collect::<Vec<_>>(),
+                    onchange: move |v: String| {
+                        if let Ok(n) = v.parse::<i64>() {
                             limit.set(n);
                             skip.set(0);
                             load();
                         }
                     },
-                    for n in PAGE_SIZES {
-                        option { key: "{n}", value: "{n}", selected: n == page, "{n} / page" }
-                    }
                 }
                 span { class: "spacer" }
                 if let Some(d) = selected_doc {
@@ -1022,19 +1024,12 @@ pub fn MongoQueryView(conn: u64, db: String, visible: bool) -> Element {
                     }
                 }
                 if md != Mode::Command {
-                    select {
+                    Select {
                         class: "coll-pick",
                         title: "Collection",
-                        value: "{coll}",
-                        onchange: move |e| coll.set(e.value()),
-                        for c in colls() {
-                            option {
-                                key: "{c}",
-                                value: "{c}",
-                                selected: *coll.read() == c,
-                                "{c}"
-                            }
-                        }
+                        value: coll(),
+                        options: colls().into_iter().map(Opt::plain).collect::<Vec<_>>(),
+                        onchange: move |v: String| coll.set(v),
                     }
                 }
                 button {

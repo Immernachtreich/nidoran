@@ -178,7 +178,8 @@
   background: var(--key-edge);
 }
 .pane-divider:hover,
-.splitting .pane-divider {
+.splitting .pane-divider,
+.query-resizing .query-divider {
   background: var(--accent);
 }
 .sidebar-foot::before {
@@ -190,7 +191,8 @@
 .card,
 .modal,
 .palette,
-.menu {
+.menu,
+.dropdown-menu {
   background: var(--card);
   border: 1px solid var(--border-strong);
   border-radius: 6px;
@@ -318,7 +320,8 @@
 /* Inputs: recessed windows in the casing. */
 input,
 select,
-textarea {
+textarea,
+.dropdown {
   background: var(--input);
   border: 1px solid var(--key-edge);
   box-shadow:
@@ -327,7 +330,9 @@ textarea {
   transition: none;
 }
 input:focus,
-select:focus {
+select:focus,
+.dropdown:focus-visible,
+.dropdown.open {
   border-color: var(--accent);
   box-shadow:
     inset 0 1px 2px rgba(0, 0, 0, 0.45),
@@ -378,8 +383,12 @@ input[type="range"] {
   box-shadow: inset 2px 0 0 var(--accent);
 }
 .menu-item:hover,
-.menu-item:focus-visible {
+.menu-item:focus-visible,
+.dropdown-option.active {
   background: var(--selected);
+}
+.dropdown-option.active {
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 .menu-sep {
   background: var(--key-edge);

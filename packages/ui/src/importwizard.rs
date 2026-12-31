@@ -11,6 +11,7 @@ use dioxus_free_icons::{
     Icon,
 };
 
+use crate::dropdown::{Opt, Select};
 use crate::{
     app::AppState,
     db::{Column, ImportPlan, SchemaTable, TableRef},
@@ -388,64 +389,39 @@ pub fn ImportWizard(
                         div { class: "import-options",
                             label { class: "field",
                                 span { class: "field-label", "Format" }
-                                select {
-                                    onchange: move |e| {
-                                        if let Some(f) = SourceFormat::ALL.into_iter().find(|f| f.key() == e.value()) {
+                                Select {
+                                    value: format().key(),
+                                    options: SourceFormat::ALL.iter().map(|f| Opt::new(f.key(), f.label())).collect::<Vec<_>>(),
+                                    onchange: move |v: String| {
+                                        if let Some(f) = SourceFormat::ALL.into_iter().find(|f| f.key() == v) {
                                             format.set(f);
                                         }
                                     },
-                                    for f in SourceFormat::ALL {
-                                        option {
-                                            value: f.key(),
-                                            selected: format() == f,
-                                            "{f.label()}"
-                                        }
-                                    }
                                 }
                             }
                             if format() == SourceFormat::Csv {
                                 label { class: "field",
                                     span { class: "field-label", "Delimiter" }
-                                    select { onchange: move |e| delimiter.set(e.value().chars().next().filter(|_| e.value() != "auto")),
-                                        option {
-                                            value: "auto",
-                                            selected: delimiter().is_none(),
-                                            "Auto-detect"
-                                        }
-                                        option {
-                                            value: ",",
-                                            selected: delimiter() == Some(','),
-                                            "Comma  ,"
-                                        }
-                                        option {
-                                            value: ";",
-                                            selected: delimiter() == Some(';'),
-                                            "Semicolon  ;"
-                                        }
-                                        option {
-                                            value: "\t",
-                                            selected: delimiter() == Some('\t'),
-                                            "Tab"
-                                        }
-                                        option {
-                                            value: "|",
-                                            selected: delimiter() == Some('|'),
-                                            "Pipe  |"
-                                        }
+                                    Select {
+                                        value: delimiter().map(String::from).unwrap_or_else(|| "auto".into()),
+                                        options: vec![
+                                            Opt::new("auto", "Auto-detect"),
+                                            Opt::new(",", "Comma  ,"),
+                                            Opt::new(";", "Semicolon  ;"),
+                                            Opt::new("\t", "Tab"),
+                                            Opt::new("|", "Pipe  |"),
+                                        ],
+                                        onchange: move |v: String| delimiter.set(v.chars().next().filter(|_| v != "auto")),
                                     }
                                 }
                             }
                             if format() == SourceFormat::Xlsx && sheets.read().len() > 1 {
                                 label { class: "field",
                                     span { class: "field-label", "Sheet" }
-                                    select { onchange: move |e| sheet.set(Some(e.value())),
-                                        for name in sheets.read().iter().cloned() {
-                                            option {
-                                                value: "{name}",
-                                                selected: sheet().as_deref() == Some(name.as_str()),
-                                                "{name}"
-                                            }
-                                        }
+                                    Select {
+                                        value: sheet().unwrap_or_default(),
+                                        options: sheets.read().iter().map(Opt::plain).collect::<Vec<_>>(),
+                                        onchange: move |v: String| sheet.set(Some(v)),
                                     }
                                 }
                             }
@@ -572,9 +548,13 @@ pub fn ImportWizard(
                     } else {
                         label { class: "field",
                             span { class: "field-label", "Table" }
-                            select {
-                                onchange: move |e| {
-                                    let name = Some(e.value()).filter(|v| !v.is_empty());
+                            Select {
+                                value: target().unwrap_or_default(),
+                                options: std::iter::once(Opt::new("", "Choose a table…"))
+                                    .chain(known.iter().map(|t| Opt::plain(&t.name)))
+                                    .collect::<Vec<_>>(),
+                                onchange: move |v: String| {
+                                    let name = Some(v).filter(|v| !v.is_empty());
                                     let cols = parsed.peek().clone().flatten().and_then(|r| r.ok());
                                     if let Some(Parsed::Rows(s)) = cols {
                                         mapping
@@ -588,14 +568,6 @@ pub fn ImportWizard(
                                     }
                                     target.set(name);
                                 },
-                                option { value: "", selected: target().is_none(), "Choose a table…" }
-                                for t in known.iter() {
-                                    option {
-                                        value: "{t.name}",
-                                        selected: target().as_deref() == Some(t.name.as_str()),
-                                        "{t.name}"
-                                    }
-                                }
                             }
                         }
                         if let (Some(t), Some(s)) = (target_table.clone(), sheet_data.clone()) {
@@ -612,20 +584,21 @@ pub fn ImportWizard(
                                         span { class: "map-arrow",
                                             Icon { icon: LdArrowRight }
                                         }
-                                        select {
-                                            onchange: move |e| {
+                                        Select {
+                                            value: mapping.read().get(i).cloned().flatten().unwrap_or_default(),
+                                            options: std::iter::once(Opt::new("", "Skip"))
+                                                .chain(
+                                                    t
+                                                        .columns
+                                                        .iter()
+                                                        .map(|c| Opt::new(&c.name, format!("{}  ·  {}", c.name, c.data_type))),
+                                                )
+                                                .collect::<Vec<_>>(),
+                                            onchange: move |v: String| {
                                                 if let Some(slot) = mapping.write().get_mut(i) {
-                                                    *slot = Some(e.value()).filter(|v| !v.is_empty());
+                                                    *slot = Some(v).filter(|v| !v.is_empty());
                                                 }
                                             },
-                                            option { value: "", "Skip" }
-                                            for c in t.columns.iter() {
-                                                option {
-                                                    value: "{c.name}",
-                                                    selected: mapping.read().get(i).cloned().flatten().as_deref() == Some(c.name.as_str()),
-                                                    "{c.name}  ·  {c.data_type}"
-                                                }
-                                            }
                                         }
                                     }
                                 }

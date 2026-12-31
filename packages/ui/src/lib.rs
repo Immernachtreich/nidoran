@@ -9,6 +9,7 @@ mod chart;
 mod configimport;
 mod datacompare;
 mod dataexport;
+mod dropdown;
 mod dump;
 mod datepicker;
 mod db;

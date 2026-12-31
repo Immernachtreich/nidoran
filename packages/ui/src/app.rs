@@ -10,6 +10,7 @@ use dioxus_free_icons::{
     Icon,
 };
 
+use crate::dropdown::{Opt, Select};
 use crate::schemacompare::CompareView;
 use crate::{activity::ActivityView, datacompare::DataCompareView, dbsearch::SearchView, health::HealthView, store::Tool};
 use crate::history::HistoryDialog;
@@ -1029,6 +1030,7 @@ enum Status {
 
 #[component]
 pub fn App() -> Element {
+    crate::dropdown::provide();
     let state = use_context_provider(|| {
         let mut data = store::load();
         data.prefs.system_dark = crate::prefs::system_dark_at_start();
@@ -1279,6 +1281,7 @@ pub fn App() -> Element {
     rsx! {
         document::Title { "Nidoran" }
         JsonModal {}
+        crate::dropdown::DropdownLayer {}
         CloseConfirm {}
         if (state.export_open)() {
             ExportDialog { open: state.export_open }
@@ -1642,21 +1645,24 @@ fn SshForm(draft: Signal<ConnConfig>) -> Element {
             }
             label { class: "field",
                 span { class: "field-label", "SSH authentication" }
-                select {
-                    onchange: move |e| {
-                        draft.write().ssh.auth = match e.value().as_str() {
+                Select {
+                    value: match ssh.auth {
+                        SshAuth::Key => "key",
+                        SshAuth::Agent => "agent",
+                        SshAuth::Password => "password",
+                    },
+                    options: vec![
+                        Opt::new("password", "Username & password"),
+                        Opt::new("key", "Private key file"),
+                        Opt::new("agent", "SSH agent"),
+                    ],
+                    onchange: move |v: String| {
+                        draft.write().ssh.auth = match v.as_str() {
                             "key" => SshAuth::Key,
                             "agent" => SshAuth::Agent,
                             _ => SshAuth::Password,
                         };
                     },
-                    option {
-                        value: "password",
-                        selected: ssh.auth == SshAuth::Password,
-                        "Username & password"
-                    }
-                    option { value: "key", selected: ssh.auth == SshAuth::Key, "Private key file" }
-                    option { value: "agent", selected: ssh.auth == SshAuth::Agent, "SSH agent" }
                 }
             }
             div { class: "row",
@@ -2028,36 +2034,25 @@ fn ConnectionForm() -> Element {
                     if !projects.is_empty() {
                         label { class: "field",
                             span { class: "field-label", "Project" }
-                            select { onchange: move |e| draft.write().project = e.value().parse().ok(),
-                                option { value: "", selected: project.is_none(), "No project" }
-                                for p in projects {
-                                    option {
-                                        value: "{p.id}",
-                                        selected: project == Some(p.id),
-                                        "{p.name}"
-                                    }
-                                }
+                            Select {
+                                value: project.map(|id| id.to_string()).unwrap_or_default(),
+                                options: std::iter::once(Opt::new("", "No project"))
+                                    .chain(projects.iter().map(|p| Opt::new(p.id, &p.name)))
+                                    .collect::<Vec<_>>(),
+                                onchange: move |v: String| draft.write().project = v.parse().ok(),
                             }
                         }
                     }
                     label { class: "field",
                         span { class: "field-label", "Safety" }
-                        select {
+                        Select {
                             title: "Production asks before every change; read-only refuses changes, on the server too",
-                            onchange: move |e| {
-                                let picked = Safety::ALL
-                                    .into_iter()
-                                    .find(|s| s.key() == e.value())
-                                    .unwrap_or_default();
+                            value: draft.read().safety.key(),
+                            options: Safety::ALL.iter().map(|s| Opt::new(s.key(), s.label())).collect::<Vec<_>>(),
+                            onchange: move |v: String| {
+                                let picked = Safety::ALL.into_iter().find(|s| s.key() == v).unwrap_or_default();
                                 draft.write().safety = picked;
                             },
-                            for s in Safety::ALL {
-                                option {
-                                    value: "{s.key()}",
-                                    selected: draft.read().safety == s,
-                                    "{s.label()}"
-                                }
-                            }
                         }
                     }
                     if use_url {

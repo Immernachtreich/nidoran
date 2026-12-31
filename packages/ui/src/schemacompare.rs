@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+use crate::dropdown::{Opt, Select};
 use crate::{
     db::{quote_ident, quote_mysql, DbObject, Engine, ObjectKind, Pool, TableRef},
     structure::{column_sql, pg_relation, q, relation, string_literal, ColumnDef, ForeignKey, Index, Structure},
@@ -1242,10 +1243,15 @@ pub(crate) fn SidePicker(label: String, side: Signal<Side>, on_change: EventHand
     rsx! {
         div { class: "compare-side",
             span { class: "section-label", "{label}" }
-            select {
+            Select {
                 value: conn.map(|c| c.to_string()).unwrap_or_default(),
-                onchange: move |e| {
-                    let Ok(id) = e.value().parse::<u64>() else { return };
+                placeholder: "Connection…",
+                options: connections
+                    .iter()
+                    .map(|(id, name, engine)| Opt::new(id, format!("{name} ({engine})")))
+                    .collect::<Vec<_>>(),
+                onchange: move |v: String| {
+                    let Ok(id) = v.parse::<u64>() else { return };
                     side.set(Some((id, String::new())));
                     on_change.call(());
                     let config = state.data.peek().connections.iter().find(|c| c.id == id).cloned();
@@ -1255,10 +1261,6 @@ pub(crate) fn SidePicker(label: String, side: Signal<Side>, on_change: EventHand
                         });
                     }
                 },
-                option { value: "", disabled: true, "Connection…" }
-                for (id, name, engine) in connections {
-                    option { key: "{id}", value: "{id}", "{name} ({engine})" }
-                }
             }
             if connecting {
                 span { class: "muted loading-note",
@@ -1270,18 +1272,16 @@ pub(crate) fn SidePicker(label: String, side: Signal<Side>, on_change: EventHand
             } else if connected {
                 match databases() {
                     Some(Some(Ok(list))) => rsx! {
-                        select {
+                        Select {
                             value: side().map(|(_, db)| db).unwrap_or_default(),
-                            onchange: move |e| {
+                            placeholder: "Database…",
+                            options: list.into_iter().map(Opt::plain).collect::<Vec<_>>(),
+                            onchange: move |v: String| {
                                 if let Some(c) = conn {
-                                    side.set(Some((c, e.value())));
+                                    side.set(Some((c, v)));
                                     on_change.call(());
                                 }
                             },
-                            option { value: "", disabled: true, "Database…" }
-                            for db in list {
-                                option { key: "{db}", value: "{db}", "{db}" }
-                            }
                         }
                     },
                     Some(Some(Err(e))) => rsx! {

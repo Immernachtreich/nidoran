@@ -14,6 +14,7 @@ use dioxus_free_icons::{
     Icon,
 };
 
+use crate::dropdown::{Opt, Select};
 use crate::{
     app::AppState,
     db::{is_binary, is_numeric, quote_ident, quote_mysql, relation, Column, Engine, Filter, RowSink, Sort, TableRef},
@@ -343,16 +344,15 @@ pub fn ExportDataDialog(
             }
             label { class: "field",
                 span { class: "field-label", "Format" }
-                select {
+                Select {
                     disabled: busy(),
-                    onchange: move |e| {
-                        if let Some(f) = Format::ALL.into_iter().find(|f| f.extension() == e.value()) {
+                    value: format().extension(),
+                    options: Format::ALL.iter().map(|f| Opt::new(f.extension(), f.label())).collect::<Vec<_>>(),
+                    onchange: move |v: String| {
+                        if let Some(f) = Format::ALL.into_iter().find(|f| f.extension() == v) {
                             format.set(f);
                         }
                     },
-                    for f in Format::ALL {
-                        option { value: f.extension(), selected: format() == f, "{f.label()}" }
-                    }
                 }
             }
             if has_view {

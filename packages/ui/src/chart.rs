@@ -8,6 +8,7 @@
 use dioxus::prelude::*;
 use dioxus_free_icons::{icons::ld_icons::LdX, Icon};
 
+use crate::dropdown::{Opt, Select};
 use crate::db::Column;
 
 /// Series at most (palette slots).
@@ -143,10 +144,10 @@ pub fn ResultChart(columns: Vec<Column>, rows: Vec<Vec<Option<String>>>, numeric
                 }
                 label { class: "chart-field",
                     span { class: "muted", "X" }
-                    select { onchange: move |e| x_col.set(e.value().parse().unwrap_or(0)),
-                        for (i, c) in columns.iter().enumerate() {
-                            option { key: "{i}", value: "{i}", selected: i == x, "{c.name}" }
-                        }
+                    Select {
+                        value: x.to_string(),
+                        options: columns.iter().enumerate().map(|(i, c)| Opt::new(i, &c.name)).collect::<Vec<_>>(),
+                        onchange: move |v: String| x_col.set(v.parse().unwrap_or(0)),
                     }
                 }
                 span { class: "muted", "Y" }

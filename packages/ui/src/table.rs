@@ -17,6 +17,7 @@ use dioxus_free_icons::{
     Icon,
 };
 
+use crate::dropdown::{Opt, Select};
 use crate::store::ClosedKind;
 use crate::structure::ForeignKey;
 use crate::results::ResultGrid;
@@ -2326,17 +2327,11 @@ pub(crate) fn ColumnsPanel(
                 }
                 if let Some(target) = target {
                     div { class: "add-filter",
-                        select {
+                        Select {
                             title: "Column to filter",
-                            onchange: move |e| new_column.set(Some(e.value())),
-                            for c in columns.iter() {
-                                option {
-                                    key: "{c.name}",
-                                    value: "{c.name}",
-                                    selected: c.name == target,
-                                    "{c.name}"
-                                }
-                            }
+                            value: target.clone(),
+                            options: columns.iter().map(|c| Opt::plain(&c.name)).collect::<Vec<_>>(),
+                            onchange: move |v: String| new_column.set(Some(v)),
                         }
                         input {
                             r#type: "text",

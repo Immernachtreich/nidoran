@@ -449,7 +449,7 @@ const STYLES: [(Skin, &str); 3] = [(Skin::Phosphor, "Terminal"), (Skin::Instrume
 
 /// Every keyboard shortcut, by where it works, for the Shortcuts tab. Keep in step with
 /// `SHORTCUTS` (app.rs), `GRID_NAV` (table.rs) and the editor bridge (query.rs).
-pub const KEYS: [(&str, &[(&str, &str)]); 4] = [
+pub const KEYS: [(&str, &[(&str, &str)]); 5] = [
     (
         "Anywhere",
         &[
@@ -480,6 +480,20 @@ pub const KEYS: [(&str, &[(&str, &str)]); 4] = [
             ("Ctrl+Shift+F", "Format"),
             ("Ctrl+F / Ctrl+H", "Find / replace"),
             ("Ctrl+G", "Go to line"),
+        ],
+    ),
+    (
+        "JSON editor",
+        &[
+            ("Tab / Shift+Tab", "Indent / outdent the selected lines by two spaces"),
+            ("Ctrl+] / Ctrl+[", "Indent / outdent"),
+            ("Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y", "Undo / redo"),
+            ("Ctrl+D", "Duplicate the lines"),
+            ("Ctrl+Shift+K", "Delete the lines"),
+            ("Alt+↑ / Alt+↓", "Move the lines up / down"),
+            ("Home", "First non-space character, then the line start"),
+            ("Ctrl+Shift+F", "Format"),
+            ("Ctrl+Enter", "Apply"),
         ],
     ),
     (

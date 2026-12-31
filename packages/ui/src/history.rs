@@ -8,6 +8,7 @@ use dioxus_free_icons::{
     Icon,
 };
 
+use crate::dropdown::{Opt, Select};
 use crate::{
     app::{AppState, SearchBox},
     querylog::now,
@@ -208,32 +209,19 @@ pub fn HistoryDialog(conn: Option<u64>, on_pick: EventHandler<HistoryEntry>, on_
             } else {
                 div { class: "history-filters",
                     SearchBox { value: query, placeholder: "Search SQL and databases" }
-                    select {
-                        class: "select",
+                    Select {
                         title: "Connection",
-                        onchange: move |e| conn_filter.set(e.value().parse().ok()),
-                        option { value: "", selected: conn_filter().is_none(), "All connections" }
-                        for (id, name) in conns {
-                            option {
-                                key: "{id}",
-                                value: "{id}",
-                                selected: conn_filter() == Some(id),
-                                "{name}"
-                            }
-                        }
+                        value: conn_filter().map(|id| id.to_string()).unwrap_or_default(),
+                        options: std::iter::once(Opt::new("", "All connections"))
+                            .chain(conns.iter().map(|(id, name)| Opt::new(id, name)))
+                            .collect::<Vec<_>>(),
+                        onchange: move |v: String| conn_filter.set(v.parse().ok()),
                     }
-                    select {
-                        class: "select",
+                    Select {
                         title: "When",
-                        onchange: move |e| period.set(e.value().parse().unwrap_or(0)),
-                        for (secs, label) in PERIODS {
-                            option {
-                                key: "{secs}",
-                                value: "{secs}",
-                                selected: period() == secs,
-                                "{label}"
-                            }
-                        }
+                        value: period().to_string(),
+                        options: PERIODS.iter().map(|(secs, label)| Opt::new(secs, label)).collect::<Vec<_>>(),
+                        onchange: move |v: String| period.set(v.parse().unwrap_or(0)),
                     }
                     label { class: "check",
                         input {

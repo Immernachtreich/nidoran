@@ -174,14 +174,16 @@ pub fn JsonCell(doc: JsonDoc, #[props(default)] class: String, on_edit: Option<E
 pub fn JsonModal() -> Element {
     let state = use_context::<AppState>();
     let mut modal = state.json_modal;
-    // Some(text) while editing.
+    // Some(text) while editing; `seed` is what the editor opened with.
     let mut draft = use_signal(|| None::<String>);
+    let mut seed = use_signal(String::new);
     // Parsed once per value, not on every render (each keystroke while editing re-renders).
     let formatted = use_memo(move || modal.read().as_ref().map(|d| pretty(&d.text).ok()));
     // Reopened after a failed save: straight back to editing the text that failed.
     use_effect(move || {
         let failed = modal.read().as_ref().filter(|d| d.error.is_some()).map(|d| d.text.clone());
         if let Some(text) = failed {
+            seed.set(text.clone());
             draft.set(Some(text));
         }
     });
@@ -245,14 +247,9 @@ pub fn JsonModal() -> Element {
                     if draft.read().is_some() {
                         button {
                             class: "btn",
-                            title: "Pretty-print the JSON being edited",
                             disabled: problem.is_some(),
-                            onclick: move |_| {
-                                let formatted = draft.peek().as_deref().and_then(|d| pretty(d).ok());
-                                if let Some(f) = formatted {
-                                    draft.set(Some(f));
-                                }
-                            },
+                            title: "Pretty-print the JSON being edited (Ctrl+Shift+F)",
+                            onclick: move |_| format_draft(draft),
                             Icon { icon: LdWandSparkles }
                             "Format"
                         }
@@ -275,7 +272,10 @@ pub fn JsonModal() -> Element {
                         if editable {
                             button {
                                 class: "btn",
-                                onclick: move |_| draft.set(Some(copy_text.clone())),
+                                onclick: move |_| {
+                                    seed.set(copy_text.clone());
+                                    draft.set(Some(copy_text.clone()));
+                                },
                                 Icon { icon: LdPencil }
                                 "Edit"
                             }
@@ -297,7 +297,7 @@ pub fn JsonModal() -> Element {
                         }
                     }
                 }
-                if let Some(text) = draft() {
+                if draft.read().is_some() {
                     if let Some(e) = &doc.error {
                         div { class: "alert err json-note",
                             Icon { icon: LdTriangleAlert }
@@ -310,29 +310,259 @@ pub fn JsonModal() -> Element {
                             span { "Not valid JSON: {e}" }
                         }
                     }
-                    textarea {
-                        class: "json-edit",
-                        spellcheck: false,
-                        autocomplete: "off",
-                        autocapitalize: "off",
-                        wrap: "off",
-                        value: "{text}",
-                        onmounted: move |e| async move {
-                            let _ = e.set_focus(true).await;
-                        },
-                        oninput: move |e| draft.set(Some(e.value())),
-                        onkeydown: move |e: KeyboardEvent| {
-                            let ctrl = e.modifiers().ctrl() || e.modifiers().meta();
-                            if ctrl && e.key() == Key::Enter {
-                                e.prevent_default();
-                                apply();
-                            }
-                        },
+                    JsonEditor {
+                        initial: seed(),
+                        draft,
+                        on_apply: move |_| apply(),
                     }
                 } else {
                     div { class: "json-dialog-body",
                         JsonCode { text: doc.text.clone() }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// The id of the JSON modal's text box (only one modal is open at a time).
+const EDITOR_ID: &str = "json-edit-input";
+
+/// Replaces the whole text of the editor, as one undoable edit.
+fn replace_all(text: &str) {
+    let arg = serde_json::to_string(text).unwrap_or_default();
+    let _ = document::eval(&format!("window.nidoranJsonReplace?.({EDITOR_ID:?}, {arg})"));
+}
+
+/// Pretty-prints the text being edited, if it parses (undoable, like any edit).
+fn format_draft(draft: Signal<Option<String>>) {
+    if let Some(f) = draft.peek().as_deref().and_then(|d| pretty(d).ok()) {
+        replace_all(&f);
+    }
+}
+
+/// Editing keys for the JSON text box. Every change goes through `execCommand('insertText')`,
+/// so the browser's own undo and redo (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y) cover them.
+/// - Tab / Shift+Tab (and Ctrl+] / Ctrl+[): indent or outdent by two spaces, every selected line.
+/// - Enter keeps the line's indent, one more after `{` or `[`, and opens `{}`/`[]` onto three lines.
+/// - `{`, `[` and `"` close themselves (or wrap a selection); typing the closer steps over it,
+///   Backspace between an empty pair deletes both, and in leading spaces goes back two.
+/// - Ctrl+D duplicates, Ctrl+Shift+K deletes, Alt+Up/Down moves the selected lines.
+/// - Home goes to the first non-space character, then to the line start.
+/// - Ctrl+Shift+F formats and Ctrl+Enter applies (sent to Rust as `format` / `apply`).
+///
+/// `__ID__` is replaced with the text box's id.
+const JSON_EDITOR_JS: &str = r#"
+window.nidoranJsonReplace ??= (id, text) => {
+  const ta = document.getElementById(id);
+  if (!ta) return;
+  ta.focus();
+  ta.setSelectionRange(0, ta.value.length);
+  if (!document.execCommand('insertText', false, text)) {
+    ta.setRangeText(text, 0, ta.value.length, 'end');
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  ta.setSelectionRange(0, 0);
+  ta.closest('.json-editor')?.scrollTo(0, 0);
+};
+let ta;
+while (!(ta = document.getElementById(__ID__))) await new Promise((r) => setTimeout(r, 20));
+const IND = '  ';
+// Replace [from, to) with text as one undoable edit, then place the selection.
+const put = (from, to, text, selFrom, selTo) => {
+  ta.setSelectionRange(from, to);
+  const ok = text === '' ? from === to || document.execCommand('delete') : document.execCommand('insertText', false, text);
+  if (!ok) {
+    ta.setRangeText(text, from, to, 'end');
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  if (selFrom !== undefined) ta.setSelectionRange(selFrom, selTo ?? selFrom);
+};
+const lineStart = (v, i) => v.lastIndexOf('\n', i - 1) + 1;
+const lineEnd = (v, i) => { const n = v.indexOf('\n', i); return n < 0 ? v.length : n; };
+// The whole lines the selection touches; one that ends at a line start leaves that line out.
+const block = () => {
+  const v = ta.value, s = ta.selectionStart, e = ta.selectionEnd;
+  const from = lineStart(v, s);
+  const to = lineEnd(v, e > s && v[e - 1] === '\n' ? e - 1 : e);
+  return { v, s, e, from, to, text: v.slice(from, to) };
+};
+const indent = (out) => {
+  const { v, s, e, from, to, text } = block();
+  if (!out && s === e) {
+    const col = s - lineStart(v, s);
+    put(s, e, ' '.repeat(IND.length - (col % IND.length)));
+    return;
+  }
+  const lines = text.split('\n');
+  const deltas = [];
+  const next = lines.map((l) => {
+    if (out) {
+      const m = l.match(/^( {1,2}|\t)/);
+      const d = m ? m[0].length : 0;
+      deltas.push(-d);
+      return l.slice(d);
+    }
+    if (!l.trim() && lines.length > 1) { deltas.push(0); return l; }
+    deltas.push(IND.length);
+    return IND + l;
+  }).join('\n');
+  if (next === text) return;
+  const sum = deltas.reduce((a, b) => a + b, 0);
+  const ns = Math.max(from, s + deltas[0]);
+  put(from, to, next, ns, s === e ? ns : Math.max(ns, e + sum));
+};
+const enter = () => {
+  const v = ta.value, s = ta.selectionStart, e = ta.selectionEnd;
+  const head = v.slice(lineStart(v, s), s);
+  const ind = head.match(/^[ \t]*/)[0];
+  const last = head.trimEnd().slice(-1);
+  const next = v.slice(e).match(/^[ \t]*(.?)/)[1];
+  const opens = last === '{' || last === '[';
+  if ((last === '{' && next === '}') || (last === '[' && next === ']')) {
+    put(s, e, '\n' + ind + IND + '\n' + ind, s + 1 + ind.length + IND.length);
+  } else {
+    const text = '\n' + ind + (opens ? IND : '');
+    put(s, e, text, s + text.length);
+  }
+};
+const PAIRS = { '{': '}', '[': ']', '"': '"' };
+const typed = (k) => {
+  const v = ta.value, s = ta.selectionStart, e = ta.selectionEnd;
+  if (s !== e && PAIRS[k]) {
+    put(s, e, k + v.slice(s, e) + PAIRS[k], s + 1, e + 1);
+    return true;
+  }
+  // Step over the closer that is already there.
+  if ((k === '}' || k === ']' || k === '"') && v[s] === k && s === e) {
+    ta.setSelectionRange(s + 1, s + 1);
+    return true;
+  }
+  if (!PAIRS[k]) return false;
+  const after = v[s] ?? '';
+  if (after && !/[\s}\],:]/.test(after)) return false;
+  if (k === '"' && /[\w"\\]/.test(v[s - 1] ?? '')) return false;
+  put(s, s, k + PAIRS[k], s + 1);
+  return true;
+};
+const backspace = () => {
+  const v = ta.value, s = ta.selectionStart;
+  if (s !== ta.selectionEnd || s === 0) return false;
+  if (PAIRS[v[s - 1]] && PAIRS[v[s - 1]] === v[s]) {
+    put(s - 1, s + 1, '', s - 1);
+    return true;
+  }
+  const head = v.slice(lineStart(v, s), s);
+  if (head.length && !head.trim()) {
+    const n = ((head.length - 1) % IND.length) + 1;
+    put(s - n, s, '', s - n);
+    return true;
+  }
+  return false;
+};
+const duplicate = () => {
+  const { s, e, to, text } = block();
+  const shift = text.length + 1;
+  put(to, to, '\n' + text, s + shift, e + shift);
+};
+const removeLines = () => {
+  const { v, from, to } = block();
+  if (to < v.length) put(from, to + 1, '', from);
+  else if (from === 0) put(0, to, '', 0);
+  else put(from - 1, to, '', lineStart(v, from - 1));
+};
+const move = (down) => {
+  const { v, s, e, from, to, text } = block();
+  if (!down && from > 0) {
+    const prev = lineStart(v, from - 1);
+    const line = v.slice(prev, from - 1);
+    put(prev, to, text + '\n' + line, s - line.length - 1, e - line.length - 1);
+  } else if (down && to < v.length) {
+    const end = lineEnd(v, to + 1);
+    const line = v.slice(to + 1, end);
+    put(from, end, line + '\n' + text, s + line.length + 1, e + line.length + 1);
+  }
+};
+const home = (extend) => {
+  const v = ta.value, end = ta.selectionDirection === 'backward' ? ta.selectionStart : ta.selectionEnd;
+  const ls = lineStart(v, end);
+  const first = ls + v.slice(ls, lineEnd(v, ls)).match(/^[ \t]*/)[0].length;
+  const to = end === first ? ls : first;
+  if (!extend) { ta.setSelectionRange(to, to); return; }
+  const anchor = ta.selectionDirection === 'backward' ? ta.selectionEnd : ta.selectionStart;
+  if (to < anchor) ta.setSelectionRange(to, anchor, 'backward');
+  else ta.setSelectionRange(anchor, to, 'forward');
+};
+ta.addEventListener('keydown', (e) => {
+  if (e.isComposing) return;
+  const mod = e.ctrlKey || e.metaKey;
+  const key = e.key.toLowerCase();
+  let done = true;
+  if (e.key === 'Tab' && !mod && !e.altKey) indent(e.shiftKey);
+  else if (mod && (e.key === ']' || e.key === '[')) indent(e.key === '[');
+  else if (mod && e.key === 'Enter') dioxus.send('apply');
+  else if (e.key === 'Enter' && !mod && !e.altKey && !e.shiftKey) enter();
+  else if (mod && e.shiftKey && key === 'f') dioxus.send('format');
+  else if (mod && !e.shiftKey && key === 'y') document.execCommand('redo');
+  else if (mod && e.shiftKey && key === 'z') document.execCommand('redo');
+  else if (mod && !e.shiftKey && key === 'z') document.execCommand('undo');
+  else if (mod && !e.shiftKey && key === 'd') duplicate();
+  else if (mod && e.shiftKey && key === 'k') removeLines();
+  else if (e.altKey && !mod && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) move(e.key === 'ArrowDown');
+  else if (e.key === 'Home' && !mod && !e.altKey) home(e.shiftKey);
+  else if (e.key === 'Backspace' && !mod && !e.altKey) done = backspace();
+  else if (!mod && !e.altKey && e.key.length === 1) done = typed(e.key);
+  else done = false;
+  if (done) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+});
+"#;
+
+/// The JSON modal's editor: a transparent text box over the highlighted text, with line
+/// numbers (as in the SQL editor). The browser owns the text; `draft` follows each input.
+#[component]
+fn JsonEditor(initial: String, draft: Signal<Option<String>>, on_apply: EventHandler<()>) -> Element {
+    let mut draft = draft;
+    use_future(move || async move {
+        let mut bridge = document::eval(&JSON_EDITOR_JS.replace("__ID__", &format!("{EDITOR_ID:?}")));
+        while let Ok(msg) = bridge.recv::<String>().await {
+            match msg.as_str() {
+                "format" => format_draft(draft),
+                "apply" => on_apply.call(()),
+                _ => {}
+            }
+        }
+    });
+    // Highlighted once per change of the text; one string, not a node per token.
+    let html = use_memo(move || highlight_html(draft.read().as_deref().unwrap_or_default()));
+    let numbers = use_memo(move || {
+        let lines = draft.read().as_deref().map_or(1, |t| t.matches('\n').count() + 1);
+        (1..=lines).map(|n| n.to_string()).collect::<Vec<_>>().join("\n")
+    });
+    rsx! {
+        div { class: "json-editor",
+            div { class: "json-stack",
+                pre { class: "json-gutter", aria_hidden: "true", "{numbers}" }
+                pre { class: "json-hl", aria_hidden: "true",
+                    span { dangerous_inner_html: "{html}" }
+                    // Keeps a trailing empty line as tall as the text box's.
+                    "\n "
+                }
+                textarea {
+                    id: EDITOR_ID,
+                    class: "json-input",
+                    spellcheck: false,
+                    autocomplete: "off",
+                    autocapitalize: "off",
+                    wrap: "off",
+                    // Set once; the browser owns the text (and its undo history) from here on.
+                    initial_value: "{initial}",
+                    onmounted: move |e| async move {
+                        let _ = e.set_focus(true).await;
+                    },
+                    oninput: move |e| draft.set(Some(e.value())),
                 }
             }
         }
