@@ -524,6 +524,12 @@ fn path() -> io::Result<PathBuf> {
 /// empty data, so saves are refused for the rest of the run.
 static UNREADABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// The saved preferences, read without side effects (an unreadable or invalid file gives
+/// the defaults and is left for [`load`] to deal with).
+pub fn peek_prefs() -> crate::prefs::Prefs {
+    path().ok().and_then(|p| fs::read(p).ok()).and_then(|b| parse(&b).ok()).map(|d| d.prefs).unwrap_or_default()
+}
+
 pub fn load() -> Data {
     path().map(|p| load_from(&p)).unwrap_or_default()
 }
@@ -533,13 +539,37 @@ pub fn load_error() -> Option<String> {
     UNREADABLE.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|why| format!("{why}; changes won't be saved"))
 }
 
+/// Order of the snapshots handed to [`save_at`], taken on the UI thread when the data is read.
+static NEXT_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// The newest snapshot written so far; held while writing, so saves never interleave.
+static LAST_SAVED: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+/// A number for a snapshot about to be saved: take it when the data is read, so a later
+/// snapshot always gets a larger one.
+pub fn save_order() -> u64 {
+    NEXT_SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn save(data: &Data) -> Result<(), String> {
+    save_at(save_order(), data)
+}
+
+/// Saves a snapshot numbered by [`save_order`], off the UI thread if need be. A snapshot
+/// older than one already written is dropped, so a slow background save can't put back
+/// data that a newer save replaced.
+pub fn save_at(order: u64, data: &Data) -> Result<(), String> {
     if let Some(why) = UNREADABLE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return Err(format!("Not saving: {why}. Fix the file's permissions and restart"));
     }
+    let mut last = LAST_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    if order < *last {
+        return Ok(());
+    }
     path()
         .and_then(|p| save_to(&p, data))
-        .map_err(|e| format!("Could not save: {e}"))
+        .map_err(|e| format!("Could not save: {e}"))?;
+    *last = order;
+    Ok(())
 }
 
 /// A config file's contents, in the current or the legacy layout, repaired.

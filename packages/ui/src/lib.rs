@@ -57,4 +57,6 @@ mod tableops;
 mod winstate;
 pub use app::App;
 #[cfg(feature = "desktop")]
+pub use prefs::startup_background;
+#[cfg(feature = "desktop")]
 pub use winstate::restore_window;

@@ -289,6 +289,17 @@ impl Prefs {
         }
     }
 
+    /// The background colour as RGBA, for the webview behind the page: it shows while
+    /// WebKit redraws a window brought back from another workspace, so a dark theme doesn't
+    /// flash white.
+    pub fn background_rgba(&self) -> (u8, u8, u8, u8) {
+        let color = self.color("bg");
+        let hex = color.trim_start_matches('#');
+        let hex: String = if hex.len() == 3 { hex.chars().flat_map(|c| [c, c]).collect() } else { hex.into() };
+        let byte = |i: usize| hex.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()).unwrap_or(0);
+        (byte(0), byte(2), byte(4), 255)
+    }
+
     /// Whether the theme is a light one.
     pub fn light(&self) -> bool {
         preset(self.theme_id()).light
@@ -344,6 +355,18 @@ pub fn system_dark_at_start() -> bool {
     }
     #[cfg(not(all(feature = "desktop", target_os = "linux")))]
     false
+}
+
+/// The saved theme's background, for the launcher's window before the app first renders.
+/// GTK isn't running yet, so only the desktop portal tells light from dark here.
+#[cfg(feature = "desktop")]
+pub fn startup_background() -> (u8, u8, u8, u8) {
+    let mut prefs = crate::store::peek_prefs();
+    #[cfg(target_os = "linux")]
+    {
+        prefs.system_dark = portal_dark().unwrap_or(true);
+    }
+    prefs.background_rgba()
 }
 
 /// The freedesktop appearance setting: `Some(true)` for dark, `Some(false)` for light, `None`
@@ -752,6 +775,14 @@ pub fn PrefsDialog(open: Signal<bool>) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_is_the_bg_colour_as_rgba() {
+        let mut p = Prefs { theme: "phosphor".into(), follow_system: false, ..Default::default() };
+        assert_eq!(p.background_rgba(), (0x0a, 0x07, 0x02, 255));
+        p.colors.insert("bg".into(), "#fa0".into());
+        assert_eq!(p.background_rgba(), (0xff, 0xaa, 0x00, 255));
+    }
 
     #[test]
     fn presets_cover_every_token_with_valid_colours() {

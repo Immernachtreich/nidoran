@@ -244,6 +244,25 @@ impl AppState {
         self.save_error.set(result.err());
     }
 
+    /// Records the open tabs without re-rendering what reads `data` (nothing shows them),
+    /// and writes the file on a blocking thread: this runs every few seconds while query
+    /// text changes, and a synchronous write plus a redraw of the sidebar and every other
+    /// reader of `data` made typing stall.
+    async fn save_open_snapshot(mut self, (tabs, active): (Vec<ClosedTab>, Option<usize>)) {
+        let (order, copy) = {
+            #[allow(deprecated)] // write_silent: the one write that doesn't notify readers.
+            let mut d = self.data.write_silent();
+            (d.open_tabs, d.active_open) = (tabs, active);
+            (store::save_order(), d.clone())
+        };
+        let result = tokio::task::spawn_blocking(move || store::save_at(order, &copy))
+            .await
+            .unwrap_or_else(|e| Err(format!("Could not save: {e}")));
+        if *self.save_error.peek() != result.as_ref().err().cloned() {
+            self.save_error.set(result.err());
+        }
+    }
+
     /// Show a saved connection in the form for editing.
     pub fn open(mut self, c: ConnConfig) {
         self.editing.set(Some(c.id));
@@ -1082,6 +1101,13 @@ pub fn App() -> Element {
         let size = prefs.read().text_size();
         let _ = dioxus::desktop::window().webview.zoom(1.15 * f64::from(size) / 100.0 / system_text_scale());
     });
+    // The webview's own background, seen while WebKit redraws (e.g. on switching back to
+    // the window): the theme's, not white.
+    #[cfg(feature = "desktop")]
+    use_effect(move || {
+        let (r, g, b, a) = prefs.read().background_rgba();
+        let _ = dioxus::desktop::window().webview.set_background_color((r, g, b, a));
+    });
     #[cfg(feature = "desktop")]
     crate::winstate::use_window_state();
     let theme_css = prefs.read().css();
@@ -1122,7 +1148,7 @@ pub fn App() -> Element {
             let shape = |tabs: &[ClosedTab]| -> Vec<ClosedTab> { tabs.iter().map(|t| ClosedTab { sql: None, ..t.clone() }).collect() };
             let moved = now.1 != saved.1 || shape(&now.0) != shape(&saved.0);
             if now != saved && (moved || written.elapsed() >= std::time::Duration::from_secs(10)) {
-                state.update(|d| (d.open_tabs, d.active_open) = now);
+                state.save_open_snapshot(now).await;
                 written = std::time::Instant::now();
             }
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
